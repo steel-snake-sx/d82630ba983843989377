@@ -267,7 +267,12 @@ struct StremioSource {
             let quality = StreamQuality.declared(in: title)
 
             let index = try? row.decode(Int32.self, forKey: .fileIdx)
-            let validIndex = (index.map { $0 >= 0 }) ?? (!row.contains(.fileIdx) || (try? row.decodeNil(forKey: .fileIdx)) == true)
+            let validIndex: Bool
+            if let index {
+                validIndex = index >= 0
+            } else {
+                validIndex = !row.contains(.fileIdx) || (try? row.decodeNil(forKey: .fileIdx)) == true
+            }
             let fileIndex = index.map(Int.init)
             let needsHeaders: Bool
             let continuityID: String?
