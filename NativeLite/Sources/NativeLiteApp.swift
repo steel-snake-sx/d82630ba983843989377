@@ -565,7 +565,7 @@ private struct StreamPlayer: View {
     @State private var lastSaved = Date.distantPast
     let playback: Playback
     let session: URLSession
-    let switchEpisode: (() -> Void) -> Void
+    let switchEpisode: (@escaping () -> Void) -> Void
     let reportProgress: (Double, Double) -> Void
 
     var body: some View {
