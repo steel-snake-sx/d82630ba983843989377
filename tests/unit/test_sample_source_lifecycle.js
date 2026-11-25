@@ -22,6 +22,7 @@ function surface() {
 vm.runInNewContext(fs.readFileSync('iLampa/Resources/plugins/sample_source_plugin.js', 'utf8'), {
     console,
     $: node,
+    setTimeout,
     Lampa: {
         Scroll: surface, Files: surface,
         Component: { add(name, constructor) { assert.equal(name, 'sample_source'); Component = constructor; } },
@@ -44,4 +45,20 @@ assert.match(played.url, /^https:\/\/devstreaming-cdn\.apple\.com\//);
 assert.equal(playlist.length, 3);
 component.destroy();
 assert.equal(root.children.length, 0);
-console.log('PASS sample source Activity lifecycle and selection callback (stub DOM, not E2E)');
+
+async function verifySerialFixture() {
+    const series = new Component({ movie: { id: 550 }, ilampaFixtureEpisodes: true });
+    series.create();
+    series.render().children[0].children[0].children[0].handlers['click hover:enter']();
+    assert.deepEqual(Array.from(playlist, entry => [entry.season, entry.episode]), [[1, 1], [1, 2], [1, 3]]);
+    assert.equal(typeof playlist[1].url, 'string');
+    assert.equal(typeof playlist[2].url, 'function');
+    await new Promise(resolve => playlist[2].url(resolve));
+    assert.match(playlist[2].url, /^https:\/\//);
+    series.destroy();
+    console.log('PASS sample source Activity lifecycle and direct/deferred playlist fixture (not E2E)');
+}
+verifySerialFixture().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

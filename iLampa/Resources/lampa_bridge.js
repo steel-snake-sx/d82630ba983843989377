@@ -34,18 +34,36 @@
         return typeof url === 'string' && /^https?:\/\//i.test(url) &&
             !/sylvan\.apple\.com|orangejedi\/aerial|\/videos\/aerial/i.test(url);
     }
-    function playlistDescriptors(items, requestId) {
-        if (!Array.isArray(items)) return [];
-        return items.map(function (entry, index) {
+    function playlistCoordinate(value) {
+        if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+        return Number.isSafeInteger(value) && value > 0 ? value : null;
+    }
+    function selectedPlaylistIndex(items, session) {
+        var selected = -1;
+        for (var i = 0; i < items.length; i++) {
+            var entry = items[i];
+            if (!entry || entry.url !== session.url ||
+                (session.season && playlistCoordinate(entry.season) && playlistCoordinate(entry.season) !== session.season) ||
+                (session.episode && playlistCoordinate(entry.episode) && playlistCoordinate(entry.episode) !== session.episode)) continue;
+            if (selected !== -1) return -1;
+            selected = i;
+        }
+        return selected;
+    }
+    function playlistDescriptors(session, selectedIndex) {
+        return session.items.map(function (entry, index) {
             if (!entry || (!isStreamUrl(entry.url) && typeof entry.url !== 'function')) return null;
+            var isSelected = index === selectedIndex;
+            var season = session.mediaType === 'tv' ? playlistCoordinate(entry.season) || (isSelected ? session.season : null) : null;
+            var episode = session.mediaType === 'tv' ? playlistCoordinate(entry.episode) || (isSelected ? session.episode : null) : null;
             return {
                 index: index,
-                itemId: requestId + ':' + index,
+                itemId: session.id + ':' + session.revision + ':' + index,
                 deferred: typeof entry.url === 'function',
                 url: isStreamUrl(entry.url) ? entry.url : '',
-                seasonNumber: entry.season == null ? null : entry.season,
-                episodeNumber: entry.episode == null ? index + 1 : entry.episode,
-                title: entry.title || ('Серия ' + (index + 1)),
+                seasonNumber: season,
+                episodeNumber: episode,
+                title: entry.title || (episode ? 'Серия ' + episode : 'Поток'),
                 duration: entry.duration || null,
                 timecode: entry.time || null
             };
@@ -63,11 +81,14 @@
             var identity = activityIdentity();
             if (identity && (identity.canonicalId !== session.canonicalId ||
                 identity.mediaType !== session.mediaType)) return result;
+            var selectedIndex = selectedPlaylistIndex(entries, session);
+            if (selectedIndex === -1) return result;
             session.items = entries.slice();
+            session.revision++;
             post('lampaPlaylist', {
                 requestId: session.id,
                 playlistId: session.id,
-                playlist: playlistDescriptors(session.items, session.id)
+                playlist: playlistDescriptors(session, selectedIndex)
             });
             return result;
         };
@@ -78,8 +99,10 @@
         if (!session || session.id !== requestId || typeof itemId !== 'string' ||
             window.__ilampaGeneration !== generation || window.__ilampaDocumentToken !== documentToken)
             return Promise.resolve({ success: false, error: 'stale-session' });
-        var index = Number(itemId.slice(requestId.length + 1));
-        if (itemId !== requestId + ':' + index || !Number.isInteger(index) || index < 0 ||
+        var revision = session.revision;
+        var prefix = requestId + ':' + revision + ':';
+        var index = Number(itemId.slice(prefix.length));
+        if (itemId !== prefix + index || !Number.isInteger(index) || index < 0 ||
             index >= session.items.length)
             return Promise.resolve({ success: false, error: 'invalid-playlist-item' });
         var entry = session.items[index];
@@ -94,7 +117,7 @@
                 if (settled) return;
                 settled = true;
                 if (typeof clearTimeout === 'function') clearTimeout(timer);
-                if (activePlaylistSession !== session || window.__ilampaGeneration !== generation ||
+                if (activePlaylistSession !== session || session.revision !== revision || window.__ilampaGeneration !== generation ||
                     window.__ilampaDocumentToken !== documentToken)
                     return resolve({ success: false, error: 'stale-session' });
                 var url = typeof value === 'string' ? value :
@@ -1045,8 +1068,14 @@
                     hash = data.timeline.hash || '';
                 }
 
-                var sourcePlaylist = Array.isArray(data.playlist) ? data.playlist : [];
-                var playlist = playlistDescriptors(sourcePlaylist, intent.requestId);
+                var session = {
+                    id: intent.requestId, canonicalId: intent.canonicalId, mediaType: intent.mediaType,
+                    url: streamUrl, season: playlistCoordinate(intent.season), episode: playlistCoordinate(intent.episode),
+                    revision: 0, items: Array.isArray(data.playlist) ? data.playlist.slice() : []
+                };
+                var selectedIndex = selectedPlaylistIndex(session.items, session);
+                var playlist = selectedIndex === -1 ? [] : playlistDescriptors(session, selectedIndex);
+                if (selectedIndex === -1) session.items = [];
 
                 var payload = {
                     action: 'play',
@@ -1073,10 +1102,7 @@
                 };
 
                 if (routeSelectedPlayback(payload, intent)) {
-                    activePlaylistSession = {
-                        id: intent.requestId, canonicalId: intent.canonicalId, mediaType: intent.mediaType,
-                        items: sourcePlaylist.slice()
-                    };
+                    activePlaylistSession = session;
                     self.activeItem = data;
                 }
             });
@@ -1526,6 +1552,7 @@
         clearActiveSearchContext: function () {
             folderOperation = null;
             activeSearchContext = null;
+            activePlaylistSession = null;
             lastSnapshotSignature = '';
             invalidateSelection();
             try {

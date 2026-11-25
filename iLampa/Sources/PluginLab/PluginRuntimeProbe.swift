@@ -273,14 +273,6 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
 
     private func evaluateInWebKit(wv: WKWebView, script: String, url: String) async throws -> PluginProbeRawReport {
-        // Reset the probe and bind it to this exact plugin. No background
-        // Lampa Core call is allowed to become evidence for this plugin.
-        let beginLiteral = String(data: try JSONSerialization.data(withJSONObject: [url]), encoding: .utf8)!
-        _ = try await evaluateBounded(
-            "if (!window.__pluginLab) throw new Error('Probe missing'); window.__pluginLab.beginPlugin(\(beginLiteral)[0]);",
-            webView: wv
-        )
-
         // Encode both the code and URL as JSON strings; never interpolate arbitrary JS as source.
         let scriptLiteral = String(data: try JSONSerialization.data(withJSONObject: [script], options: [.fragmentsAllowed]), encoding: .utf8)!
         let urlLiteral = String(data: try JSONSerialization.data(withJSONObject: [url], options: [.fragmentsAllowed]), encoding: .utf8)!
@@ -288,6 +280,9 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
         (function() {
             var source = \(scriptLiteral)[0];
             var pluginURL = \(urlLiteral)[0];
+            var probe = window.__pluginLab;
+            if (!probe) throw new Error('Probe missing');
+            probe.beginPlugin(pluginURL);
             window.__ilampaExecutingPluginURL = pluginURL;
             try {
                 (0, eval)(source + "\\n//# sourceURL=" + pluginURL.replace(/[\\r\\n]/g, ""));
@@ -299,8 +294,11 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
                     stack: (ex && ex.stack) ? ex.stack : ''
                 };
             } finally {
-                window.__ilampaExecutingPluginURL = null;
-                if (window.__pluginLab) window.__pluginLab.endPlugin();
+                try {
+                    probe.endPlugin();
+                } finally {
+                    window.__ilampaExecutingPluginURL = null;
+                }
             }
         })();
         """

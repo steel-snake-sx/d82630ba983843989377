@@ -183,20 +183,20 @@ enum EpisodeQueue {
     /// Source-local only. Never infer that another provider has the next episode.
     /// A finished playlist is normal; only a broken candidate warrants a warning.
     static func resolveNextEpisode(for payload: PlayPayload) -> NextEpisode {
-        guard let playlist = payload.playlist, !playlist.isEmpty else { return .unknown }
+        guard payload.mediaType == "tv", let season = payload.season, season > 0,
+              let episode = payload.episode, episode > 0,
+              let playlist = payload.playlist, !playlist.isEmpty else { return .unknown }
 
-        let exact = playlist.firstIndex {
-            $0.url == payload.url &&
-            (payload.episode == nil || $0.episodeNumber == nil || $0.episodeNumber == payload.episode) &&
-            (payload.season == nil || $0.seasonNumber == nil || $0.seasonNumber == payload.season)
+        // Quality changes and deferred resolution may change the URL but not the episode.
+        // A reused URL, or a duplicate identity without an exact match, is not an anchor.
+        let matching = playlist.indices.filter {
+            playlist[$0].seasonNumber == season && playlist[$0].episodeNumber == episode
         }
-        let identity = playlist.firstIndex {
-            payload.episode != nil && $0.episodeNumber == payload.episode &&
-            (payload.season == nil || $0.seasonNumber == nil || $0.seasonNumber == payload.season)
-        }
-        guard let index = exact ?? identity ?? playlist.firstIndex(where: { $0.url == payload.url }) else {
+        let exact = matching.filter { playlist[$0].url == payload.url }
+        guard let index = exact.count == 1 ? exact.first : matching.count == 1 ? matching.first : nil else {
             return .unknown
         }
+        guard playlist.count > 1 else { return .unknown }
         guard index + 1 < playlist.count else { return .lastEpisode }
 
         let candidate = playlist[index + 1]
@@ -208,18 +208,31 @@ enum EpisodeQueue {
             return .unavailable
         }
 
-        if let current = payload.episode, let upcoming = candidate.episodeNumber {
-            if let season = payload.season, let upcomingSeason = candidate.seasonNumber {
-                if upcomingSeason == season {
-                    guard upcoming == current + 1 else { return .unavailable }
-                } else {
-                    guard upcomingSeason == season + 1, upcoming == 1 else { return .unavailable }
-                }
-            } else {
-                guard upcoming == current + 1 else { return .unavailable }
-            }
+        guard let upcoming = candidate.episodeNumber, let upcomingSeason = candidate.seasonNumber else {
+            return .unknown
+        }
+        if upcomingSeason == season {
+            guard episode < Int.max, upcoming == episode + 1 else { return .unavailable }
+        } else {
+            guard season < Int.max, upcomingSeason == season + 1, upcoming == 1 else { return .unavailable }
         }
         return .available(candidate)
+    }
+
+    /// Both immediate and callback-resolved items must keep their original WebKit
+    /// request/playlist identity; otherwise the following deferred item cannot resolve.
+    static func playbackPayload(for item: PlaylistItem, url: String, continuing previous: PlayPayload) -> PlayPayload {
+        var next = previous
+        next.url = url
+        next.season = item.seasonNumber
+        next.episode = item.episodeNumber
+        next.time = 0
+        next.duration = item.duration ?? 0
+        next.subtitle = nil
+        next.availableQualities = nil
+        next.availableStudios = nil
+        next.availableSubtitles = nil
+        return next
     }
 
     /// Never silently switch to another provider or voice while advancing a serial.
@@ -228,7 +241,9 @@ enum EpisodeQueue {
         canonicalId: String, season: Int, episode: Int
     ) -> ResolvedMediaSource? {
         let sameProvider = candidates.filter { source in
-            guard source.canonicalMediaId == canonicalId,
+            guard !source.isDiagnostic, !source.isNavigationFolder, !source.isAlternativeTitle,
+                  source.streamUrl.isEmpty || source.isAVPlayerCompatible,
+                  source.canonicalMediaId == canonicalId,
                   source.season == season, source.episode == episode else { return false }
             // Runtime identity (lampa_core) is not a source provider.
             if let preferred = previous.providerId ?? (previous.plugin == "lampa_core" ? nil : previous.plugin),

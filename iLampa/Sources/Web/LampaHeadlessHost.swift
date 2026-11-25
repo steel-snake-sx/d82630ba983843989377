@@ -545,9 +545,10 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
     /// WKWebView's async JS API waits for the plugin callback without blocking the main actor.
     func resolvePlaylistItem(_ item: PlaylistItem, for payload: PlayPayload) async throws -> String {
         guard let requestId = payload.requestId, let itemId = item.itemId, item.deferred,
-              let view = webView, let active = lastInterceptedPayload,
-              active.requestId == requestId, active.playlistId == payload.playlistId,
-              isAppReady else { throw CancellationError() }
+               let view = webView, let active = lastInterceptedPayload,
+               active.requestId == requestId, active.playlistId == payload.playlistId,
+               active.playlist?.contains(where: { $0.itemId == itemId }) == true,
+               isAppReady else { throw CancellationError() }
         let generation = currentGeneration
         let token = documentToken
         let value = try await view.callAsyncJavaScript("""
@@ -560,6 +561,7 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
         try Task.checkCancellation()
         guard currentGeneration == generation, documentToken == token, isAppReady,
               lastInterceptedPayload?.requestId == requestId,
+              lastInterceptedPayload?.playlist?.contains(where: { $0.itemId == itemId }) == true,
               let response = value as? [String: Any],
               response["success"] as? Bool == true,
               let url = response["url"] as? String else {

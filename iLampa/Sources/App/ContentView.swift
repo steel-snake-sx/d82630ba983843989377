@@ -20,6 +20,7 @@ struct ContentView: View {
     @State private var nextEpisodeUnavailable = false
     @State private var isResolvingNextEpisode = false
     @State private var nextEpisodeResolutionTask: Task<Void, Never>?
+    @State private var autoNextSuppressed = false
     @State private var didScheduleRealPluginUITest = false
     @State private var playerActionsVisible = true
     @State private var hidePlayerActionsTask: Task<Void, Never>?
@@ -161,6 +162,10 @@ struct ContentView: View {
                         }
                     },
                     onNextEpisodeTriggered: advanceToNextEpisodeNow,
+                    onAutoNextCancelled: {
+                        autoNextSuppressed = true
+                        cancelCountdown()
+                    },
                     showSettingsSheet: $showPlayerSettings,
                     showEpisodesSheet: $showPlayerEpisodes,
                     countdownSecondsRemaining: $countdownSeconds,
@@ -170,8 +175,18 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     if playerActionsVisible {
                     HStack(spacing: 8) {
+                        if let season = (activePayload ?? payload).season,
+                           let episode = (activePayload ?? payload).episode {
+                            Text("Сезон \(season), серия \(episode)")
+                                .font(.caption.weight(.medium))
+                                .padding(8)
+                                .background(Color.black.opacity(0.6), in: Capsule())
+                                .accessibilityIdentifier("playerEpisodeIdentity")
+                                .allowsHitTesting(false)
+                        }
                         Spacer(minLength: 0)
-                        if ((activePayload ?? payload).playlist?.count ?? 0) > 1 {
+                        if (activePayload ?? payload).mediaType == "tv",
+                           ((activePayload ?? payload).playlist?.count ?? 0) > 1 {
                             Button {
                                 showPlayerEpisodes = true
                                 showPlayerActionsTemporarily()
@@ -183,11 +198,7 @@ struct ContentView: View {
                             .accessibilityLabel("Серии")
                             .accessibilityIdentifier("playerEpisodesButton")
                         }
-                        if (EpisodeQueue.shouldShowNextEpisodeAction(for: activePayload ?? payload) ||
-                            ((activePayload ?? payload).mediaType == "tv" &&
-                             (activePayload ?? payload).playlist == nil &&
-                             (activePayload ?? payload).episode != nil &&
-                             !(activePayload ?? payload).isDiagnostic)) && !isResolvingNextEpisode {
+                        if shouldShowNextAction(for: activePayload ?? payload) && !isResolvingNextEpisode {
                             Button {
                                 advanceToNextEpisodeNow()
                                 showPlayerActionsTemporarily()
@@ -278,7 +289,7 @@ struct ContentView: View {
                 !didScheduleRealPluginUITest {
                 didScheduleRealPluginUITest = true
                 Task { @MainActor in
-                    await installAndPresentRealPluginUITestFixture()
+                    await installAndPresentRealPluginUITestFixture(series: args.contains("--test-real-plugin-episodes"))
                 }
             }
             if args.contains("--test-hls") {
@@ -289,7 +300,7 @@ struct ContentView: View {
         }
     }
 
-    private func installAndPresentRealPluginUITestFixture() async {
+    private func installAndPresentRealPluginUITestFixture(series: Bool) async {
         let bundle = Bundle.main
         guard let path = bundle.url(forResource: "sample_source_plugin", withExtension: "js", subdirectory: "plugins") ??
                 bundle.url(forResource: "sample_source_plugin", withExtension: "js"),
@@ -320,14 +331,15 @@ struct ContentView: View {
         try? await Task.sleep(for: .milliseconds(450))
         // Use the same Activity.push navigation path a community plugin
         // invokes. The user-driven WKWebView tap must authorize playback.
+        let mediaType = series ? "tv" : "movie"
         let navigation = """
         (function() {
           if (!window.Lampa || !Lampa.Component.get('sample_source')) return false;
           Lampa.Activity.push({
             url:'', component:'sample_source', title:'iLampa Plugin E2E',
-            source:'tmdb', mediaType:'movie',
+            source:'tmdb', mediaType:'\(mediaType)', ilampaFixtureEpisodes: \(series),
             movie:{ id:550, title:'iLampa Plugin E2E', original_title:'iLampa Plugin E2E',
-                    source:'tmdb', media_type:'movie' }
+                    source:'tmdb', media_type:'\(mediaType)' }
           });
           return true;
         })();
@@ -345,6 +357,7 @@ struct ContentView: View {
         nextEpisodeResolutionTask = nil
         isResolvingNextEpisode = false
         nextEpisodeUnavailable = false
+        autoNextSuppressed = false
         var payload = requestedPayload
         if let selected = payload.availableStudios?.first(where: { $0.id == payload.currentStudio }) {
             payload.currentStudioName = selected.name
@@ -476,32 +489,29 @@ struct ContentView: View {
     }
 
     private func switchEpisode(_ item: PlaylistItem) {
+        guard let payload = activePayload, payload.playlist?.contains(item) == true else { return }
         cancelCountdown()
-        if item.deferred, let payload = activePayload {
-            resolveDeferredPlaylistItem(item, from: payload)
-            return
-        }
         nextEpisodeResolutionTask?.cancel()
         nextEpisodeResolutionTask = nil
         isResolvingNextEpisode = false
         nextEpisodeUnavailable = false
-        guard var payload = activePayload else { return }
-        payload.url = item.url
-        // Keep the session's media title; the episode identity is shown separately.
-        payload.subtitle = nil
-        payload.time = 0
-        payload.duration = item.duration ?? 0
-        payload.season = item.seasonNumber ?? payload.season
-        payload.episode = item.episodeNumber
-        payload.availableQualities = nil
-        payload.availableStudios = nil
-        // The next episode's URL does not establish which voice it contains.
-        payload.currentStudioName = nil
-        self.activePayload = payload
+        if item.deferred {
+            resolveDeferredPlaylistItem(item, from: payload)
+            return
+        }
+        guard let url = try? SourceManager.shared.sanitizeStreamUrl(item.url),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            nextEpisodeUnavailable = true
+            return
+        }
+        playbackDiagnosis = nil
+        autoNextSuppressed = false
+        activePayload = EpisodeQueue.playbackPayload(for: item, url: url.absoluteString, continuing: payload)
     }
 
     private func restartCurrentEpisode() {
         guard var payload = activePayload else { return }
+        autoNextSuppressed = false
         payload.time = 0
         activePayload = payload
         PlayerPlaybackController.shared.activePlayer?.seek(to: .zero)
@@ -510,6 +520,7 @@ struct ContentView: View {
 
     private func startAutoNextCountdown() {
         guard !isCountdownActive,
+              !autoNextSuppressed,
               let payload = activePayload,
               !payload.isDiagnostic,
               EpisodeQueue.nextEpisode(for: payload) != nil else { return }
@@ -541,17 +552,13 @@ struct ContentView: View {
 
     private func advanceToNextEpisodeNow() {
         cancelCountdown()
-        guard let payload = activePayload, !payload.isDiagnostic else { return }
-        let nextItem: PlaylistItem
+        guard let payload = activePayload, !payload.isDiagnostic, !isResolvingNextEpisode else { return }
         switch EpisodeQueue.resolveNextEpisode(for: payload) {
         case .available(let item):
-            nextItem = item
-        case .unknown where payload.mediaType == "tv":
+            switchEpisode(item)
+        case .unknown where canResolveNextFromProvider(for: payload),
+             .unavailable where canResolveNextFromProvider(for: payload):
             resolveNextEpisodeFromProvider(for: payload)
-            return
-        case .unavailable where payload.mediaType == "tv":
-            resolveNextEpisodeFromProvider(for: payload)
-            return
         case .unavailable:
             nextEpisodeUnavailable = true
             DiagnosticsLogManager.shared.log(
@@ -559,45 +566,28 @@ struct ContentView: View {
                 message: "В плейлисте текущего источника следующая серия отсутствует или имеет неверную ссылку",
                 level: .warning
             )
-            return
         case .lastEpisode, .unknown:
             // No warning for the last episode or when the playlist is unavailable.
             return
         }
-        if nextItem.deferred {
-            resolveDeferredPlaylistItem(nextItem, from: payload)
-            return
+    }
+
+    private func shouldShowNextAction(for payload: PlayPayload) -> Bool {
+        guard !payload.isDiagnostic else { return false }
+        switch EpisodeQueue.resolveNextEpisode(for: payload) {
+        case .available, .unavailable: return true
+        case .unknown: return canResolveNextFromProvider(for: payload)
+        case .lastEpisode: return false
         }
-        let playlist = payload.playlist
-        var nextPayload = PlayPayload(
-            action: "play",
-            url: nextItem.url,
-            title: payload.title,
-            subtitle: nil,
-            time: 0,
-            duration: nextItem.duration ?? 0,
-            hash: payload.hash,
-            canonicalId: payload.canonicalId,
-            mediaType: payload.mediaType,
-            season: nextItem.seasonNumber ?? payload.season,
-            episode: nextItem.episodeNumber ?? ((payload.episode ?? 1) + 1),
-            currentQuality: payload.currentQuality,
-            currentStudio: payload.currentStudio,
-            currentStudioName: nil,
-            availableQualities: nil,
-            availableStudios: nil,
-            availableSubtitles: payload.availableSubtitles,
-            playlist: playlist,
-            mediaLookupItem: payload.mediaLookupItem,
-            customHeaders: payload.customHeaders,
-            isDiagnostic: payload.isDiagnostic,
-            plugin: payload.plugin,
-            pluginId: payload.pluginId,
-            requestId: payload.requestId,
-            selectionContext: payload.selectionContext
-        )
-        nextPayload.diagnosticActionId = payload.diagnosticActionId
-        self.activePayload = nextPayload
+    }
+
+    private func canResolveNextFromProvider(for payload: PlayPayload) -> Bool {
+        guard payload.mediaType == "tv", (payload.season ?? 0) > 0,
+              let episode = payload.episode, episode > 0, episode < Int.max,
+              let lookup = episodeLookupItem(for: payload),
+              lookup.canonicalId == payload.canonicalId else { return false }
+        return [payload.providerId, payload.plugin, payload.pluginId].compactMap { $0 }
+            .contains { !$0.isEmpty && $0 != "lampa_core" }
     }
 
     /// Preserve provider/voice while asking the original JavaScript plugin to resolve
@@ -613,17 +603,12 @@ struct ContentView: View {
                 guard !Task.isCancelled, activePayload?.requestId == previous.requestId,
                       activePayload?.url == previous.url,
                       activePayload?.episode == previous.episode else { return }
-                var next = previous
-                next.url = url
-                next.season = item.seasonNumber ?? previous.season
-                next.episode = item.episodeNumber ?? (previous.episode.map { $0 + 1 })
-                next.time = 0
-                next.duration = item.duration ?? 0
-                next.subtitle = nil
-                next.availableQualities = nil
-                next.availableStudios = nil
+                guard let playing = activePayload else { return }
+                let next = EpisodeQueue.playbackPayload(for: item, url: url, continuing: playing)
                 nextEpisodeResolutionTask = nil
                 isResolvingNextEpisode = false
+                playbackDiagnosis = nil
+                autoNextSuppressed = false
                 activePayload = next
             } catch {
                 guard !Task.isCancelled else { return }
@@ -640,10 +625,9 @@ struct ContentView: View {
     /// Discover the NEXT episode using the same provider and voice; never replay
     /// the current stream or silently jump to a different source.
     private func resolveNextEpisodeFromProvider(for previous: PlayPayload) {
-        guard !isResolvingNextEpisode, let currentSeason = previous.season,
-              let currentEpisode = previous.episode, currentEpisode > 0,
-              let item = episodeLookupItem(for: previous),
-              (previous.plugin != nil || previous.pluginId != nil) else {
+        guard !isResolvingNextEpisode, canResolveNextFromProvider(for: previous),
+              let currentSeason = previous.season, let currentEpisode = previous.episode,
+              let item = episodeLookupItem(for: previous) else {
             nextEpisodeUnavailable = true
             return
         }
@@ -701,17 +685,25 @@ struct ContentView: View {
                         for: chosen, context: context
                     )
                 } else {
-                    guard let url = URL(string: chosen.streamUrl),
-                          let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-                          url.host != nil else { throw NSError(domain: "NextEpisode", code: 400) }
+                    let url = try SourceManager.shared.sanitizeStreamUrl(chosen.streamUrl)
+                    guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+                        throw NSError(domain: "NextEpisode", code: 400)
+                    }
                     nextPayload = previous
-                    nextPayload.url = chosen.streamUrl
+                    nextPayload.url = url.absoluteString
                     nextPayload.hash = "\(item.canonicalId):s\(currentSeason):e\(requestedEpisode):\(chosen.id)"
                     nextPayload.currentStudio = chosen.studioId
                     nextPayload.currentStudioName = chosen.studioName
                     nextPayload.currentQuality = chosen.quality
                     nextPayload.plugin = chosen.providerId
                     nextPayload.pluginId = chosen.sourceKey
+                    nextPayload.providerId = chosen.providerId
+                    nextPayload.runtimeOrigin = nil
+                    nextPayload.requestId = nil
+                    nextPayload.playlistId = nil
+                    nextPayload.playlist = nil
+                    nextPayload.customHeaders = nil
+                    nextPayload.availableSubtitles = nil
                 }
                 guard !Task.isCancelled, activePayload?.url == previous.url,
                       activePayload?.season == currentSeason,
@@ -721,7 +713,6 @@ struct ContentView: View {
                 nextPayload.time = 0
                 nextPayload.duration = 0
                 nextPayload.subtitle = nil
-                nextPayload.playlist = nil
                 nextPayload.mediaLookupItem = item
                 nextPayload.availableQualities = nil
                 nextPayload.availableStudios = nil
@@ -731,6 +722,7 @@ struct ContentView: View {
                 nextEpisodeUnavailable = false
                 isResolvingNextEpisode = false
                 nextEpisodeResolutionTask = nil
+                autoNextSuppressed = false
                 activePayload = nextPayload
                 DiagnosticsLogManager.shared.log(category: "[Player]",
                     message: "Next episode resolved from current provider: season=\(currentSeason) episode=\(requestedEpisode)",
@@ -762,7 +754,9 @@ struct ContentView: View {
     }
 
     private func handleEpisodeEnded() {
-        if isCountdownActive {
+        if autoNextSuppressed {
+            dismissPlayer()
+        } else if isCountdownActive {
             advanceToNextEpisodeNow()
         } else if let payload = activePayload, payload.isDiagnostic {
             // Diagnostic streams remain open so their state can be inspected.
@@ -778,7 +772,7 @@ struct ContentView: View {
             case .unavailable:
                 // A source claims more episodes, but the expected one cannot play.
                 advanceToNextEpisodeNow()
-            case .unknown where payload.mediaType == "tv":
+            case .unknown where canResolveNextFromProvider(for: payload):
                 advanceToNextEpisodeNow()
             case .lastEpisode, .unknown:
                 // Finishing the last available episode is normal, not an error.

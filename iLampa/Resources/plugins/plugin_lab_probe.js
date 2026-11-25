@@ -23,7 +23,6 @@
     var apiTouches = Object.create(null);
     var activePluginURL = null;
     var storageSandboxActive = false;
-    // Count synchronous work only while evaluating the selected plugin.
     // Lampa Core background activity is not evidence of plugin behavior.
     function isPluginCall() {
         // Late ready/timer/promise handlers retain their authentic plugin owner
@@ -355,9 +354,12 @@
     }
 
     // 12. DOM Mutation Observer to detect created DOM elements & menu actions
+    var observer = null;
+    var recordDOMMutations = null;
     if (typeof global.MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
         try {
-            var observer = new MutationObserver(function (mutations) {
+            recordDOMMutations = function (mutations) {
+                if (!isPluginCall()) return;
                 mutations.forEach(function (m) {
                     if (m.addedNodes) {
                         for (var i = 0; i < m.addedNodes.length; i++) {
@@ -372,7 +374,7 @@
                                     className: String(className),
                                     text: text
                                 };
-                                if (isPluginCall()) domAdditions.push(info);
+                                domAdditions.push(info);
                                 recordEvent('INFO', '[DOMAddition]', 'DOM element inserted: <' + info.tag + '> ' + (action ? ('[data-action="' + action + '"]') : '') + ' class="' + className + '"');
 
                                 // Custom actions can have JS handlers. Do not invent a missing handler.
@@ -381,7 +383,8 @@
                         }
                     }
                 });
-            });
+            };
+            observer = new MutationObserver(recordDOMMutations);
             observer.observe(document.body, { childList: true, subtree: true });
         } catch (e) { /* ignore observer failure */ }
     }
@@ -395,7 +398,13 @@
             storageSandboxActive = true;
         },
         endPlugin: function () {
-            activePluginURL = null;
+            try {
+                // WebKit delivers observer callbacks after the evaluation turn.
+                // Drain the selected plugin's synchronous records while ownership is intact.
+                if (observer) recordDOMMutations(observer.takeRecords());
+            } finally {
+                activePluginURL = null;
+            }
         },
 
         // Optional observational smoke test after script registration, inside
@@ -517,6 +526,7 @@
             isolatedStorage = Object.create(null);
         },
         clear: function () {
+            if (observer) observer.takeRecords();
             activePluginURL = null;
             storageSandboxActive = false;
             events = [];

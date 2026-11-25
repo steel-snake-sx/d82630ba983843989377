@@ -64,6 +64,45 @@ final class LampaRuntimePresentationTests: XCTestCase {
             "A real trusted plugin row tap must reach AVPlayer, not stop at Component.add")
     }
 
+    func testPluginEpisodeQueueContinuesFromDirectToDeferredStream() {
+        let app = XCUIApplication()
+        continueAfterFailure = false
+        app.launchArguments = ["--uitesting", "--test-real-plugin-selection", "--test-real-plugin-episodes"]
+        app.launch()
+        let source = app.staticTexts["Apple Test Stream (BipBop 1080p)"]
+        XCTAssertTrue(source.waitForExistence(timeout: 65))
+        if !source.isHittable { app.webViews.firstMatch.swipeUp() }
+        XCTAssertTrue(source.isHittable)
+        source.tap()
+
+        let next = app.buttons["playerNextEpisodeButton"]
+        let identity = app.staticTexts["playerEpisodeIdentity"]
+        func assertEpisode(_ episode: Int) {
+            let current = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == true AND label == %@", "Сезон 1, серия \(episode)"),
+                object: identity
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [current], timeout: 15), .completed)
+        }
+        func tapNext() {
+            if !next.isHittable {
+                // Same production AVKit gesture path as the existing player tests.
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            XCTAssertTrue(next.waitForExistence(timeout: 8))
+            XCTAssertTrue(next.isHittable)
+            next.tap()
+        }
+
+        assertEpisode(1)
+        tapNext()
+        assertEpisode(2)
+        tapNext()
+        assertEpisode(3)
+        XCTAssertFalse(next.exists, "The final item must not offer an extra episode")
+        XCTAssertFalse(app.alerts["Следующая серия недоступна"].exists)
+    }
+
     func testLampaIsAnInteractiveFirstClassTab() {
         let app = XCUIApplication()
         continueAfterFailure = false

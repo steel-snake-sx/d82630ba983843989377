@@ -8,6 +8,7 @@ struct NativePluginCard: View {
     @State private var showConfirmEnable = false
     @State private var pendingHash: String?
     @State private var isPreparing = false
+    @State private var preparationTask: Task<Void, Never>?
 
     private var isSoma: Bool {
         plugin.urlString.lowercased().contains("soma")
@@ -49,24 +50,33 @@ struct NativePluginCard: View {
             .fixedSize()
             .accessibilityLabel("Включить \(plugin.name)")
             .accessibilityIdentifier("plugin_list_toggle_\(plugin.name)")
+            if isPreparing { ProgressView().accessibilityLabel("Загрузка кода") }
         }
+        .onDisappear { preparationTask?.cancel() }
         .alert("Включить плагин «\(plugin.name)»?", isPresented: $showConfirmEnable) {
             Button("Включить") {
                 if let hash = pendingHash { _ = manager.approveCachedScript(pluginID: plugin.id, expectedSHA256: hash) }
                 pendingHash = nil
             }
-            Button("Отмена", role: .cancel) { }
+            Button("Отмена", role: .cancel) { pendingHash = nil }
         } message: {
-            Text("Подтвердите запуск стороннего JavaScript. Если код плагина изменится, приложение запросит разрешение повторно.")
+            if let pendingHash {
+                Text("Подтвердите запуск стороннего JavaScript. Изменённый код потребует нового разрешения.\n\nSHA-256: \(pendingHash)")
+            }
         }
     }
 
     private func prepareApproval(for plugin: LampaPluginRecord) {
+        guard !isPreparing else { return }
         isPreparing = true
-        Task { @MainActor in
-            defer { isPreparing = false }
+        preparationTask = Task { @MainActor in
+            defer {
+                isPreparing = false
+                preparationTask = nil
+            }
             do {
                 let hash = try await manager.prepareScriptForApproval(pluginID: plugin.id)
+                try Task.checkCancellation()
                 guard let current = manager.installedPlugins.first(where: { $0.id == plugin.id }), !current.isEnabled else { return }
                 if manager.hasTrustedCachedScript(current) {
                     manager.toggle(plugin: current)
@@ -74,7 +84,10 @@ struct NativePluginCard: View {
                     pendingHash = hash
                     showConfirmEnable = true
                 }
-            } catch { manager.lastError = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled else { return }
+                manager.lastError = error.localizedDescription
+            }
         }
     }
 }

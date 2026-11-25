@@ -50,6 +50,7 @@ jobs:
           node --check iLampa/Resources/plugins/online_mod.js
           node tests/unit/test_suite_master.js
           node tests/unit/test_source_integrity.js
+          node tests/unit/test_design_lock_verification.js
           node tests/unit/test_bridge_runtime.js
           node tests/unit/test_sample_source_lifecycle.js
           node tests/unit/test_plugin_lab_probe.js
@@ -131,7 +132,7 @@ jobs:
           retention-days: 7
 
   unsigned-ipa:
-    needs: preflight
+    needs: [preflight, simulator]
     name: Compile and verify unsigned arm64 IPA
     runs-on: macos-26
     timeout-minutes: 90

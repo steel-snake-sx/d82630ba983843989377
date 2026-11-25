@@ -14,6 +14,8 @@ struct NativePluginDetailView: View {
     @State private var showConfirmEnable = false
     @State private var pendingHash: String?
     @State private var isPreparing = false
+    @State private var preparationTask: Task<Void, Never>?
+    @State private var approvalError: String?
     @State private var showTechnicalDetails = false
     @State private var showInteractiveLampa = false
     @AppStorage(DeveloperMode.preferenceKey) private var developerModeEnabled = false
@@ -69,6 +71,7 @@ struct NativePluginDetailView: View {
                     get: { self.plugin?.isEnabled ?? false },
                     set: { enabled in
                         guard let current = self.plugin, enabled != current.isEnabled else { return }
+                        approvalError = nil
                         if enabled && !manager.hasTrustedCachedScript(current) {
                             prepareApproval(for: current)
                         } else {
@@ -85,9 +88,11 @@ struct NativePluginDetailView: View {
                 if !manager.hasTrustedCachedScript(plugin),
                    let hash = manager.cachedScriptSHA256(for: plugin.urlString) {
                     Button("Подтвердить текущий код") {
+                        approvalError = nil
                         pendingHash = hash
                         showConfirmEnable = true
                     }
+                    .disabled(isPreparing)
                 }
                 if plugin.isEnabled && !manager.hasTrustedCachedScript(plugin),
                    manager.cachedScriptSHA256(for: plugin.urlString) == nil {
@@ -99,6 +104,11 @@ struct NativePluginDetailView: View {
                 }
                 if let error = plugin.errorDescription {
                     Text(error).font(.footnote).foregroundStyle(.red)
+                }
+                if isPreparing { ProgressView("Загрузка кода…") }
+                if let approvalError {
+                    Text(approvalError).font(.footnote).foregroundStyle(.red)
+                        .accessibilityIdentifier("pluginApprovalError")
                 }
             }
 
@@ -181,6 +191,7 @@ struct NativePluginDetailView: View {
         .sheet(isPresented: $showInteractiveLampa) {
             LampaWebSheetView()
         }
+        .onDisappear { preparationTask?.cancel() }
         .alert("Удалить плагин «\(plugin.name)»?", isPresented: $showConfirmRemove) {
             Button("Удалить", role: .destructive) {
                 if let current = self.plugin { manager.remove(plugin: current) }
@@ -192,23 +203,32 @@ struct NativePluginDetailView: View {
         }
         .confirmationDialog("Разрешить выполнение JavaScript?", isPresented: $showConfirmEnable, titleVisibility: .visible) {
             Button("Подтвердить и включить") {
-                if let hash = pendingHash {
-                    _ = manager.approveCachedScript(pluginID: plugin.id, expectedSHA256: hash)
+                if let hash = pendingHash,
+                   !manager.approveCachedScript(pluginID: plugin.id, expectedSHA256: hash) {
+                    approvalError = manager.lastError ?? "Не удалось подтвердить код плагина."
                 }
                 pendingHash = nil
             }
             Button("Отмена", role: .cancel) { pendingHash = nil }
         } message: {
-            Text("Код плагина выполнится в WebKit. Если он изменится, подтверждение потребуется повторно.")
+            if let pendingHash {
+                Text("Код плагина выполнится в WebKit. Если он изменится, потребуется повторное подтверждение.\n\nSHA-256: \(pendingHash)")
+            }
         }
     }
 
     private func prepareApproval(for plugin: LampaPluginRecord) {
+        guard !isPreparing else { return }
+        approvalError = nil
         isPreparing = true
-        Task { @MainActor in
-            defer { isPreparing = false }
+        preparationTask = Task { @MainActor in
+            defer {
+                isPreparing = false
+                preparationTask = nil
+            }
             do {
                 let hash = try await manager.prepareScriptForApproval(pluginID: plugin.id)
+                try Task.checkCancellation()
                 guard let current = manager.installedPlugins.first(where: { $0.id == plugin.id }) else { return }
                 if manager.hasTrustedCachedScript(current) {
                     if current.isEnabled && current.automaticRetryBlocked == true { manager.retry(plugin: current) }
@@ -218,7 +238,10 @@ struct NativePluginDetailView: View {
                     pendingHash = hash
                     showConfirmEnable = true
                 }
-            } catch { manager.lastError = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled else { return }
+                approvalError = error.localizedDescription
+            }
         }
     }
 

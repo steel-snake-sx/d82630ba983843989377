@@ -9,12 +9,13 @@ const probeCode = fs.readFileSync('iLampa/Resources/plugins/plugin_lab_probe.js'
 const eJsCode = fs.readFileSync('iLampa/Resources/plugins/e.js', 'utf8');
 
 // Set up simulated browser environment
-const domNodes = [];
-const menuList = {
-    append: function (item) {
-        domNodes.push(item);
-    }
-};
+function appendNode(node) {
+    // Browser MutationObserver does not call back synchronously from append().
+    globalObj.MutationObserverInstance.pending.push({ addedNodes: [node] });
+}
+function coreNode(action) {
+    return { nodeType: 1, tagName: 'DIV', getAttribute: () => action };
+}
 
 const $ = function (selector) {
     if (typeof selector === 'string' && selector.indexOf('<li') >= 0) {
@@ -41,13 +42,7 @@ const $ = function (selector) {
             eq: function (idx) {
                 return {
                     append: function (wrapper) {
-                        menuList.append(wrapper.node || wrapper);
-                        // Trigger probe DOM observation simulation
-                        if (globalObj.MutationObserverInstance && globalObj.MutationObserverInstance.callback) {
-                            globalObj.MutationObserverInstance.callback([{
-                                addedNodes: [wrapper.node || wrapper]
-                            }]);
-                        }
+                        appendNode(wrapper.node || wrapper);
                     }
                 };
             }
@@ -61,14 +56,18 @@ const $ = function (selector) {
     };
 };
 
-let observerCallback = null;
 class MockMutationObserver {
     constructor(cb) {
         this.callback = cb;
+        this.pending = [];
         globalObj.MutationObserverInstance = this;
     }
     observe() {}
-    disconnect() {}
+    takeRecords() { return this.pending.splice(0); }
+    deliver() {
+        const records = this.takeRecords();
+        if (records.length) this.callback(records);
+    }
 }
 
 const globalObj = {
@@ -105,6 +104,7 @@ assert.ok(globalObj.Lampa, 'Lampa namespace should be created');
 // Background initialization must never be charged to a plugin.
 globalObj.Lampa.Component.add('core_component', function () {});
 globalObj.Lampa.Storage.get('background_key');
+appendNode(coreNode('before_plugin'));
 assert.equal(globalObj.__pluginLab.getReport().registeredComponents.length, 0);
 assert.equal(Object.keys(globalObj.__pluginLab.getReport().apiTouches).length, 0);
 
@@ -116,8 +116,8 @@ globalObj.Lampa.Storage.set('account_user', 'script-attempt');
 assert.equal(globalObj.Lampa.Storage.get('account_user'), 'script-attempt');
 assert.equal(persistedStorage.account_user, 'real-user-value',
     'A plugin test must never write to persisted user settings');
-globalObj.__ilampaExecutingPluginURL = null;
 globalObj.__pluginLab.endPlugin();
+globalObj.__ilampaExecutingPluginURL = null;
 // Asynchronous plugin callbacks must also remain isolated.
 globalObj.Lampa.Storage.set('account_user', 'late-script-value');
 assert.equal(persistedStorage.account_user, 'real-user-value');
@@ -125,6 +125,8 @@ assert.equal(persistedStorage.account_user, 'real-user-value');
 // Post-execution Core activity cannot contaminate the finished plugin report.
 globalObj.Lampa.Component.add('later_core_component', function () {});
 globalObj.Lampa.Storage.get('background_key');
+appendNode(coreNode('after_plugin'));
+globalObj.MutationObserverInstance.deliver();
 assert.equal(globalObj.__pluginLab.getReport().registeredComponents.length, 1);
 
 // 3. Inspect report from probe
@@ -139,6 +141,7 @@ console.log('Platform Queries:', JSON.stringify(report.platformQueries, null, 2)
 assert.equal(report.registeredComponents.length, 1, 'Should register exit_m component');
 assert.equal(report.registeredComponents[0].name, 'exit_m');
 assert.equal(report.registeredComponents[0].hasNativeRenderer, false, 'exit_m should not have native renderer');
+assert.deepEqual(Array.from(report.domAdditions, row => row.action), ['exit_r']);
 
 // Registration and data-action alone are NOT proof of a UI or bridge failure.
 assert.equal(report.uiFailures.length, 0, 'No speculative compatibility failures');

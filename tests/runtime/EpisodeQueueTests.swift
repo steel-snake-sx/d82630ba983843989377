@@ -171,6 +171,56 @@ final class EpisodeQueueTests: XCTestCase {
         }
     }
 
+    func testDirectEpisodeRetainsDeferredPlaylistSessionForTheFollowingEpisode() {
+        let episodes = [
+            PlaylistItem(index: 0, seasonNumber: 2, episodeNumber: 7,
+                         title: "Seven", url: "https://media.example/7.mp4"),
+            PlaylistItem(index: 1, seasonNumber: 2, episodeNumber: 8,
+                         title: "Eight", url: "https://media.example/8.mp4"),
+            PlaylistItem(index: 2, seasonNumber: 2, episodeNumber: 9,
+                         title: "Nine", url: "", itemId: "document:5:0:2", deferred: true)
+        ]
+        let first = PlayPayload(url: episodes[0].url, subtitle: "Only episode seven", time: 41,
+            canonicalId: "urn:media:tmdb:tv:42", mediaType: "tv", season: 2, episode: 7,
+            currentStudio: "dub", currentStudioName: "Studio Dub", playlist: episodes,
+            plugin: "online_mod", pluginId: "online_mod", requestId: "document:5",
+            runtimeOrigin: "lampa_core", providerId: "online_mod", playlistId: "document:5")
+
+        let second = EpisodeQueue.playbackPayload(for: episodes[1], url: episodes[1].url, continuing: first)
+        XCTAssertEqual(second.id, first.id, "Do not replace the full-screen presentation")
+        XCTAssertEqual(second.playlistId, first.playlistId)
+        XCTAssertEqual(second.requestId, first.requestId)
+        XCTAssertEqual(second.runtimeOrigin, first.runtimeOrigin)
+        XCTAssertEqual(second.providerId, first.providerId)
+        XCTAssertEqual(second.currentStudioName, first.currentStudioName)
+        XCTAssertNil(second.subtitle)
+        XCTAssertEqual(second.episode, 8)
+        XCTAssertEqual(second.time, 0)
+        XCTAssertEqual(EpisodeQueue.nextEpisode(for: second)?.itemId, episodes[2].itemId)
+        XCTAssertEqual(EpisodeQueue.nextEpisode(for: second)?.deferred, true)
+    }
+
+    func testUnnumberedEntryIsNotTreatedAsTheNextEpisode() {
+        let entries = [
+            PlaylistItem(index: 0, seasonNumber: 2, episodeNumber: 7,
+                         title: "Seven", url: "https://media.example/7.mp4"),
+            PlaylistItem(index: 1, seasonNumber: nil, episodeNumber: nil,
+                         title: "Unknown", url: "https://media.example/untagged.mp4")
+        ]
+        let payload = PlayPayload(url: entries[0].url, mediaType: "tv", season: 2, episode: 7, playlist: entries)
+        guard case .unknown = EpisodeQueue.resolveNextEpisode(for: payload) else {
+            return XCTFail("A playlist ordering alone cannot establish the next episode")
+        }
+    }
+
+    func testReusedURLCannotAnchorAnUnrelatedEpisode() {
+        let entries = playlist([(1, 1, "https://media.example/shared"), (1, 2, "https://media.example/2")])
+        let payload = PlayPayload(url: entries[0].url, mediaType: "tv", season: 2, episode: 1, playlist: entries)
+        guard case .unknown = EpisodeQueue.resolveNextEpisode(for: payload) else {
+            return XCTFail("A matching URL must not bypass the season identity")
+        }
+    }
+
     func testNativeCatalogIdentitySurvivesPayloadSerialization() throws {
         let item = MediaItem(id: 42, title: nil, name: "Series", originalTitle: nil,
             originalName: nil, overview: nil, posterPath: nil, backdropPath: nil,

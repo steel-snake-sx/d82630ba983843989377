@@ -82,9 +82,21 @@
                         return {
                             title: s.title,
                             url: s.url,
+                            season: s.season,
+                            episode: s.episode,
                             quality: s.qualities
                         };
                     });
+                    if (object.ilampaFixtureEpisodes && index !== 2) {
+                        var deferredEntry = playlist[2];
+                        var resolvedURL = deferredEntry.url;
+                        deferredEntry.url = function (done) {
+                            setTimeout(function () {
+                                deferredEntry.url = resolvedURL;
+                                done();
+                            }, 80);
+                        };
+                    }
 
                     var first = {
                         title: item.title,

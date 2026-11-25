@@ -1137,6 +1137,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -1590,6 +1592,8 @@
                       },
                       vast_url: elem.vast_url,
                       vast_msg: elem.vast_msg,
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -2566,6 +2570,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -3777,6 +3783,8 @@
                     url: component.getDefaultQuality(elem.qualitys, elem.stream),
                     quality: component.renameQualityMap(elem.qualitys),
                     subtitles: elem.subtitles,
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -4217,6 +4225,8 @@
                     translate: {
                       tracks: elem.audio_tracks
                     },
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title,
                     headers: play_headers
@@ -4803,6 +4813,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -5520,6 +5532,8 @@
                   playlist.push({
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -6094,6 +6108,8 @@
                   playlist.push({
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -6802,6 +6818,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -7553,6 +7571,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -8141,6 +8161,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -8728,6 +8750,8 @@
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
                     subtitles: elem.subtitles,
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -9413,6 +9437,8 @@
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
                     subtitles: elem.subtitles,
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -9898,6 +9924,8 @@
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
                     subtitles: ex.subtitles,
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -10372,6 +10400,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -10813,6 +10843,8 @@
                   playlist.push({
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -11243,6 +11275,8 @@
                   playlist.push({
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });
@@ -11848,6 +11882,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -12555,6 +12591,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -13053,6 +13091,8 @@
                           call();
                         });
                       },
+                      season: elem.season,
+                      episode: elem.episode,
                       timeline: elem.timeline,
                       title: elem.title
                     };
@@ -13855,6 +13895,8 @@
                     url: component.getDefaultQuality(ex.quality, ex.file),
                     quality: component.renameQualityMap(ex.quality),
                     subtitles: ex.subtitles,
+                    season: elem.season,
+                    episode: elem.episode,
                     timeline: elem.timeline,
                     title: elem.title
                   });

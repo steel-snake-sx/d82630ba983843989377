@@ -1,7 +1,7 @@
 /**
  * iLampa — Final Design Lock Verification Suite
- * Validates complete conformance to C:\dev\ILampa\iLampa_Stage1_6_Final\docs\DESIGN_LOCK.md:
- * 1. 4-Tab Architecture & Canonical Search
+ * Source-level checks for the native design plus the 2.3.0 Lampa compatibility tab.
+ * 1. Native tabs, one shared Lampa runtime & canonical search
  * 2. 9 Settings Direct Destinations
  * 3. 4-Stage Transactional Batch Importer with 20-line Counting & Zero-Select Lock
  * 4. Compact Source Picker (iPhone XS 3-Facet Layout + Independent Sort + 2x03 Identity)
@@ -28,14 +28,16 @@ function runTest(name, testFn) {
 const rootDir = path.resolve(__dirname, '../..');
 
 // ====================================================================
-// Test 1: Four permanent tabs, one canonical SearchView
+// Test 1: Native tabs and one interactive Lampa tab, one canonical SearchView
 // ====================================================================
-runTest('Navigation — Каталог, Поиск, Моё, Настройки in one TabView', () => {
+runTest('Navigation — Каталог, Поиск, Моё, Настройки and Lampa in one TabView', () => {
     const content = fs.readFileSync(path.join(rootDir, 'iLampa/Sources/App/ContentView.swift'), 'utf8');
     for (const [index, label] of [['0', 'Каталог'], ['1', 'Поиск'], ['2', 'Моё'], ['3', 'Настройки']]) {
         assert(content.includes(`.tag(${index})`) && content.includes(`Label("${label}"`), `Missing tab ${index} ${label}`);
     }
-    assert(!content.includes('.tag(4)'), 'No fifth tab');
+    assert(/LampaRuntimeTabView\(\)\s*\.tabItem\s*\{\s*Label\("Lampa"[^\n]*\)\s*\}\s*\.tag\(4\)/.test(content),
+        'The compatibility tab must show LampaRuntimeTabView, not a second native source picker');
+    assert(!content.includes('.tag(5)'), 'Do not add an overflow tab');
     assert(content.includes('SearchView(onPlayRequest:'), 'Root must host the canonical SearchView');
 });
 
@@ -233,16 +235,15 @@ runTest('Design Lock Identity — Bundle ID, AppIcon, Version, Build Number, Git
     assert(infoPlist.includes('<string>com.steelsnake.ilampa</string>'), 'Info.plist must use com.steelsnake.ilampa');
 
     // Release identity: verify the source-of-truth and its checked-in plist agree.
-    // Codemagic increases CFBundleVersion during the build; checked-in base must
-    // already be above the previously delivered 2.0.1 (1002) release.
+    // The public package job advances the counter from the 2.3.0 build base.
     const marketingVersion = projectYml.match(/^\s*MARKETING_VERSION:\s*"([^"]+)"\s*$/m)?.[1];
     const baseBuild = Number(projectYml.match(/^\s*CURRENT_PROJECT_VERSION:\s*"(\d+)"\s*$/m)?.[1]);
     const projectPlistVersion = projectYml.match(/^\s*CFBundleShortVersionString:\s*"([^"]+)"\s*$/m)?.[1];
     const projectPlistBuild = Number(projectYml.match(/^\s*CFBundleVersion:\s*"(\d+)"\s*$/m)?.[1]);
     const plistMarketingVersion = infoPlist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
     const plistBuild = Number(infoPlist.match(/<key>CFBundleVersion<\/key>\s*<string>(\d+)<\/string>/)?.[1]);
-    assert.strictEqual(marketingVersion, '2.2.1', 'Current integration patch must be iLampa 2.2.1');
-    assert(Number.isInteger(baseBuild) && baseBuild >= 2000, 'Build base must be >= 2000');
+    assert.strictEqual(marketingVersion, '2.3.0', 'The candidate must identify itself as iLampa 2.3.0');
+    assert(Number.isInteger(baseBuild) && baseBuild >= 3000, '2.3.0 build base must be >= 3000');
     assert.strictEqual(projectPlistVersion, marketingVersion, 'project.yml Info.plist version must match MARKETING_VERSION');
     assert.strictEqual(projectPlistBuild, baseBuild, 'project.yml Info.plist build must match CURRENT_PROJECT_VERSION');
     assert.strictEqual(plistMarketingVersion, marketingVersion, 'Info.plist marketing version must match project.yml');

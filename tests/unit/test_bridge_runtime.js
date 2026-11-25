@@ -444,6 +444,47 @@ test('stale deferred stream completion cannot migrate to a newer playback select
     assert.deepEqual(plain(await pending), { success: false, error: 'stale-session' });
 });
 
+test('late playlists require the selected stream and replacement invalidates old episode handles', async () => {
+    const r = runtime(); r.show();
+    r.search({ id: 1399, title: 'Show', mediaType: 'tv',
+        canonicalId: 'urn:media:tmdb:tv:1399', season: 2, episode: 7 });
+    const row = r.onlineModRow({ season: 2, episode: 7, translate_voice: 'Studio Dub' });
+    r.dispatch(row, () => r.play({ url: 'https://stream.test/selected' }));
+    const play = r.received('lampaNative')[0];
+    const setPlaylist = entries => r.context.Lampa.Player.playlist(entries);
+    setPlaylist([{ season: 2, episode: 7, url: 'https://stream.test/unrelated' }]);
+    setPlaylist([{ season: 2, episode: 6, url: play.url }]);
+    assert.equal(r.received('lampaPlaylist').length, 0);
+
+    const first = { season: 2, episode: 7, url: play.url };
+    let late;
+    setPlaylist([first, { season: 2, episode: 8, url(done) { late = done; } }]);
+    const old = r.received('lampaPlaylist').at(-1).playlist[1].itemId;
+    const pending = r.bridge.resolvePlaylistItem(play.requestId, old);
+    setPlaylist([first, { season: 2, episode: 8, url: 'https://stream.test/replacement' }]);
+    const fresh = r.received('lampaPlaylist').at(-1).playlist[1].itemId;
+    assert.notEqual(old, fresh);
+
+    late('https://stream.test/obsolete');
+    assert.equal((await pending).success, false, 'Late completion must not apply after replacement');
+    assert.equal((await r.bridge.resolvePlaylistItem(play.requestId, old)).success, false);
+    assert.equal((await r.bridge.resolvePlaylistItem(play.requestId, fresh)).url, 'https://stream.test/replacement');
+    r.bridge.clearActiveSearchContext();
+    assert.equal((await r.bridge.resolvePlaylistItem(play.requestId, fresh)).success, false);
+});
+
+test('playlist position is not presented as an episode number for truncated source results', () => {
+    const r = runtime(); r.show();
+    r.search({ id: 1399, title: 'Show', mediaType: 'tv',
+        canonicalId: 'urn:media:tmdb:tv:1399', season: 2, episode: 7 });
+    const row = r.onlineModRow({ season: 2, episode: 7 });
+    const url = 'https://stream.test/episode-seven';
+    r.dispatch(row, () => r.play({ url, playlist: [{ url }, { url: 'https://stream.test/unknown-position' }] }));
+    const list = r.received('lampaNative')[0].playlist;
+    assert.equal(list[0].episodeNumber, 7, 'Only the exact selected stream may inherit the trusted row identity');
+    assert.equal(list[1].episodeNumber, null);
+});
+
 test('OnlineMod selected episode and voice override initial activity metadata and survive Player.play omission', () => {
     const r = runtime(); r.show();
     r.search({ id: 1399, title: 'Show', original_name: 'Original Show', mediaType: 'tv',

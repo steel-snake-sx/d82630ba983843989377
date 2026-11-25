@@ -13,6 +13,7 @@ struct PlayerControlsOverlayView: View {
     var onRestartRequested: () -> Void
     var onOpenInInfuse: () -> Void
     var onNextEpisodeTriggered: () -> Void
+    var onAutoNextCancelled: () -> Void
 
     @Binding var showSettingsSheet: Bool
     @Binding var showEpisodesSheet: Bool
@@ -118,11 +119,12 @@ struct PlayerControlsOverlayView: View {
                     .foregroundColor(.white)
                     .cornerRadius(6)
 
-                    Button(action: { isCountdownActive = false }) {
+                    Button(action: onAutoNextCancelled) {
                         Image(systemName: "xmark")
                             .font(.caption.bold())
                             .foregroundColor(.white.opacity(0.8))
                     }
+                    .accessibilityLabel("Отменить автопереход")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
