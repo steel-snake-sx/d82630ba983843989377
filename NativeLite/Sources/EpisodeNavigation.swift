@@ -9,6 +9,7 @@ struct EpisodeNavigation {
         case personal(provider: PersonalProvider, connection: UUID)
         case kodik(releaseID: String)
         case openCinema
+        case catalog(label: String)
 
         var label: String {
             switch self {
@@ -17,6 +18,7 @@ struct EpisodeNavigation {
             case .personal(let provider, _): return provider.rawValue
             case .kodik: return "Kodik"
             case .openCinema: return OpenCinemaSource.name
+            case .catalog(let label): return label
             }
         }
     }
@@ -37,6 +39,7 @@ struct EpisodeNavigation {
                 case .personal: return "personal:\(value)"
                 case .kodik: return value
                 case .openCinema: return "opencinema:\(value)"
+                case .catalog: return "catalog:\(value)"
                 }
             }
         }

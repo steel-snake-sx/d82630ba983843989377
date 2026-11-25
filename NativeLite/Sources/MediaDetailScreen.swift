@@ -13,6 +13,8 @@ struct MediaDetailScreen: View {
     let toggleSaved: (LibraryItem) -> Void
     let play: (MediaLink, WatchContext?) -> Void
     var initialVariant: PlaybackVariantPreference? = nil
+    var tmdbToken: String = ""
+    var onlineConfig: OnlineResolver.Configuration = .init()
     var resolveCatalogLinks: (() async throws -> [MediaLink])? = nil
 
     private typealias Episode = EpisodeNavigation.Episode
@@ -20,6 +22,7 @@ struct MediaDetailScreen: View {
     private typealias Season = EpisodeNavigation.Season
 
     @State private var metadata: StremioMetadata?
+    @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
     @State private var selection = EpisodeNavigation.Selection()
     @State private var movieVariants: [Variant] = []
@@ -36,6 +39,7 @@ struct MediaDetailScreen: View {
         case track(Track)
         case addon(manifestDigest: String, name: String)
         case publicMedia
+        case online(name: String)
 
         var label: String {
             switch self {
@@ -43,6 +47,7 @@ struct MediaDetailScreen: View {
             case .track(let track): return track.label
             case .addon(_, let name): return name
             case .publicMedia: return PublicMediaSource.name
+            case .online(let name): return name
             }
         }
 
@@ -52,6 +57,7 @@ struct MediaDetailScreen: View {
             case .track(let track): return .track(track)
             case .addon(let digest, _): return .addon(manifestDigest: digest)
             case .publicMedia: return .publicMedia
+            case .online(let name): return .online(name: name)
             }
         }
     }
@@ -85,7 +91,15 @@ struct MediaDetailScreen: View {
         let personalID: String?
         let publicMedia: Bool
         let catalog: Bool
-        var needsResolution: Bool { stremioID != nil || personalID != nil || publicMedia || catalog }
+        let imdbID: String?
+        let onlineConfig: OnlineResolver.Configuration
+        var needsResolution: Bool {
+            stremioID != nil || personalID != nil || publicMedia || catalog
+                || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled
+                || onlineConfig.hdRezkaEnabled || onlineConfig.filmixEnabled
+                || (onlineConfig.anixartKodikEnabled && episodeID != nil)
+                || imdbID != nil
+        }
     }
 
     private struct Resolution {
@@ -119,7 +133,9 @@ struct MediaDetailScreen: View {
         }
         return Lookup(loaded: detailsLoaded, episodeID: selection.episode, stremioID: stremioID, personalID: personalID,
                       publicMedia: !requiresEpisode && PublicMediaSource.handles(item.id),
-                      catalog: !requiresEpisode && item.sources.isEmpty && resolveCatalogLinks != nil)
+                      catalog: !requiresEpisode && item.sources.isEmpty && resolveCatalogLinks != nil,
+                      imdbID: resolvedIMDbID,
+                      onlineConfig: onlineConfig)
     }
 
     var body: some View {
@@ -566,13 +582,49 @@ struct MediaDetailScreen: View {
                 warnings.append("Подключи эту медиатеку \(reference.provider.rawValue) во вкладке «Источники».")
             }
         }
+        var imdbCandidate: String? = {
+            if let stremioID = item.stremio?.itemID,
+               stremioID.range(of: #"^tt\d+$"#, options: .regularExpression) != nil {
+                return stremioID
+            }
+            return nil
+        }()
+        if imdbCandidate == nil, let tmdbID = item.catalogTMDBID ?? Self.extractTMDBID(from: item.id) {
+            imdbCandidate = await TMDBCatalog(session: session, token: tmdbToken)
+                .externalIMDbID(tmdbID: tmdbID, isSeries: item.kind == .series)
+        }
+        if item.kind == .series, episodes.isEmpty,
+           let tmdbID = item.catalogTMDBID ?? Self.extractTMDBID(from: item.id) {
+            let seasons = await TMDBCatalog(session: session, token: tmdbToken).tvSeasons(tmdbID: tmdbID)
+            for s in seasons {
+                for ep in 1...min(s.episodeCount, 200) {
+                    episodes.append(Episode(id: .init(track: .catalog(label: "Серии"), value: "\(s.season):\(ep)"),
+                                            season: String(s.season), number: String(ep), title: nil))
+                }
+            }
+        }
+        if item.kind == .series || item.anime == true, episodes.isEmpty,
+           item.kind != .movie {
+            let count = min(max(item.episodeCount ?? 12, 1), 300)
+            for ep in 1...count {
+                episodes.append(Episode(id: .init(track: .catalog(label: "Серии"), value: "1:\(ep)"),
+                                        season: "1", number: String(ep), title: nil))
+            }
+        }
         guard !Task.isCancelled else { return }
+        resolvedIMDbID = imdbCandidate
         let lineup = EpisodeNavigation(episodes)
         navigation = lineup
         select(lineup.initialSelection(historyID: initialEpisode))
         movieVariants = standalone
         detailWarnings = warnings
         detailsLoaded = true
+    }
+
+    private static func extractTMDBID(from itemID: String) -> Int? {
+        let parts = itemID.split(separator: ":")
+        guard parts.count == 3, parts[0] == "tmdb", let id = Int(parts[2]) else { return nil }
+        return id
     }
 
     @MainActor private func refresh(_ request: Lookup) async {
@@ -598,15 +650,34 @@ struct MediaDetailScreen: View {
                 problems.append("\(personalConnection.provider.rawValue): не удалось получить видео.")
             }
         }
-        if let reference = item.stremio, let stremioID = request.stremioID {
-            let streamReference = StremioReference(type: reference.type, itemID: stremioID)
-            for endpoint in reference.allowedEndpoints(endpoints) {
+        let stremioTarget: (ref: StremioReference, videoID: String?)? = {
+            if let reference = item.stremio, let stremioID = request.stremioID {
+                return (StremioReference(type: reference.type, itemID: stremioID, scope: reference.scope),
+                        request.episodeID == nil ? nil : stremioID)
+            }
+            if let imdb = request.imdbID {
+                let type = item.kind == .series ? "series" : "movie"
+                let ep = request.episodeID.flatMap(navigation.episode)
+                let videoID: String? = ep.map {
+                    let s = $0.season.flatMap(Int.init) ?? 1
+                    let e = $0.number.flatMap(Int.init) ?? 1
+                    return "\(imdb):\(s):\(e)"
+                }
+                if type == "movie" || videoID != nil {
+                    return (StremioReference(type: type, itemID: imdb), videoID)
+                }
+            }
+            return nil
+        }()
+        if let target = stremioTarget {
+            let streamReference = StremioReference(type: target.ref.type, itemID: target.videoID ?? target.ref.itemID)
+            for endpoint in target.ref.allowedEndpoints(endpoints) {
                 guard !Task.isCancelled else { return }
                 let source = StremioSource(session: session, endpoint: endpoint)
                 do {
                     let manifest = try await source.manifest()
                     if manifest.provides("stream", item: streamReference) {
-                        let links = try await source.streams(reference, videoID: request.episodeID == nil ? nil : stremioID)
+                        let links = try await source.streams(target.ref, videoID: target.videoID)
                         let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
                         let label = name.isEmpty ? endpoint.manifest.host ?? "Stremio" : String(name.prefix(120))
                         results += links.map { Variant(source: .addon(manifestDigest: endpoint.identity, name: label), link: $0) }
@@ -624,6 +695,18 @@ struct MediaDetailScreen: View {
             } catch {
                 problems.append("\(PublicMediaSource.name): видео недоступно.")
             }
+        }
+        let selectedEpisode = request.episodeID.flatMap(navigation.episode)
+        let seasonNum = selectedEpisode.flatMap { $0.season.flatMap(Int.init) ?? 1 }
+        let episodeNum = selectedEpisode.flatMap { $0.number.flatMap(Int.init) }
+        if !requiresEpisode || episodeNum != nil {
+            let online = await OnlineResolver(session: session, config: request.onlineConfig)
+                .resolveStreams(for: item, imdbID: request.imdbID, season: seasonNum, episode: episodeNum)
+            guard !Task.isCancelled else { return }
+            for entry in online.variants {
+                results.append(Variant(source: .online(name: entry.sourceName), link: entry.link))
+            }
+            problems.append(contentsOf: online.warnings)
         }
         guard !Task.isCancelled, request == lookup else { return }
         resolution = Resolution(request: request, variants: results, warnings: problems)

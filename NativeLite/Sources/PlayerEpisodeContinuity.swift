@@ -9,6 +9,7 @@ struct PlaybackVariantPreference: Codable, Hashable {
         case track(EpisodeNavigation.Track)
         case addon(manifestDigest: String)
         case publicMedia
+        case online(name: String)
     }
 
     let source: Source

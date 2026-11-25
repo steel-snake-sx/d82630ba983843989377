@@ -1,0 +1,211 @@
+import Foundation
+
+/// Resolves Kodik embed pages (`kodik.info`, `kodikplayer.com`, `aniqit.com`)
+/// into direct HLS/MP4 streams using the `/ftor` endpoint and ROT18+Base64
+/// decoder ported from Compass `bridges/server.js`.
+enum KodikStreamResolver {
+    private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    static func decodeSrc(_ encoded: String) -> String? {
+        var rotated = String()
+        rotated.reserveCapacity(encoded.count)
+        for scalar in encoded.unicodeScalars {
+            let v = scalar.value
+            if (65...90).contains(v) {
+                rotated.append(Character(UnicodeScalar(((v - 65 + 18) % 26) + 65)!))
+            } else if (97...122).contains(v) {
+                rotated.append(Character(UnicodeScalar(((v - 97 + 18) % 26) + 97)!))
+            } else {
+                rotated.append(Character(scalar))
+            }
+        }
+        let remainder = rotated.count % 4
+        if remainder != 0 {
+            rotated += String(repeating: "=", count: 4 - remainder)
+        }
+        guard let data = Data(base64Encoded: rotated),
+              var decoded = String(data: data, encoding: .utf8) else { return nil }
+        if decoded.hasPrefix("//") { decoded = "https:" + decoded }
+        return httpsURL(decoded)?.absoluteString
+    }
+
+    static func resolve(embedURL: URL, voice: String? = nil, session: URLSession) async -> [MediaLink] {
+        var pageReq = URLRequest(url: embedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        pageReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        pageReq.setValue("https://anixart.tv/", forHTTPHeaderField: "Referer")
+
+        guard let htmlData = try? await boundedHTTPSData(session: session, request: pageReq, limit: 1024 * 1024),
+              let html = String(data: htmlData, encoding: .utf8) else { return [] }
+
+        guard let vHash = firstMatch(#"vInfo\.hash\s*=\s*['"]([^'"]+)['"]"#, in: html),
+              let vId = firstMatch(#"vInfo\.id\s*=\s*['"]([^'"]+)['"]"#, in: html),
+              let vType = firstMatch(#"vInfo\.type\s*=\s*['"]([^'"]+)['"]"#, in: html) else {
+            return []
+        }
+
+        let host = embedURL.host ?? "kodikplayer.com"
+        let endpoints = Array(Set(["https://\(host)/ftor", "https://kodikplayer.com/ftor"]))
+        var bodyParts = URLComponents()
+        bodyParts.queryItems = [
+            .init(name: "type", value: vType),
+            .init(name: "hash", value: vHash),
+            .init(name: "id", value: vId)
+        ]
+        let bodyData = Data((bodyParts.percentEncodedQuery ?? "").utf8)
+
+        for endpoint in endpoints {
+            guard let ftorURL = URL(string: endpoint) else { continue }
+            var req = URLRequest(url: ftorURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            req.httpMethod = "POST"
+            req.httpBody = bodyData
+            req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(embedURL.absoluteString, forHTTPHeaderField: "Referer")
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+            guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 512 * 1024),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let linksMap = json["links"] as? [String: [[String: Any]]] else { continue }
+
+            var resolved: [MediaLink] = []
+            let sortedQualities = linksMap.keys.sorted { (Int($0) ?? 0) > (Int($1) ?? 0) }
+            for q in sortedQualities {
+                guard let first = linksMap[q]?.first,
+                      let rawSrc = first["src"] as? String,
+                      let url = decodeSrc(rawSrc) else { continue }
+                let qLabel = q.allSatisfy(\.isNumber) ? "\(q)p" : q
+                let voicePart = voice.map { " · \($0)" } ?? ""
+                resolved.append(MediaLink(title: "Kodik\(voicePart) · \(qLabel)",
+                                          url: url,
+                                          voice: voice,
+                                          quality: qLabel))
+            }
+            if !resolved.isEmpty { return resolved }
+        }
+        return []
+    }
+
+    private static func firstMatch(_ pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[range])
+    }
+}
+
+/// Anixart + Kodik anime stream resolver ported from Compass `bridges/server.js`.
+/// Works without a Kodik API token by querying `api.anixart.tv` and resolving
+/// Kodik player embeds natively.
+struct AnixartSource {
+    struct Release: Decodable, Sendable {
+        let id: Int
+        let title_ru: String?
+        let title_original: String?
+        let year: String?
+        let episodes_total: Int?
+    }
+
+    struct Dubber: Decodable, Sendable {
+        let id: Int
+        let name: String
+    }
+
+    struct SourceEntry: Decodable, Sendable {
+        let id: Int
+        let name: String
+    }
+
+    struct EpisodeEntry: Decodable, Sendable {
+        let position: Int?
+        let url: String?
+    }
+
+    let session: URLSession
+
+    private static let priorityDubbers = [
+        "Studio Band", "Студийная банда", "AniLibria", "АниЛибрия", "AniDUB", "АниДАБ",
+        "SHIZA Project", "Dream Cast", "TVShows", "Kansai", "Кансай", "AniFilm",
+        "AniMedia", "АниМедиа", "AniStar", "АниСтар", "Amazing Dubbing", "2x2"
+    ]
+
+    func search(queries: [String]) async -> Release? {
+        for raw in queries {
+            let clean = raw.replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            guard let url = URL(string: "https://api.anixart.tv/search/releases/0") else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": clean, "searchBy": 0])
+
+            struct Response: Decodable { let content: [Release]? }
+            guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024),
+                  let decoded = try? JSONDecoder().decode(Response.self, from: data),
+                  let releases = decoded.content, !releases.isEmpty else { continue }
+
+            if let series = releases.first(where: {
+                ($0.episodes_total ?? 0) > 3 &&
+                $0.title_ru?.contains("Фильм") != true &&
+                $0.title_ru?.contains("Рекап") != true
+            }) {
+                return series
+            }
+            return releases[0]
+        }
+        return nil
+    }
+
+    func resolveStreams(releaseID: Int, episode: Int) async -> [MediaLink] {
+        struct TypesResp: Decodable { let types: [Dubber]? }
+        guard let typesURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)"),
+              let typesData = try? await boundedHTTPSData(session: session, url: typesURL),
+              let types = try? JSONDecoder().decode(TypesResp.self, from: typesData).types else { return [] }
+
+        let dubbers = types
+            .filter { !$0.name.localizedCaseInsensitiveContains("Субтитры") }
+            .sorted { a, b in
+                let ia = Self.priorityDubbers.firstIndex { a.name.localizedCaseInsensitiveContains($0) }
+                let ib = Self.priorityDubbers.firstIndex { b.name.localizedCaseInsensitiveContains($0) }
+                switch (ia, ib) {
+                case let (x?, y?): return x < y
+                case (_?, nil): return true
+                case (nil, _?): return false
+                case (nil, nil): return false
+                }
+            }
+            .prefix(5)
+
+        return await withTaskGroup(of: [MediaLink].self) { group in
+            for dubber in dubbers {
+                group.addTask {
+                    await resolveDubber(releaseID: releaseID, dubber: dubber, episode: episode)
+                }
+            }
+            var all: [MediaLink] = []
+            for await batch in group { all.append(contentsOf: batch) }
+            return all
+        }
+    }
+
+    private func resolveDubber(releaseID: Int, dubber: Dubber, episode: Int) async -> [MediaLink] {
+        struct SourcesResp: Decodable { let sources: [SourceEntry]? }
+        struct EpisodesResp: Decodable { let episodes: [EpisodeEntry]? }
+
+        guard let srcURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)"),
+              let srcData = try? await boundedHTTPSData(session: session, url: srcURL),
+              let firstSrc = try? JSONDecoder().decode(SourcesResp.self, from: srcData).sources?.first,
+              let epsURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)/\(firstSrc.id)"),
+              let epsData = try? await boundedHTTPSData(session: session, url: epsURL),
+              let episodes = try? JSONDecoder().decode(EpisodesResp.self, from: epsData).episodes,
+              !episodes.isEmpty else { return [] }
+
+        let epObj = episodes.first { $0.position == episode }
+            ?? (episode > 0 && episode <= episodes.count ? episodes[episode - 1] : episodes.first)
+        guard let rawURL = epObj?.url, rawURL.contains("kodik"),
+              let embedURL = httpsURL(rawURL) else { return [] }
+
+        return await KodikStreamResolver.resolve(embedURL: embedURL, voice: dubber.name, session: session)
+    }
+}

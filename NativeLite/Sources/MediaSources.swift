@@ -260,24 +260,138 @@ struct MediaFeed {
 }
 
 struct TMDBCatalog {
+    static let defaultAPIKey = "4ef0d7355d9ffb5151e987764708ce96"
+
+    enum Shelf: String, CaseIterable {
+        case trending = "В тренде"
+        case popularMovies = "Популярные фильмы"
+        case popularSeries = "Популярные сериалы"
+        case anime = "Популярное аниме"
+        case topMovies = "Лучшие фильмы"
+
+        var path: String {
+            switch self {
+            case .trending: return "trending/all/week"
+            case .popularMovies: return "movie/popular"
+            case .popularSeries: return "tv/popular"
+            case .anime: return "discover/tv"
+            case .topMovies: return "movie/top_rated"
+            }
+        }
+
+        var defaultKind: String? {
+            switch self {
+            case .trending: return nil
+            case .popularMovies, .topMovies: return "movie"
+            case .popularSeries, .anime: return "tv"
+            }
+        }
+
+        var extraQuery: [URLQueryItem] {
+            switch self {
+            case .anime:
+                return [
+                    .init(name: "with_genres", value: "16"),
+                    .init(name: "with_original_language", value: "ja"),
+                    .init(name: "sort_by", value: "popularity.desc")
+                ]
+            default:
+                return []
+            }
+        }
+    }
+
     let session: URLSession
     let token: String
+
+    init(session: URLSession, token: String = "") {
+        self.session = session
+        self.token = token
+    }
 
     func load(query: String) async throws -> [LibraryItem] {
         let trending = query.isEmpty
         var parts = URLComponents(string: "https://api.themoviedb.org/3/\(trending ? "trending/all/week" : "search/multi")")!
         parts.queryItems = [URLQueryItem(name: "language", value: "ru-RU")]
         if !trending { parts.queryItems?.append(.init(name: "query", value: query)) }
-        var request = URLRequest(url: parts.url!, timeoutInterval: 15)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let request = authorizedRequest(for: parts)
         let data = try await boundedHTTPSData(session: session, request: request, delegate: NoRedirects())
         return try Self.decode(data)
     }
 
-    static func decode(_ data: Data) throws -> [LibraryItem] {
+    func homeShelves() async throws -> [CatalogIdentityShelf] {
+        let shelves = await withTaskGroup(of: (Int, CatalogIdentityShelf?).self) { group in
+            for (index, shelf) in Shelf.allCases.enumerated() {
+                group.addTask {
+                    var parts = URLComponents(string: "https://api.themoviedb.org/3/\(shelf.path)")!
+                    parts.queryItems = [.init(name: "language", value: "ru-RU")] + shelf.extraQuery
+                    let request = authorizedRequest(for: parts)
+                    guard let data = try? await boundedHTTPSData(session: session, request: request, delegate: NoRedirects()),
+                          let items = try? Self.decode(data, defaultMediaType: shelf.defaultKind, isAnimeShelf: shelf == .anime),
+                          !items.isEmpty else {
+                        return (index, nil)
+                    }
+                    return (index, CatalogIdentityShelf(id: "tmdb-\(shelf.path)", title: shelf.rawValue, items: items))
+                }
+            }
+            var result: [(Int, CatalogIdentityShelf)] = []
+            for await (index, shelf) in group {
+                if let shelf { result.append((index, shelf)) }
+            }
+            return result.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+        try Task.checkCancellation()
+        guard !shelves.isEmpty else { throw MediaLocationError.invalidCatalog }
+        return shelves
+    }
+
+    func externalIMDbID(tmdbID: Int, isSeries: Bool) async -> String? {
+        let kind = isSeries ? "tv" : "movie"
+        let parts = URLComponents(string: "https://api.themoviedb.org/3/\(kind)/\(tmdbID)/external_ids")!
+        let request = authorizedRequest(for: parts)
+        struct Resp: Decodable { let imdb_id: String? }
+        guard let data = try? await boundedHTTPSData(session: session, request: request, delegate: NoRedirects()),
+              let resp = try? JSONDecoder().decode(Resp.self, from: data),
+              let imdb = resp.imdb_id, imdb.range(of: #"^tt\d+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return imdb
+    }
+
+    func tvSeasons(tmdbID: Int) async -> [(season: Int, episodeCount: Int)] {
+        var parts = URLComponents(string: "https://api.themoviedb.org/3/tv/\(tmdbID)")!
+        parts.queryItems = [.init(name: "language", value: "ru-RU")]
+        let request = authorizedRequest(for: parts)
+        struct Season: Decodable { let season_number: Int; let episode_count: Int }
+        struct Resp: Decodable { let seasons: [Season]? }
+        guard let data = try? await boundedHTTPSData(session: session, request: request, delegate: NoRedirects()),
+              let resp = try? JSONDecoder().decode(Resp.self, from: data),
+              let seasons = resp.seasons else { return [] }
+        return seasons
+            .filter { $0.season_number > 0 && $0.episode_count > 0 }
+            .sorted { $0.season_number < $1.season_number }
+            .map { ($0.season_number, $0.episode_count) }
+    }
+
+    private func authorizedRequest(for components: URLComponents) -> URLRequest {
+        var parts = components
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            var items = parts.queryItems ?? []
+            items.append(.init(name: "api_key", value: Self.defaultAPIKey))
+            parts.queryItems = items
+        }
+        var request = URLRequest(url: parts.url!, timeoutInterval: 15)
+        if !trimmed.isEmpty {
+            request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    static func decode(_ data: Data, defaultMediaType: String? = nil, isAnimeShelf: Bool = false) throws -> [LibraryItem] {
         struct Result: Decodable {
             let id: Int
-            let media_type: String
+            let media_type: String?
             let title: String?
             let name: String?
             let original_title: String?
@@ -292,14 +406,19 @@ struct TMDBCatalog {
         }
         struct Response: Decodable { let results: [Result] }
         return try JSONDecoder().decode(Response.self, from: data).results.compactMap {
-            guard ["movie", "tv"].contains($0.media_type), let title = $0.title ?? $0.name else { return nil }
-            return LibraryItem(id: "tmdb:\($0.media_type):\($0.id)", title: title,
+            guard let mediaType = $0.media_type ?? defaultMediaType,
+                  ["movie", "tv"].contains(mediaType),
+                  let title = $0.title ?? $0.name else { return nil }
+            let isAnime = isAnimeShelf || ($0.genre_ids?.contains(16) == true && mediaType == "tv")
+            return LibraryItem(id: "tmdb:\(mediaType):\($0.id)", title: title,
                                overview: $0.overview ?? "", poster: artwork($0.poster_path, width: 342),
-                               kind: $0.media_type == "movie" ? .movie : .series,
+                               kind: mediaType == "movie" ? .movie : .series,
+                               anime: isAnime ? true : nil,
                                year: ($0.release_date ?? $0.first_air_date).flatMap { Int($0.prefix(4)) },
                                rating: $0.vote_average, originalTitle: $0.original_title ?? $0.original_name,
                                backdrop: artwork($0.backdrop_path, width: 780),
-                               genres: $0.genre_ids?.compactMap { genreNames[$0] })
+                               genres: $0.genre_ids?.compactMap { genreNames[$0] },
+                               catalogTMDBID: $0.id)
         }
     }
 

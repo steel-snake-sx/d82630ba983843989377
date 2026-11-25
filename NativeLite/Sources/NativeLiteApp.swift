@@ -19,14 +19,29 @@ private struct LibraryScreen: View {
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
+    @AppStorage("tmdb-enabled") private var tmdbEnabled = true
     @AppStorage("prelinger-enabled") private var prelingerEnabled = true
-    @AppStorage("open-cinema-enabled") private var openCinemaEnabled = true
+    @AppStorage("open-cinema-enabled") private var openCinemaEnabled = false
+    @AppStorage("cdnvideohub-enabled") private var cdnVideoHubEnabled = true
+    @AppStorage("collaps-enabled") private var collapsEnabled = true
+    @AppStorage("hdrezka-enabled") private var hdRezkaEnabled = true
+    @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://rezka.ag"
+    @AppStorage("filmix-enabled") private var filmixEnabled = true
+    @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
+    @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
     @State private var feedURLs = AddonSettings.load("catalog-feeds-v1")
     @State private var feedInput = ""
     @State private var addonInput = ""
     @State private var addons = AddonSettings.load()
     @State private var kodikToken = AddonSettings.load("kodik-token-v1").first ?? ""
     @State private var kodikInput = ""
+    @State private var hdRezkaCookies = AddonSettings.load("hdrezka-cookies-v1").first ?? ""
+    @State private var hdRezkaUsername = ""
+    @State private var hdRezkaPassword = ""
+    @State private var hdRezkaCookieInput = ""
+    @State private var hdRezkaLoggingIn = false
+    @State private var filmixToken = AddonSettings.load("filmix-token-v1").first ?? ""
+    @State private var filmixInput = ""
     @State private var personalConnections = PersonalConnection.load()
     @State private var personalProvider: PersonalProvider = .jellyfin
     @State private var personalAddress = ""
@@ -65,7 +80,21 @@ private struct LibraryScreen: View {
     private var refreshID: RefreshID {
         RefreshID(query: query.trimmingCharacters(in: .whitespacesAndNewlines), feeds: feedURLs,
                   addons: addons, shikimori: shikimoriEnabled, anilibria: aniLibriaEnabled,
-                  cinemeta: cinemetaEnabled, prelinger: prelingerEnabled, openCinema: openCinemaEnabled, reload: reload)
+                  cinemeta: cinemetaEnabled, tmdb: tmdbEnabled, prelinger: prelingerEnabled,
+                  openCinema: openCinemaEnabled, reload: reload)
+    }
+    private var onlineConfig: OnlineResolver.Configuration {
+        OnlineResolver.Configuration(
+            cdnVideoHubEnabled: cdnVideoHubEnabled,
+            collapsEnabled: collapsEnabled,
+            hdRezkaEnabled: hdRezkaEnabled,
+            hdRezkaMirror: hdRezkaMirror,
+            hdRezkaCookies: hdRezkaCookies,
+            filmixEnabled: filmixEnabled,
+            filmixToken: filmixToken,
+            anixartKodikEnabled: anixartKodikEnabled,
+            aniLibriaEnabled: aniLibriaEnabled
+        )
     }
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
 
@@ -94,13 +123,12 @@ private struct LibraryScreen: View {
                         }
                     }
                     Section("Каталоги") {
-                        Toggle("Blender Open Movies · видео без аккаунта", isOn: $openCinemaEnabled)
-                        Link("Лицензии открытых фильмов",
-                             destination: URL(string: "https://github.com/steel-snake-sx/ILampa-CI/blob/integration/native-lite/NativeLite/OPEN-CINEMA.md")!)
+                        Toggle("TMDB · фильмы, сериалы и аниме", isOn: $tmdbEnabled)
                         Toggle("Shikimori · каталог аниме", isOn: $shikimoriEnabled)
                         Toggle("AniLibria · каталог и видео", isOn: $aniLibriaEnabled)
                         Toggle("Cinemeta · фильмы и сериалы", isOn: $cinemetaEnabled)
                         Toggle("Prelinger · архивные фильмы", isOn: $prelingerEnabled)
+                        Toggle("Blender Open Movies · демо", isOn: $openCinemaEnabled)
                         ForEach(feedURLs, id: \.self) { feed in
                             Text(httpsURL(feed)?.host ?? "Каталог")
                         }
@@ -141,6 +169,31 @@ private struct LibraryScreen: View {
                         Text("TMDB дополняет встроенные каталоги. Для доступа нужен собственный токен.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    Section("Онлайн-источники") {
+                        Toggle("CDN VideoHub · прямой плеер", isOn: $cdnVideoHubEnabled)
+                        Toggle("Collaps · HLS и субтитры", isOn: $collapsEnabled)
+                        Toggle("Filmix · фильмы и сериалы", isOn: $filmixEnabled)
+                        if filmixEnabled {
+                            SecureField("Filmix PRO-токен (необязательно)", text: $filmixInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Сохранить токен Filmix") {
+                                guard let value = validToken(filmixInput) else { error = "Проверь токен Filmix."; return }
+                                guard storeCredential(value, account: "filmix-token-v1") else { return }
+                                filmixToken = value
+                                filmixInput = ""
+                            }
+                            .disabled(filmixInput.isEmpty)
+                            if !filmixToken.isEmpty {
+                                Button("Сбросить токен Filmix", role: .destructive) {
+                                    guard storeCredential("", account: "filmix-token-v1") else { return }
+                                    filmixToken = ""
+                                }
+                            }
+                        }
+                        Toggle("Kodik через Anixart (аниме без токена)", isOn: $anixartKodikEnabled)
+                    }
+                    hdRezkaSettings
                     Section("Источники Stremio") {
                         ForEach(addons, id: \.self) { address in Text(httpsURL(address)?.host ?? "Stremio") }
                             .onDelete { offsets in
@@ -158,6 +211,14 @@ private struct LibraryScreen: View {
                                 if !addons.contains(address) { updateAddons(addons + [address]) }
                                 addonInput = ""
                             } catch { self.error = "Нужна ссылка HTTPS или stremio://, оканчивающаяся на manifest.json." }
+                        }
+                        ForEach(Self.builtInStremioPresets, id: \.url) { preset in
+                            if !addons.contains(preset.url) {
+                                Button("+ \(preset.title)") {
+                                    guard addons.count < 8 else { error = "Можно подключить до 8 источников Stremio."; return }
+                                    updateAddons(addons + [preset.url])
+                                }
+                            }
                         }
                     }
                     Section("Kodik") {
@@ -248,6 +309,73 @@ private struct LibraryScreen: View {
             .autocorrectionDisabled()
             .keyboardType(.URL)
     }
+
+    private var hdRezkaSettings: some View {
+        Section("HDRezka") {
+            Toggle("Включить HDRezka", isOn: $hdRezkaEnabled)
+            if hdRezkaEnabled {
+                address("Зеркало (по умолчанию https://rezka.ag)", text: $hdRezkaMirror)
+                if hdRezkaCookies.isEmpty {
+                    TextField("Логин или email", text: $hdRezkaUsername)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Пароль", text: $hdRezkaPassword)
+                    Button(hdRezkaLoggingIn ? "Вход…" : "Войти в аккаунт HDRezka") {
+                        Task { await loginHDRezka() }
+                    }
+                    .disabled(hdRezkaLoggingIn || hdRezkaUsername.isEmpty || hdRezkaPassword.isEmpty)
+
+                    SecureField("Или вставьте cookie (dle_user_id=...; dle_password=...)", text: $hdRezkaCookieInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Импортировать cookie-сессию") {
+                        let raw = hdRezkaCookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !raw.isEmpty, raw.contains("=") else {
+                            error = "Введите корректную строку cookie (например, dle_user_id=...; dle_password=...)."
+                            return
+                        }
+                        guard storeCredential(raw, account: "hdrezka-cookies-v1") else { return }
+                        hdRezkaCookies = raw
+                        hdRezkaCookieInput = ""
+                    }
+                    .disabled(hdRezkaCookieInput.isEmpty)
+                } else {
+                    Text("Сессия HDRezka сохранена (используется для Premium/VIP и доступа к зеркалу).")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Выйти из HDRezka", role: .destructive) {
+                        guard storeCredential("", account: "hdrezka-cookies-v1") else { return }
+                        hdRezkaCookies = ""
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func loginHDRezka() async {
+        hdRezkaLoggingIn = true
+        defer { hdRezkaLoggingIn = false }
+        let source = HDRezkaSource(session: Self.session, mirrorString: hdRezkaMirror)
+        do {
+            let cookies = try await HDRezkaSource.login(mirror: source.mirror,
+                                                        username: hdRezkaUsername,
+                                                        password: hdRezkaPassword,
+                                                        session: Self.session)
+            guard storeCredential(cookies, account: "hdrezka-cookies-v1") else { return }
+            hdRezkaCookies = cookies
+            hdRezkaUsername = ""
+            hdRezkaPassword = ""
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private static let builtInStremioPresets: [(title: String, url: String)] = [
+        ("Torrentio RU (RuTor / Rutracker / YTS)", "https://torrentio.strem.fun/providers=yts,eztv,rutor,rutracker,nyaasi|language=russian/manifest.json"),
+        ("Comet (мульти-источник торрентов)", "https://comet.feels.legal/eyJlbmFibGVUb3JyZW50Ijp0cnVlLCJtYXhSZXN1bHRzUGVyUmVzb2x1dGlvbiI6OCwibGFuZ3VhZ2VzIjp7InByZWZlcnJlZCI6WyJydSIsImVuIl19LCJkZWR1cGxpY2F0ZVN0cmVhbXMiOnRydWV9/manifest.json"),
+        ("OpenSubtitles v3+ (RU/EN субтитры)", "https://opensubtitles.stremio.homes/en%7Cru/ai-translated=false%7Cfrom=all/manifest.json"),
+        ("AniLibria Stremio", "https://anilibria-stremio.online/manifest.json")
+    ]
 
     private var personalSettings: some View {
         Section("Личные медиатеки") {
@@ -382,7 +510,8 @@ private struct LibraryScreen: View {
                  let retained = saved.filter { !CatalogIdentity.matches($0, current) }
                  let next = retained.count == saved.count ? retained + [$0.metadataOnly] : retained
                  if let data = try? JSONEncoder().encode(next) { savedData = data }
-        }, play: play, initialVariant: lastVariant, resolveCatalogLinks: catalogResolver(for: current))
+        }, play: play, initialVariant: lastVariant, tmdbToken: tmdbToken, onlineConfig: onlineConfig,
+           resolveCatalogLinks: catalogResolver(for: current))
     }
 
     private func catalogResolver(for item: LibraryItem) -> (() async throws -> [MediaLink])? {
@@ -440,9 +569,14 @@ private struct LibraryScreen: View {
                     try await AniLibriaSource(session: catalogSession).load(query: search)
                 } }
             }
-            if !tmdb.isEmpty {
-                group.addTask { await Self.catalogBatch(name: "TMDB", rank: 3) {
-                    try await TMDBCatalog(session: catalogSession, token: tmdb).load(query: search)
+            if wanted.tmdb || !tmdb.isEmpty {
+                group.addTask { await Self.catalogBatch(name: "TMDB", rank: 0) {
+                    let catalog = TMDBCatalog(session: catalogSession, token: tmdb)
+                    if search.isEmpty {
+                        let shelves = try await catalog.homeShelves()
+                        return CatalogIdentityShelf.interleaved(shelves)
+                    }
+                    return try await catalog.load(query: search)
                 } }
             }
             if !search.isEmpty && !kodik.isEmpty {
@@ -618,6 +752,16 @@ private struct LibraryScreen: View {
     }
 
     private func migratePrivateCatalogSettings() {
+        if !defaultAddonsSeeded {
+            defaultAddonsSeeded = true
+            if addons.isEmpty {
+                var initial = [Self.builtInStremioPresets[2].url] // OpenSubtitles v3+
+                #if NATIVE_TORRENT
+                initial.insert(Self.builtInStremioPresets[0].url, at: 0) // Torrentio RU
+                #endif
+                if AddonSettings.save(initial) { addons = initial }
+            }
+        }
         if !legacyFeedData.isEmpty {
             let old = (try? JSONDecoder().decode([String].self, from: legacyFeedData)) ?? []
             var seen = Set<String>()
@@ -645,6 +789,7 @@ private struct LibraryScreen: View {
         let shikimori: Bool
         let anilibria: Bool
         let cinemeta: Bool
+        let tmdb: Bool
         let prelinger: Bool
         let openCinema: Bool
         let reload: UUID
