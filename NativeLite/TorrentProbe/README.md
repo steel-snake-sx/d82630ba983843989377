@@ -6,6 +6,13 @@ compiling the Lite device target with its picker and AVPlayer resource
 loader enabled. A `native-lite-p2p-app-*` CI tag selects that mode. Neither
 mode publishes an IPA, signs, or verifies playback on a real phone.
 
+Run `bash Scripts/probe-torrent-ios.sh --peer-fixture` (or use the
+`native-lite-p2p-peer-*` CI tag) for a private loopback peer-to-peer test of
+the same byte reader. It creates and seeds its own three-file torrent and
+checks magnet metadata, exact file index, bytes before completion, boundary
+and end-of-file reads, cancellation and scratch removal. The payload uses
+synthetic bytes rather than playable media; this does not run AVPlayer.
+
 The C boundary accepts magnet or `.torrent` data, waits for actual metadata,
 lists candidate MP4/M4V/MOV files by their original torrent index, and accepts
 one explicit file selection. An offset request raises one piece's priority
@@ -19,9 +26,8 @@ Before integration:
 1. Link device and simulator slices and include the upstream notices.
    The device probe disables TLS dependencies to isolate compiler/linker
    problems; this is not a release configuration for HTTPS trackers.
-2. Exercise file selection and EOF/seek against a controlled multi-file
-   torrent, including wrong file indices and offsets on piece boundaries.
-   Use a legal test video with two real peers, not a web seed.
+2. Pass the loopback fixture and then use an authorized test video with two
+   real peers for the AVPlayer test, not a web seed.
 3. Verify the `AVAssetResourceLoaderDelegate` with a selected file and real
    data requests (content length, type, offset ranges and cancellation).
    Test closed requests, slow peers, disk limits and teardown before giving

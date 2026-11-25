@@ -1,9 +1,11 @@
 #!/bin/bash
-# Compile and link the device probe; --with-app also compiles Lite without an IPA.
+# Compile the device probe, or run a private peer fixture on the host Mac.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test "$(uname -s)" = Darwin
-[[ $# == 0 || ( $# == 1 && "$1" == --with-app ) ]] || { echo 'Use --with-app or no arguments' >&2; exit 1; }
+mode=${1:-}
+[[ $# == 0 || ( $# == 1 && ( "$mode" == --with-app || "$mode" == --peer-fixture ) ) ]] \
+    || { echo 'Use --with-app, --peer-fixture, or no arguments' >&2; exit 1; }
 source_sha=87b77c039e98200e0e7625ddc5bdc55b44c7f2c1
 boost_sha=46d9d2c06637b219270877c9e16155cbd015b6dc84349af064c088e9b5b12f7b
 work=$(mktemp -d)
@@ -22,16 +24,24 @@ printf '%s  %s\n' "$boost_sha" "$work/boost.tar.bz2" | shasum -a 256 -c
 tar -xjf "$work/boost.tar.bz2" -C "$work" boost_1_88_0/boost
 test -f "$work/boost_1_88_0/boost/version.hpp"
 
-# No host TLS libraries: this pass tests device compilation/linking only.
-# TLS trackers, real peer transfer, storage and AVPlayer are separate gates.
-cmake -S TorrentProbe -B "$work/device" \
-    -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0167=OLD \
-    -DLIBTORRENT_SOURCE="$work/libtorrent" -DBUILD_SHARED_LIBS=OFF \
-    -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON -DBoost_INCLUDE_DIR:PATH="$work/boost_1_88_0" \
-    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=ON \
+# No host TLS libraries: TLS trackers are a separate gate.
+common=(
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0167=OLD
+    -DLIBTORRENT_SOURCE="$work/libtorrent" -DBUILD_SHARED_LIBS=OFF
+    -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON -DBoost_INCLUDE_DIR:PATH="$work/boost_1_88_0"
+    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=ON
     -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON -Dwebtorrent=OFF -Di2p=OFF -Dlogging=OFF
+)
+if [[ "$mode" == --peer-fixture ]]; then
+    cmake -S TorrentProbe -B "$work/host" "${common[@]}" -DLITE_TORRENT_FIXTURE=ON
+    cmake --build "$work/host" --target native-lite-torrent-fixture --parallel 3
+    "$work/host/native-lite-torrent-fixture" "$work/fixture"
+    exit
+fi
+
+cmake -S TorrentProbe -B "$work/device" "${common[@]}" \
+    -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
 cmake --build "$work/device" --target native-lite-torrent-probe --parallel 3
 
 binary="$work/device/native-lite-torrent-probe.app/native-lite-torrent-probe"
@@ -41,7 +51,7 @@ xcrun vtool -show-build "$binary" | awk '$1 == "platform" && $2 == "IOS" { found
 file "$binary"
 printf 'Linked pinned libtorrent %s for iOS arm64 (compile/link only).\n' "$source_sha"
 
-if [[ "${1:-}" == --with-app ]]; then
+if [[ "$mode" == --with-app ]]; then
     xcodegen generate
     xcrun libtool -static -o "$work/libNativeLiteTorrent.a" \
         "$work/device/liblite-torrent-bridge.a" "$work/device/libtorrent/libtorrent-rasterbar.a"

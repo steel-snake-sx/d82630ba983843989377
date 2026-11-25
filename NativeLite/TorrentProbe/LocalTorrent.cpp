@@ -69,6 +69,11 @@ std::unique_ptr<lite_torrent> open(lt::add_torrent_params params, const char *sc
     settings.set_int(lt::settings_pack::max_metadata_size, metadata_limit);
     auto const alerts = lt::alert_category::error | lt::alert_category::storage;
     settings.set_int(lt::settings_pack::alert_mask, static_cast<int>(static_cast<std::uint32_t>(alerts)));
+    #ifdef LITE_TORRENT_FIXTURE
+    settings.set_bool(lt::settings_pack::enable_dht, false);
+    settings.set_str(lt::settings_pack::listen_interfaces, "127.0.0.1:0");
+    settings.set_str(lt::settings_pack::outgoing_interfaces, "127.0.0.1");
+    #endif
 
     params.save_path = scratch;
     params.storage_mode = lt::storage_mode_sparse;
@@ -235,3 +240,20 @@ extern "C" int32_t lite_torrent_read(lite_torrent *torrent, int64_t offset, void
         return static_cast<int32_t>(size);
     } catch (...) { return -1; }
 }
+
+#ifdef LITE_TORRENT_FIXTURE
+extern "C" int32_t lite_torrent_fixture_connect(lite_torrent *torrent, uint16_t port)
+{
+    try {
+        if (!torrent || !port) return -1;
+        torrent->handle.connect_peer(lt::tcp::endpoint(lt::make_address("127.0.0.1"), port));
+        return 0;
+    } catch (...) { return -1; }
+}
+
+extern "C" int64_t lite_torrent_fixture_downloaded(lite_torrent *torrent)
+{
+    try { return torrent ? torrent->handle.status().total_wanted_done : -1; }
+    catch (...) { return -1; }
+}
+#endif

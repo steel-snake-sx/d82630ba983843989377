@@ -28,6 +28,11 @@ int32_t lite_torrent_select(lite_torrent *torrent, int32_t index);
 // reads at a piece boundary are normal. Each wait is bounded to one second.
 int32_t lite_torrent_read(lite_torrent *torrent, int64_t offset, void *buffer, int32_t capacity);
 
+#ifdef LITE_TORRENT_FIXTURE
+int32_t lite_torrent_fixture_connect(lite_torrent *torrent, uint16_t port);
+int64_t lite_torrent_fixture_downloaded(lite_torrent *torrent);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
