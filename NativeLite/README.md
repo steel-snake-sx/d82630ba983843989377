@@ -23,8 +23,10 @@ ticket. Sources do not execute downloaded code.
   video opens in the player; supported webpage links open externally.
 - Shikimori adds anime metadata and available promo videos. AniLibria adds
   releases, episodes and HTTPS HLS variants when the API provides them; a
-  match joins Shikimori and AniLibria only by the same declared MAL ID. Both
-  connectors can be disabled in **Источники**.
+  match joins Shikimori and AniLibria only by the same declared MAL ID.
+  Cinemeta can search films and series without a TMDB token; it's a metadata
+  fallback, not a stream provider or the default home feed. These connectors
+  can all be disabled in **Источники**.
 - Source titles and catalog quality labels are **declared**. The explicit
   HLS check shows the maximum resolution listed by the master playlist;
   AVPlayer uses the master unchanged (preserving adaptation and its rendition

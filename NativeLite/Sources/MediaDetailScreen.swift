@@ -3,6 +3,7 @@ import SwiftUI
 struct MediaDetailScreen: View {
     let item: LibraryItem
     let endpoints: [StremioEndpoint]
+    let fallbackMetadata: [StremioEndpoint]
     let session: URLSession
     let isSaved: Bool
     let initialEpisode: String?
@@ -145,7 +146,8 @@ struct MediaDetailScreen: View {
         guard !detailsLoaded else { return }
         var warnings: [String] = []
         if let reference = item.stremio {
-            for endpoint in endpoints {
+            let imdb = reference.itemID.range(of: #"^tt[0-9]+$"#, options: .regularExpression) != nil
+            for endpoint in endpoints + (imdb ? fallbackMetadata : []) {
                 guard !Task.isCancelled else { return }
                 let source = StremioSource(session: session, endpoint: endpoint)
                 do {

@@ -228,6 +228,32 @@ struct StremioSource {
     }
 }
 
+/// A metadata-only fallback for film and series searches without a TMDB token.
+/// Do not rely on its unfiltered browse endpoints or request streams from it.
+enum CinemetaCatalog {
+    static let endpoint = try! StremioEndpoint("https://v3-cinemeta.strem.io/manifest.json")
+
+    static func search(_ query: String, session: URLSession) async throws -> [LibraryItem] {
+        guard !query.isEmpty else { return [] }
+        let source = StremioSource(session: session, endpoint: endpoint)
+        let manifest = try await source.manifest()
+        let catalogs = manifest.catalogs ?? []
+        let movie = catalogs.first { $0.type == "movie" && $0.id == "top" && $0.supports(query: query) }
+        let series = catalogs.first { $0.type == "series" && $0.id == "top" && $0.supports(query: query) }
+        async let movies = load(movie, from: source, query: query)
+        async let shows = load(series, from: source, query: query)
+        let (movieCards, seriesCards) = await (movies, shows)
+        guard movieCards != nil || seriesCards != nil else { throw MediaLocationError.invalidCatalog }
+        return (movieCards ?? []) + (seriesCards ?? [])
+    }
+
+    private static func load(_ catalog: StremioManifest.Catalog?,
+                             from source: StremioSource, query: String) async -> [LibraryItem]? {
+        guard let catalog else { return nil }
+        return try? await source.catalog(catalog, query: query)
+    }
+}
+
 /// Configured manifest URLs can contain private keys in their path or query.
 enum AddonSettings {
     private static func query(_ account: String) -> [String: Any] {

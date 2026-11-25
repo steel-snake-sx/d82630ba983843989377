@@ -12,6 +12,7 @@ private struct LibraryScreen: View {
     @AppStorage("feedURLs") private var feedData = Data()
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
+    @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
     @State private var feedInput = ""
     @State private var addonInput = ""
     @State private var addons = AddonSettings.load()
@@ -43,7 +44,8 @@ private struct LibraryScreen: View {
     private var history: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }
     private var feeds: [String] { (try? JSONDecoder().decode([String].self, from: feedData)) ?? [] }
     private var refreshID: RefreshID {
-        RefreshID(query: query, feeds: feeds, addons: addons, shikimori: shikimoriEnabled, anilibria: aniLibriaEnabled, reload: reload)
+        RefreshID(query: query, feeds: feeds, addons: addons, shikimori: shikimoriEnabled,
+                  anilibria: aniLibriaEnabled, cinemeta: cinemetaEnabled, reload: reload)
     }
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
 
@@ -143,6 +145,7 @@ private struct LibraryScreen: View {
                     Section("Каталоги") {
                         Toggle("Shikimori · каталог аниме", isOn: $shikimoriEnabled)
                         Toggle("AniLibria · каталог и видео", isOn: $aniLibriaEnabled)
+                        Toggle("Cinemeta · поиск фильмов и сериалов", isOn: $cinemetaEnabled)
                         ForEach(feeds, id: \.self) { feed in
                             Text(httpsURL(feed)?.host ?? "Каталог")
                         }
@@ -256,7 +259,10 @@ private struct LibraryScreen: View {
 
     private func detail(_ item: LibraryItem, episode: String? = nil) -> some View {
         let current = LibraryItem.merged([item] + remote.filter { $0.id == item.id }).first ?? item
-        return MediaDetailScreen(item: current, endpoints: addonEndpoints, session: Self.session,
+        let metadataFallbacks = cinemetaEnabled && !addonEndpoints.contains(CinemetaCatalog.endpoint)
+            ? [CinemetaCatalog.endpoint] : []
+        return MediaDetailScreen(item: current, endpoints: addonEndpoints, fallbackMetadata: metadataFallbacks,
+                                 session: Self.session,
                                  isSaved: saved.contains { $0.id == item.id }, initialEpisode: episode,
                                  aniLibriaEnabled: aniLibriaEnabled, toggleSaved: {
                 let retained = saved.filter { $0.id != item.id }
@@ -287,6 +293,12 @@ private struct LibraryScreen: View {
         }
         guard !Task.isCancelled, wanted == refreshID else { return }
         remote = LibraryItem.merged(results)
+        if wanted.cinemeta && !search.isEmpty {
+            do { results += try await CinemetaCatalog.search(search, session: Self.session) }
+            catch { failures.append("Cinemeta: \(displayError(error))") }
+            guard !Task.isCancelled, wanted == refreshID else { return }
+            remote = LibraryItem.merged(results)
+        }
         if !key.isEmpty {
             do { results += try await TMDBCatalog(session: Self.session, token: key).load(query: search) }
             catch { failures.append("TMDB: \(displayError(error))") }
@@ -369,6 +381,7 @@ private struct LibraryScreen: View {
         let addons: [String]
         let shikimori: Bool
         let anilibria: Bool
+        let cinemeta: Bool
         let reload: UUID
     }
 }
