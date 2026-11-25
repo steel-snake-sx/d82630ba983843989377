@@ -46,6 +46,15 @@ jobs:
               -only-testing:NativeLiteTests/MediaSourcesTests/testTorrentIsRecognizedButNeverSentToAVPlayer
               -only-testing:NativeLiteTests/ProviderTests/testStreamsDistinguishBrowserHeadersDirectVideoAndTorrentFileIndex
               -only-testing:NativeLiteTests/ProviderTests/testHLSMaximumRequiresMasterVariantsWithResolution
+              -only-testing:NativeLiteTests/MediaSourcesTests/testContinueEpisodeOnlyKeepsSameNamedDirectVariant
+            )
+          fi
+          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-torrent-* ]]; then
+            args+=(
+              -only-testing:NativeLiteTests/MediaSourcesTests/testTorrentResourceRangeUsesCurrentOffsetAndClampsEOF
+              -only-testing:NativeLiteTests/EpisodeNavigationTests
+              -only-testing:NativeLiteTests/PersonalLibraryTests
+              -only-testing:NativeLiteTests/KodikEpisodeTests
             )
           fi
           xcodebuild test "${args[@]}"
