@@ -1,0 +1,151 @@
+import Foundation
+
+enum MediaLocationError: LocalizedError {
+    case invalidURL
+    case invalidCatalog
+    case http(Int)
+    case torrentNeedsEngine
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL: return "Нужна полная HTTPS-ссылка."
+        case .invalidCatalog: return "Источник вернул некорректный каталог."
+        case .http(let code): return "Источник ответил HTTP \(code)."
+        case .torrentNeedsEngine: return "В этой сборке торрент-движок ещё не подключён."
+        }
+    }
+}
+
+func httpsURL(_ raw: String) -> URL? {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.contains("\\"), let parts = URLComponents(string: text),
+          parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
+          parts.user == nil, parts.password == nil else { return nil }
+    return parts.url
+}
+
+enum PlaybackLocation: Equatable {
+    case stream(URL)
+    case torrent(URL)
+
+    init(_ raw: String) throws {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: text), url.scheme?.lowercased() == "magnet",
+           let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           parts.host == nil, parts.queryItems?.contains(where: {
+               $0.name == "xt" && $0.value?.range(
+                   of: #"^(urn:btih:([0-9a-f]{40}|[a-z2-7]{32})|urn:btmh:1220[0-9a-f]{64})$"#,
+                   options: [.regularExpression, .caseInsensitive]) != nil
+           }) == true {
+            self = .torrent(url)
+        } else if let url = httpsURL(text) {
+            self = url.pathExtension.lowercased() == "torrent" ? .torrent(url) : .stream(url)
+        } else {
+            throw MediaLocationError.invalidURL
+        }
+    }
+
+    var playableURL: URL {
+        get throws {
+            guard case .stream(let url) = self else { throw MediaLocationError.torrentNeedsEngine }
+            return url
+        }
+    }
+}
+
+struct LibraryItem: Codable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    var overview: String = ""
+    var poster: String?
+    var sources: [MediaLink] = []
+}
+
+struct MediaLink: Codable, Hashable {
+    let title: String
+    let url: String
+}
+
+/// Data only: remote feeds cannot supply executable adapters or scripts.
+struct MediaFeed {
+    let session: URLSession
+
+    func load(from url: URL) async throws -> [LibraryItem] {
+        let (data, response) = try await session.bytes(from: url)
+        guard let http = response as? HTTPURLResponse, let final = http.url,
+              httpsURL(final.absoluteString) != nil else { throw MediaLocationError.invalidURL }
+        guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
+        var body = Data()
+        let limit = 2 * 1024 * 1024
+        for try await byte in data {
+            guard body.count < limit else { throw MediaLocationError.invalidCatalog }
+            body.append(byte)
+        }
+        return try Self.decode(body, origin: url)
+    }
+
+    static func decode(_ data: Data, origin: URL) throws -> [LibraryItem] {
+        struct Envelope: Decodable {
+            let version: Int
+            let items: [Item]
+        }
+        struct Item: Decodable {
+            let id: String
+            let title: String
+            let overview: String?
+            let poster: String?
+            let sources: [MediaLink]?
+        }
+        let envelope = try JSONDecoder().decode(Envelope.self, from: data)
+        guard envelope.version == 1, envelope.items.count <= 5000 else { throw MediaLocationError.invalidCatalog }
+        var identities = Set<String>()
+        return try envelope.items.map { row in
+            guard !row.id.isEmpty, row.id.count <= 128, identities.insert(row.id).inserted,
+                  !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw MediaLocationError.invalidCatalog
+            }
+            return LibraryItem(id: "\(origin.absoluteString)#\(row.id)", title: row.title,
+                               overview: row.overview ?? "", poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
+                               sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil })
+        }
+    }
+}
+
+struct TMDBCatalog {
+    let session: URLSession
+    let token: String
+
+    func load(query: String) async throws -> [LibraryItem] {
+        let trending = query.isEmpty
+        var parts = URLComponents(string: "https://api.themoviedb.org/3/\(trending ? "trending/all/week" : "search/multi")")!
+        parts.queryItems = [URLQueryItem(name: "language", value: "ru-RU")]
+        if !trending { parts.queryItems?.append(.init(name: "query", value: query)) }
+        var request = URLRequest(url: parts.url!, timeoutInterval: 15)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw MediaLocationError.invalidCatalog }
+        guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
+        return try Self.decode(data)
+    }
+
+    static func decode(_ data: Data) throws -> [LibraryItem] {
+        struct Result: Decodable {
+            let id: Int
+            let media_type: String
+            let title: String?
+            let name: String?
+            let overview: String?
+            let poster_path: String?
+        }
+        struct Response: Decodable { let results: [Result] }
+        return try JSONDecoder().decode(Response.self, from: data).results.compactMap {
+            guard ["movie", "tv"].contains($0.media_type), let title = $0.title ?? $0.name else { return nil }
+            let poster: String? = $0.poster_path.flatMap { path in
+                path.range(of: #"^/[a-zA-Z0-9_.-]+$"#, options: .regularExpression) == nil
+                    ? nil : "https://image.tmdb.org/t/p/w342\(path)"
+            }
+            return LibraryItem(id: "tmdb:\($0.media_type):\($0.id)", title: title,
+                               overview: $0.overview ?? "", poster: poster)
+        }
+    }
+}

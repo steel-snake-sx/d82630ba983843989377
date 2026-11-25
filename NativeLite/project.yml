@@ -1,0 +1,35 @@
+name: NativeLite
+options:
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  NativeLite:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "iLampa Lite"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+  NativeLiteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: NativeLite
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite.tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  NativeLite:
+    build:
+      targets:
+        NativeLite: all
+    test:
+      targets: [NativeLiteTests]

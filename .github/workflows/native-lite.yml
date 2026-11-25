@@ -1,0 +1,48 @@
+name: Native Lite iOS
+on:
+  push:
+    branches: ['integration/native-lite']
+    paths: ['NativeLite/**', '.github/workflows/native-lite.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: NativeLite
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate isolated Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Test on iOS 18
+        run: |
+          set -euo pipefail
+          ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          for runtime, devices in sorted(json.load(sys.stdin)["devices"].items(), reverse=True):
+              if ".iOS-18-" in runtime:
+                  for device in devices:
+                      if device["name"].startswith("iPhone"):
+                          print(device["udid"])
+                          raise SystemExit(0)
+          raise SystemExit("iOS 18 iPhone simulator not available")
+          ')
+          xcodebuild test -project NativeLite.xcodeproj -scheme NativeLite \
+            -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO \
+            -resultBundlePath NativeLite.xcresult CODE_SIGNING_ALLOWED=NO
+      - name: Archive results
+        if: always()
+        run: |
+          if [ -d NativeLite.xcresult ]; then
+            ditto -c -k --keepParent NativeLite.xcresult NativeLite.xcresult.zip
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-lite-tests-${{ github.run_id }}
+          path: NativeLite/NativeLite.xcresult.zip
