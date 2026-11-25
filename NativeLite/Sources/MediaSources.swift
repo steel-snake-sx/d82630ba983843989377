@@ -163,7 +163,7 @@ struct MediaFeed {
             let poster: String?
             let sources: [MediaLink]?
             let trailer: String?
-            let kind: MediaKind?
+            let kind: String?
             let year: Int?
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
@@ -178,7 +178,7 @@ struct MediaFeed {
                                overview: row.overview ?? "", poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
                                sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil },
                                trailer: row.trailer.flatMap { httpsURL($0)?.absoluteString },
-                               kind: row.kind, year: row.year)
+                               kind: row.kind.flatMap(MediaKind.init(rawValue:)), year: row.year)
         }
     }
 }

@@ -98,11 +98,14 @@ final class ProviderTests: XCTestCase {
 
     func testStremioTrailerUsesAnExplicitHTTPSURLOrYoutubeID() throws {
         let data = Data("""
-        {"id":"tt123","trailers":[{"source":"javascript:alert(1)","type":"Trailer"},
+        {"id":"tt123","imdbRating":7.8,"releaseInfo":2019,
+         "trailers":[{"source":"javascript:alert(1)","type":"Trailer"},
         {"source":"abcdefghijk","type":"Trailer"}]}
         """.utf8)
         let meta = try JSONDecoder().decode(StremioMetadata.self, from: data)
         XCTAssertEqual(meta.trailerURL, "https://www.youtube.com/watch?v=abcdefghijk")
+        XCTAssertEqual(meta.imdbRating?.value, "7.8")
+        XCTAssertEqual(meta.releaseInfo?.value, "2019")
     }
 
     func testAnimeCatalogsJoinByDeclaredMALIDButKeepMovieSeparate() throws {

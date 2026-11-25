@@ -4,6 +4,7 @@ on:
     tags:
       - 'native-lite-ipa-*'
       - 'native-lite-tests-*'
+      - 'native-lite-p2p-*'
 permissions:
   contents: read
 jobs:
@@ -16,10 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Generate isolated Xcode project
+        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-p2p-') }}
         run: |
           brew install xcodegen
           xcodegen generate
       - name: Check Lite on iOS 18
+        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-p2p-') }}
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c '
@@ -47,7 +50,7 @@ jobs:
           fi
           xcodebuild test "${args[@]}"
       - name: Link the isolated libtorrent iOS arm64 probe
-        if: startsWith(github.ref, 'refs/tags/native-lite-tests-p2p-')
+        if: startsWith(github.ref, 'refs/tags/native-lite-p2p-')
         run: bash Scripts/probe-torrent-ios.sh
       - name: Build and verify the unsigned XS preview IPA
         if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
@@ -61,13 +64,13 @@ jobs:
             NativeLite/build/device/iLampa-Lite-*.sha256
           if-no-files-found: error
       - name: Archive results
-        if: ${{ !cancelled() && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
         run: |
           if [ -d NativeLite.xcresult ]; then
             ditto -c -k --keepParent NativeLite.xcresult NativeLite.xcresult.zip
           fi
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
         with:
           name: native-lite-tests-${{ github.run_id }}
           path: NativeLite/NativeLite.xcresult.zip

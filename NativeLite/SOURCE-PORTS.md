@@ -14,9 +14,9 @@ dispatches into headless WebKit and lists only four backends.
 | Filmix | Title search, separate module | Verify first-party account/API access and stream contract before porting. |
 | Collaps | IMDb/Kinopoisk lookup, conditionally enabled; HLS/DASH modes | Check authorized access by ID and an iOS-compatible stream. DASH is not a direct AVPlayer option. |
 | CDNVideoHub | Kinopoisk ID lookup, not a browsable catalog | Verify an authorized API and direct video; it can fill the source list on a matched card, not populate the library on its own. |
-| AniLibria.top | Title search with a separate, existing [native adapter](../iLampa/Sources/Services/SourceProviderEngine.swift) | Best candidate for an independent anime catalog: use stable release/episode IDs, parse HLS candidates, check a selected episode on device. |
+| AniLibria.top | Title search with a separate, existing [native adapter](../iLampa/Sources/Services/SourceProviderEngine.swift) | Ported the API to Lite with stable release/episode IDs and HLS candidates; still check a selected episode on device. |
 | Kodik | Search by title and external IDs | Lite already verifies token-based title search and shows translations. Embedded player links are not native streams. |
-| Shikimori | Independent [documented GraphQL API](https://shikimori.io/api/doc/graphql), not Online Mod | Add anime browse/search, posters, descriptions, episode count and available trailers as metadata. It does not provide the playback episode IDs for any other provider. |
+| Shikimori | Independent [documented GraphQL API](https://shikimori.io/api/doc/graphql), not Online Mod | Added anime browse/search metadata in Lite. It does not provide the playback episode IDs for any other provider. |
 | Plex / Jellyfin / Emby | Existing separate native adapters, not Online Mod | Reuse first-party API contracts for authorized personal libraries. They don't extend a shared public catalog. |
 | Compatible Stremio add-ons | Separate data protocol, used by Compass | Already configurable in Lite. Validate catalog and exact episode stream on an authorized add-on; prefer HTTPS media supported by the phone. |
 

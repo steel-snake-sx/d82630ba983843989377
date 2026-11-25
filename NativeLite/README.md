@@ -48,7 +48,7 @@ ticket. Sources do not execute downloaded code.
   as release evidence. First prove arm64 iOS builds, file selection, sequential
   read/seek and cancellation on an authorized fixture on XS, no TorrServer.
   `bash Scripts/probe-torrent-ios.sh` (macOS with Xcode and CMake) builds
-  only a device link probe; the `native-lite-tests-p2p-*` tag opts into
+  only a device link probe; the `native-lite-p2p-*` tag opts into
   the same probe in CI. It excludes TLS trackers, does not generate an
   IPA and does not establish that a torrent can play on a phone.
   Bound storage, peer/network use and foreground lifetime; verify licensing and

@@ -19,6 +19,7 @@ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=ht
     --max-time 180 https://archives.boost.io/release/1.88.0/source/boost_1_88_0.tar.bz2 -o "$work/boost.tar.bz2"
 printf '%s  %s\n' "$boost_sha" "$work/boost.tar.bz2" | shasum -a 256 -c
 tar -xjf "$work/boost.tar.bz2" -C "$work" boost_1_88_0/boost
+test -f "$work/boost_1_88_0/boost/version.hpp"
 
 # No host TLS libraries: this pass tests device compilation/linking only.
 # TLS trackers, real peer transfer, storage and AVPlayer are separate gates.
@@ -27,7 +28,7 @@ cmake -S TorrentProbe -B "$work/device" \
     -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0167=OLD \
     -DLIBTORRENT_SOURCE="$work/libtorrent" -DBUILD_SHARED_LIBS=OFF \
-    -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON -DBOOST_INCLUDEDIR="$work/boost_1_88_0" \
+    -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON -DBoost_INCLUDE_DIR:PATH="$work/boost_1_88_0" \
     -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON -Dwebtorrent=OFF -Di2p=OFF -Dlogging=OFF
 cmake --build "$work/device" --target native-lite-torrent-probe --parallel 3

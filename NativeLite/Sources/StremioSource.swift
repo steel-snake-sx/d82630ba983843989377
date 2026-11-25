@@ -113,14 +113,26 @@ struct StremioMetadata: Decodable {
     let name: String?
     let description: String?
     let poster: String?
-    let releaseInfo: String?
-    let imdbRating: String?
+    let releaseInfo: DisplayScalar?
+    let imdbRating: DisplayScalar?
     let videos: [StremioVideo]?
     let trailers: [Trailer]?
 
     struct Trailer: Decodable {
         let source: String?
         let type: String?
+    }
+
+    // The public protocol uses strings, but some add-ons emit a JSON number.
+    struct DisplayScalar: Decodable {
+        let value: String?
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            self.value = (try? value.decode(String.self))
+                ?? (try? value.decode(Int.self)).map { String($0) }
+                ?? (try? value.decode(Double.self)).map { String($0) }
+        }
     }
 
     var trailerURL: String? {
@@ -153,8 +165,8 @@ struct StremioSource {
                                overview: meta.description ?? "", poster: meta.poster.flatMap { httpsURL($0)?.absoluteString },
                                trailer: meta.trailerURL, stremio: .init(type: entry.type, itemID: meta.id),
                                kind: entry.type == "movie" ? .movie : .series,
-                               year: meta.releaseInfo.flatMap { Int($0.prefix(4)) },
-                               rating: meta.imdbRating.flatMap { Double($0) })
+                               year: meta.releaseInfo?.value.flatMap { Int($0.prefix(4)) },
+                               rating: meta.imdbRating?.value.flatMap { Double($0) })
         }
     }
 
