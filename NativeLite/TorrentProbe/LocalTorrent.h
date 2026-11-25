@@ -1,0 +1,35 @@
+#ifndef ILAMPA_LITE_LOCAL_TORRENT_H
+#define ILAMPA_LITE_LOCAL_TORRENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct lite_torrent lite_torrent;
+
+// Except for cancel, callers serialize all operations on the same session.
+// The caller owns an empty private scratch directory and removes it after close.
+lite_torrent *lite_torrent_magnet(const char *uri, const char *scratch);
+lite_torrent *lite_torrent_metainfo(const void *data, size_t size, const char *scratch);
+void lite_torrent_cancel(lite_torrent *torrent);
+void lite_torrent_close(lite_torrent *torrent);
+
+// Zero means metadata is still arriving. Negative results are errors.
+int32_t lite_torrent_file_count(lite_torrent *torrent);
+// Returns 1 for an eligible A/V file, 0 for an unsupported file, or -1 on error.
+int32_t lite_torrent_file(lite_torrent *torrent, int32_t index, char *name, size_t capacity, int64_t *size);
+int32_t lite_torrent_select(lite_torrent *torrent, int32_t index);
+
+// Read verified bytes at a file-relative offset. Returns bytes read, 0 for
+// EOF, -1 for failure, -2 if bytes are pending, or -3 if cancelled. Short
+// reads at a piece boundary are normal. Each wait is bounded to one second.
+int32_t lite_torrent_read(lite_torrent *torrent, int64_t offset, void *buffer, int32_t capacity);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

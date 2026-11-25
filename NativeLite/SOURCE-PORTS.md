@@ -45,3 +45,10 @@ discarding a distinct dub or rendition from a lower-priority source. Report
 both coverage metrics separately: titles found in the catalog and titles
 with at least one working stream. Keep free sources usable without requiring
 a paid account.
+
+The [provider's app channel](https://t.me/s/hdrezkaapp?before=87) documents
+account-specific variants for its own client and warns that using mirror
+logins in third-party clients can lead to blocking. The old bridge and
+unofficial Python libraries do not provide a supported auth contract. Do not
+add a password form or send credentials anywhere until a provider-authorized
+path has been confirmed. Keep this gate separate from catalog search.
