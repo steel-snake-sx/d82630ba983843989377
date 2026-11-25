@@ -31,7 +31,9 @@ enum PlaybackLocation: Equatable {
 
     init(_ raw: String) throws {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = URL(string: text), url.scheme?.lowercased() == "magnet",
+        let magnetText = text.lowercased().hasPrefix("magnet:")
+            ? String(text.prefix { $0 != "#" }) : text
+        if let url = URL(string: magnetText), url.scheme?.lowercased() == "magnet",
            let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
            parts.host == nil, parts.queryItems?.contains(where: {
                $0.name == "xt" && $0.value?.range(

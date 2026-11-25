@@ -153,7 +153,7 @@ extension CinemetaCatalog {
 
     private struct Metadata: Decodable {
         let id: String
-        let type: String
+        let type: String?
         let name: String?
         let description: String?
         let poster: String?
@@ -184,10 +184,24 @@ extension CinemetaCatalog {
     }
 
     static func decodeCards(_ data: Data, type: String) throws -> [LibraryItem] {
-        struct Envelope: Decodable { let metas: [Metadata] }
+        struct Envelope: Decodable {
+            enum Key: CodingKey { case metas }
+            let metas: [Metadata]
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: Key.self)
+                var rows = try values.nestedUnkeyedContainer(forKey: .metas)
+                var valid: [Metadata] = []
+                while !rows.isAtEnd, rows.currentIndex < 24 {
+                    let row = try rows.superDecoder()
+                    if let entry = try? Metadata(from: row) { valid.append(entry) }
+                }
+                metas = valid
+            }
+        }
         guard let kind = CatalogIdentity.kind(forStremioType: type) else { throw MediaLocationError.invalidCatalog }
         let rows = try JSONDecoder().decode(Envelope.self, from: data).metas
-        return rows.prefix(24).compactMap { row in
+        return rows.compactMap { row in
             guard row.type == type, CatalogIdentity.imdbID(row.id),
                   let title = CatalogIdentity.nonblank(row.name) else { return nil }
             let ref = StremioReference(type: type, itemID: row.id)

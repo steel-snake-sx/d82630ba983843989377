@@ -7,6 +7,10 @@ final class TorrentStorageTests: XCTestCase {
         let tracker = "http%3A%2F%2Ftracker.example%2Fannounce%3Fpass%3DFixture%252BToken"
         let input = try XCTUnwrap(URL(string: "MAGNET:?xt=URN%3ABTIH%3A\(hash)&tr=\(tracker)#not-a-query-item"))
         XCTAssertEqual(TorrentMetainfo.magnetURI(input), "magnet:?xt=urn:btih:\(hash.lowercased())&tr=\(tracker)")
+        let nested = "\(tracker)%2523Private"
+        let raw = "magnet:?xt=urn:btih:\(hash)&tr=\(nested)#&tr=https%3A%2F%2Fdo-not-use.example"
+        guard case .torrent(let parsed) = try PlaybackLocation(raw) else { return XCTFail("Expected magnet") }
+        XCTAssertEqual(TorrentMetainfo.magnetURI(parsed), "magnet:?xt=urn:btih:\(hash.lowercased())&tr=\(nested)")
     }
 
     func testImportedFileIsBoundedAndDoesNotBroadenFeedPlaybackSchemes() throws {

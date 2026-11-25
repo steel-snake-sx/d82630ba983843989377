@@ -32,6 +32,13 @@ enum TorrentMetainfo {
         parts.scheme = "magnet"
         parts.fragment = nil
         parts.percentEncodedQueryItems = query.map { item in
+            if item.name == "tr", let value = item.value,
+               let hash = value.range(of: "%23", options: .caseInsensitive) {
+                // Foundation may fold the outer fragment of a non-hierarchical
+                // magnet URL into its query. A tracker request never sends a
+                // fragment; keep nested %2523 escapes in private tokens.
+                return URLQueryItem(name: item.name, value: String(value[..<hash.lowerBound]))
+            }
             guard item.name == "xt", let urn = item.value?.removingPercentEncoding?.lowercased(),
                   urn.range(of: #"^(urn:btih:([0-9a-f]{40}|[a-z2-7]{32})|urn:btmh:1220[0-9a-f]{64})$"#,
                             options: .regularExpression) != nil else { return item }
