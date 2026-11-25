@@ -50,7 +50,8 @@ for user-supplied HTTPS media. Sources do not execute downloaded code.
   not included. Next candidates for a native port are the existing AniLibria
   and personal-library (Jellyfin/Plex/Emby) adapters. Check actual endpoints
   and terms for each integration rather than copy a plugin catalog. Use
-  external feeds and streams you are allowed to access.
+  external feeds and streams you are allowed to access. See
+  [the source migration inventory](SOURCE-PORTS.md).
 - **Playback:** validate codecs, errors, resume, audio/subtitles and series on
   device before release. External subtitle URLs are not implemented yet;
   built-in system player tracks are separate. HLS/MP4 support depends on the
