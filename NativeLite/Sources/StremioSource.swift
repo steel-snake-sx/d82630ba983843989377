@@ -19,10 +19,11 @@ struct StremioEndpoint: Equatable {
         manifest = url
     }
 
-    func url(resource: String, type: String, id: String, search: String = "") throws -> URL {
+    func url(resource: String, type: String, id: String, search: String = "", genre: String? = nil) throws -> URL {
         guard ["catalog", "meta", "stream"].contains(resource),
               ["movie", "series"].contains(type), !id.isEmpty, id.utf8.count <= 256,
               id != ".", id != "..", !id.contains("/"), !id.contains("\\"),
+              genre == nil || (resource == "catalog" && search.isEmpty && genre?.isEmpty == false),
               var parts = URLComponents(url: manifest, resolvingAgainstBaseURL: false) else {
             throw MediaLocationError.invalidCatalog
         }
@@ -35,7 +36,15 @@ struct StremioEndpoint: Equatable {
             throw MediaLocationError.invalidCatalog
         }
         let prefix = String(parts.percentEncodedPath[...separator])
-        let extra = search.isEmpty ? "" : "/search=\(term)"
+        let extra: String
+        if let genre {
+            guard genre.utf8.count <= 120, let value = genre.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+                throw MediaLocationError.invalidCatalog
+            }
+            extra = "/genre=\(value)"
+        } else {
+            extra = search.isEmpty ? "" : "/search=\(term)"
+        }
         parts.percentEncodedPath = "\(prefix)\(resource)/\(type)/\(identifier)\(extra).json"
         guard let url = parts.url else { throw MediaLocationError.invalidCatalog }
         return url
@@ -47,6 +56,7 @@ struct StremioManifest: Decodable {
         struct Extra: Decodable {
             let name: String
             let isRequired: Bool?
+            let options: [String]?
         }
         let type: String
         let id: String
@@ -59,6 +69,13 @@ struct StremioManifest: Decodable {
             let extras = Set(extra?.map(\.name) ?? []).union(extraSupported ?? [])
             let required = Set(extra?.filter { $0.isRequired == true }.map(\.name) ?? []).union(extraRequired ?? [])
             return query.isEmpty ? required.isEmpty : extras.contains("search") && required.isSubset(of: ["search"])
+        }
+
+        func supports(genre: String) -> Bool {
+            guard ["movie", "series"].contains(type),
+                  extra?.contains(where: { $0.name == "genre" && $0.options?.contains(genre) == true }) == true else { return false }
+            let required = Set(extra?.filter { $0.isRequired == true }.map(\.name) ?? []).union(extraRequired ?? [])
+            return required.isSubset(of: ["genre"])
         }
     }
 
@@ -160,9 +177,9 @@ struct StremioSource {
         try await decode(StremioManifest.self, at: endpoint.manifest)
     }
 
-    func catalog(_ entry: StremioManifest.Catalog, query: String) async throws -> [LibraryItem] {
+    func catalog(_ entry: StremioManifest.Catalog, query: String, genre: String? = nil) async throws -> [LibraryItem] {
         struct Response: Decodable { let metas: [StremioMetadata] }
-        let url = try endpoint.url(resource: "catalog", type: entry.type, id: entry.id, search: query)
+        let url = try endpoint.url(resource: "catalog", type: entry.type, id: entry.id, search: query, genre: genre)
         let items = try await decode(Response.self, at: url).metas
         return items.compactMap { meta in
             guard meta.type == nil || meta.type == entry.type, !meta.id.isEmpty,
@@ -234,29 +251,47 @@ struct StremioSource {
     }
 }
 
-/// A metadata-only fallback for film and series searches without a TMDB token.
-/// Do not rely on its unfiltered browse endpoints or request streams from it.
+/// No account is needed for the default film and series cards. Home uses
+/// advertised genre shelves, not the unfiltered endpoint that returned 403.
 enum CinemetaCatalog {
     static let endpoint = try! StremioEndpoint("https://v3-cinemeta.strem.io/manifest.json")
 
-    static func search(_ query: String, session: URLSession) async throws -> [LibraryItem] {
-        guard !query.isEmpty else { return [] }
+    static func load(_ query: String, session: URLSession) async throws -> [LibraryItem] {
         let source = StremioSource(session: session, endpoint: endpoint)
         let manifest = try await source.manifest()
         let catalogs = manifest.catalogs ?? []
-        let movie = catalogs.first { $0.type == "movie" && $0.id == "top" && $0.supports(query: query) }
-        let series = catalogs.first { $0.type == "series" && $0.id == "top" && $0.supports(query: query) }
-        async let movies = load(movie, from: source, query: query)
-        async let shows = load(series, from: source, query: query)
+        let movieGenre = query.isEmpty ? "Action" : nil
+        let seriesGenre = query.isEmpty ? "Drama" : nil
+        let movie = shelf(in: catalogs, type: "movie", query: query, genre: movieGenre)
+        let series = shelf(in: catalogs, type: "series", query: query, genre: seriesGenre)
+        async let movies = loadShelf(movie, from: source, query: query, genre: movieGenre)
+        async let shows = loadShelf(series, from: source, query: query, genre: seriesGenre)
         let (movieCards, seriesCards) = await (movies, shows)
+        try Task.checkCancellation()
         guard movieCards != nil || seriesCards != nil else { throw MediaLocationError.invalidCatalog }
-        return (movieCards ?? []) + (seriesCards ?? [])
+        let films = Array((movieCards ?? []).prefix(24))
+        let tv = Array((seriesCards ?? []).prefix(24))
+        var cards: [LibraryItem] = []
+        for index in 0..<max(films.count, tv.count) {
+            if films.indices.contains(index) { cards.append(films[index]) }
+            if tv.indices.contains(index) { cards.append(tv[index]) }
+        }
+        return cards
     }
 
-    private static func load(_ catalog: StremioManifest.Catalog?,
-                             from source: StremioSource, query: String) async -> [LibraryItem]? {
+    private static func shelf(in catalogs: [StremioManifest.Catalog], type: String,
+                              query: String, genre: String?) -> StremioManifest.Catalog? {
+        catalogs.first { catalog in
+            guard catalog.type == type, catalog.id == "top" else { return false }
+            if let genre { return catalog.supports(genre: genre) }
+            return catalog.supports(query: query)
+        }
+    }
+
+    private static func loadShelf(_ catalog: StremioManifest.Catalog?,
+                                  from source: StremioSource, query: String, genre: String?) async -> [LibraryItem]? {
         guard let catalog else { return nil }
-        return try? await source.catalog(catalog, query: query)
+        return try? await source.catalog(catalog, query: query, genre: genre)
     }
 }
 

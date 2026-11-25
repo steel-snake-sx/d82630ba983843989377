@@ -8,6 +8,7 @@ enum CatalogCategory: String, CaseIterable, Identifiable {
     case movies = "Фильмы"
     case series = "Сериалы"
     case anime = "Аниме"
+    case archive = "Архивные фильмы"
 
     var id: Self { self }
 
@@ -17,6 +18,7 @@ enum CatalogCategory: String, CaseIterable, Identifiable {
         case .movies: return item.kind == .movie
         case .series: return item.kind == .series
         case .anime: return item.anime == true
+        case .archive: return PublicMediaSource.handles(item.id)
         }
     }
 }

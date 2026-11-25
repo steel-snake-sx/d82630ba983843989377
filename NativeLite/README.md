@@ -24,8 +24,9 @@ ticket. Sources do not execute downloaded code.
 - Shikimori adds anime metadata and available promo videos. AniLibria adds
   releases, episodes and HTTPS HLS variants when the API provides them; a
   match joins Shikimori and AniLibria only by the same declared MAL ID.
-  Cinemeta can search films and series without a TMDB token; it's a metadata
-  fallback, not a stream provider or the default home feed. These connectors
+  Cinemeta fills the default home with film and series cards and supports
+  searches without a TMDB token. Its home shelves use genres declared by its
+  manifest. It's a metadata source, not a stream provider. These connectors
   can all be disabled in **Источники**.
 - Prelinger Archives adds public-domain archival films. Lite requires explicit
   rights metadata and checks the selected H.264 MP4 before offering playback.
@@ -73,7 +74,7 @@ ticket. Sources do not execute downloaded code.
 - **Sources:** provide a native boundary for catalog/search and playback
   separately. HTTPS manifests can be added without rebuilding. Sites
   with custom APIs/HTML require explicit adapters and functional evidence; an
-  HTML page is not a stream. HDRezka, Filmix and Collaps are not included.
+  HTML page is not a stream. Native HDRezka, Filmix and Collaps are not included.
   Check actual endpoints
   and terms for each integration rather than copy a plugin catalog. Use
   external feeds and streams you are allowed to access. See

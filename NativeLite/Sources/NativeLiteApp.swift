@@ -154,7 +154,7 @@ private struct LibraryScreen: View {
                     Section("Каталоги") {
                         Toggle("Shikimori · каталог аниме", isOn: $shikimoriEnabled)
                         Toggle("AniLibria · каталог и видео", isOn: $aniLibriaEnabled)
-                        Toggle("Cinemeta · поиск фильмов и сериалов", isOn: $cinemetaEnabled)
+                        Toggle("Cinemeta · фильмы и сериалы", isOn: $cinemetaEnabled)
                         Toggle("Prelinger · архивные фильмы", isOn: $prelingerEnabled)
                         ForEach(feeds, id: \.self) { feed in
                             Text(httpsURL(feed)?.host ?? "Каталог")
@@ -408,22 +408,36 @@ private struct LibraryScreen: View {
         do {
             if !search.isEmpty { try await Task.sleep(for: .milliseconds(850)) }
         } catch { return }
-        if wanted.shikimori {
-            do { results += try await ShikimoriCatalog(session: Self.session).load(query: search) }
-            catch { failures.append("Shikimori: \(displayError(error))") }
-        }
-        if wanted.anilibria && !Task.isCancelled {
-            do { results += try await AniLibriaSource(session: Self.session).load(query: search) }
-            catch { failures.append("AniLibria: \(displayError(error))") }
+        let catalogSession = Self.session
+        let builtIns = await withTaskGroup(of: CatalogBatch.self, returning: [CatalogBatch].self) { group in
+            if wanted.cinemeta {
+                group.addTask { await Self.catalogBatch(name: "Cinemeta", rank: search.isEmpty ? 0 : 2) {
+                    try await CinemetaCatalog.load(search, session: catalogSession)
+                } }
+            }
+            if wanted.shikimori {
+                group.addTask { await Self.catalogBatch(name: "Shikimori", rank: search.isEmpty ? 1 : 0) {
+                    try await ShikimoriCatalog(session: catalogSession).load(query: search)
+                } }
+            }
+            if wanted.anilibria {
+                group.addTask { await Self.catalogBatch(name: "AniLibria", rank: search.isEmpty ? 2 : 1) {
+                    try await AniLibriaSource(session: catalogSession).load(query: search)
+                } }
+            }
+            var batches: [CatalogBatch] = []
+            for await batch in group {
+                guard !Task.isCancelled, wanted == refreshID else { group.cancelAll(); break }
+                batches.append(batch)
+                batches.sort { $0.rank < $1.rank }
+                remote = LibraryItem.merged(batches.flatMap(\.items))
+            }
+            return batches
         }
         guard !Task.isCancelled, wanted == refreshID else { return }
+        results = builtIns.flatMap(\.items)
+        failures = builtIns.compactMap(\.failure)
         remote = LibraryItem.merged(results)
-        if wanted.cinemeta && !search.isEmpty {
-            do { results += try await CinemetaCatalog.search(search, session: Self.session) }
-            catch { failures.append("Cinemeta: \(displayError(error))") }
-            guard !Task.isCancelled, wanted == refreshID else { return }
-            remote = LibraryItem.merged(results)
-        }
         if !key.isEmpty {
             do { results += try await TMDBCatalog(session: Self.session, token: key).load(query: search) }
             catch { failures.append("TMDB: \(displayError(error))") }
@@ -489,6 +503,21 @@ private struct LibraryScreen: View {
 
     private func displayError(_ error: Error) -> String {
         (error as? MediaLocationError)?.localizedDescription ?? "Не удалось загрузить данные."
+    }
+
+    private struct CatalogBatch: Sendable {
+        let rank: Int
+        let items: [LibraryItem]
+        let failure: String?
+    }
+
+    nonisolated private static func catalogBatch(name: String, rank: Int,
+                                                 fetch: () async throws -> [LibraryItem]) async -> CatalogBatch {
+        do { return CatalogBatch(rank: rank, items: try await fetch(), failure: nil) }
+        catch {
+            let message = (error as? MediaLocationError)?.localizedDescription ?? "Не удалось загрузить данные."
+            return CatalogBatch(rank: rank, items: [], failure: "\(name): \(message)")
+        }
     }
 
     private func play(_ link: MediaLink, _ context: WatchContext?) {

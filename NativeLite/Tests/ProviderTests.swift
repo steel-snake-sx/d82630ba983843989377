@@ -30,6 +30,27 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(manifest.catalogs?.filter { $0.supports(query: "film") }.map(\.id), ["top", "find"])
     }
 
+    func testCinemetaBrowseOnlyUsesAnAdvertisedGenre() throws {
+        let data = Data("""
+        {"id":"fixture","name":"Fixture","resources":["catalog","meta"],"catalogs":[
+          {"type":"movie","id":"top","extra":[{"name":"genre","options":["Action","Sci-Fi"]}]},
+          {"type":"series","id":"top","extra":[{"name":"genre","options":["Drama"]},{"name":"search","isRequired":true}]},
+          {"type":"movie","id":"unknown","extraSupported":["genre"]}]}
+        """.utf8)
+        let manifest = try JSONDecoder().decode(StremioManifest.self, from: data)
+        let entries = try XCTUnwrap(manifest.catalogs)
+        XCTAssertTrue(entries[0].supports(genre: "Action"))
+        XCTAssertFalse(entries[0].supports(genre: "Drama"))
+        XCTAssertFalse(entries[1].supports(genre: "Drama"))
+        XCTAssertFalse(entries[2].supports(genre: "Action"))
+        XCTAssertFalse(manifest.provides("stream", item: .init(type: "movie", itemID: "tt123")))
+        let endpoint = CinemetaCatalog.endpoint
+        XCTAssertEqual(try endpoint.url(resource: "catalog", type: "movie", id: "top", genre: "A/B & C").absoluteString,
+                       "https://v3-cinemeta.strem.io/catalog/movie/top/genre=A%2FB%20%26%20C.json")
+        XCTAssertThrowsError(try endpoint.url(resource: "stream", type: "movie", id: "tt123", genre: "Action"))
+        XCTAssertThrowsError(try endpoint.url(resource: "catalog", type: "movie", id: "top", search: "Film", genre: "Action"))
+    }
+
     func testStreamsDistinguishBrowserHeadersDirectVideoAndTorrentFileIndex() throws {
         let data = Data("""
         {"streams":[

@@ -10,7 +10,7 @@ dispatches into headless WebKit and lists only four backends.
 
 | Candidate | What the old app shows | What Lite still needs |
 | --- | --- | --- |
-| HDRezka (`rezka2`) | Title search and a provider-specific login/session flow in JS | First-party HTTPS login on a verified origin, isolated session, logout, and a real title → episode → translation → playback check. No sharing credentials with mirrors or proxies. |
+| HDRezka (`rezka2`) | Title search and a provider-specific login/session flow in JS | Native playback still needs a supported contract and a real title → episode → translation → playback check. No browser-only source, or sharing credentials with mirrors or proxies. |
 | Filmix | Title search, separate module | Verify first-party account/API access and stream contract before porting. |
 | Collaps | IMDb/Kinopoisk lookup, conditionally enabled; HLS/DASH modes | Check authorized access by ID and an iOS-compatible stream. DASH is not a direct AVPlayer option. |
 | CDNVideoHub | Kinopoisk ID lookup in Online Mod | Added opt-in browse and title search from the [first-party partner API](https://public-api.cdnvideohub.com/api/v1/docs/index.html) for approved tokens. It does not document a native video URL. Do not advertise it as playable. |
@@ -46,11 +46,19 @@ both coverage metrics separately: titles found in the catalog and titles
 with at least one working stream. Keep free sources usable without requiring
 a paid account.
 
-The [provider's app channel](https://t.me/s/hdrezkaapp?before=87) documents
-account-specific variants for its own client and warns that using mirror
-logins in third-party clients can lead to blocking. The old bridge and
-unofficial Python libraries do not provide a supported auth contract. Do not
-add a password form or send credentials anywhere until a provider-authorized
-path has been confirmed. Keep this gate separate from catalog search.
+The [provider rules](https://rezka.fi/rules) allow independent clients for
+Premium users, but explicitly prohibit Lampa and its plugins and disallow
+scraping and bypassing service limits. They identify `rezka.ag` as the free
+consumer site. The old bridge and unofficial wrappers do not establish a
+supported auth contract. Do not collect credentials until there is an
+approved direct client path. Keep this gate separate from catalog search.
+The rules list [HDRezka iOS](https://t.me/apphdrios) as a welcomed Premium
+client. Its [release notes](https://t.me/apphdrios/40) describe a native player;
+the public channel offers an IPA but no source, SDK or reusable API contract.
+
+The old Online Mod CDN VideoHub module uses an undocumented player playlist
+and video API, an embedded publisher identifier, and optional proxy/header
+rewriting. None of that is included. The official catalog API and its token
+are separate and do not grant native playback.
 Filmix and Collaps have no verified first-party native playback contract in
 this audit; third-party wrappers are not proof of supported authentication.
