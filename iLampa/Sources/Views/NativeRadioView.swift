@@ -5,10 +5,10 @@ struct NativeRadioView: View {
     var embeddedInNavigation = false
     @Environment(\.dismiss) private var dismiss
     @StateObject private var radioPlayer = RadioPlayerModel.shared
+    @StateObject private var selection = RadioStationSelection()
     @State private var stations: [RadioStation] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
-    @State private var loadingStationId: String?
     
     var body: some View {
         Group {
@@ -19,6 +19,15 @@ struct NativeRadioView: View {
             }
         }
         .task { await loadStations() }
+        .onDisappear { selection.cancel() }
+        .alert("Не удалось открыть станцию", isPresented: Binding(
+            get: { selection.errorMessage != nil },
+            set: { if !$0 { selection.dismissError() } }
+        )) {
+            Button("OK") { selection.dismissError() }
+        } message: {
+            Text(selection.errorMessage ?? "")
+        }
     }
 
     private var radioContent: some View {
@@ -68,7 +77,10 @@ struct NativeRadioView: View {
         List {
             if let current = radioPlayer.currentStation {
                 Section("Сейчас играет") {
-                    NowPlayingBanner(station: current, player: radioPlayer)
+                    NowPlayingBanner(station: current, player: radioPlayer, onStop: {
+                        selection.cancel()
+                        radioPlayer.stop()
+                    })
                 }
             }
             
@@ -77,8 +89,8 @@ struct NativeRadioView: View {
                     RadioStationRow(
                         station: station,
                         isActive: radioPlayer.currentStation?.id == station.id,
-                        isLoading: loadingStationId == station.id,
-                        onSelect: { Task { await selectStation(station) } }
+                        isLoading: selection.loadingStationID == station.id,
+                        onSelect: { selection.select(station, player: radioPlayer) }
                     )
                 }
             }
@@ -95,27 +107,6 @@ struct NativeRadioView: View {
             errorMessage = error.localizedDescription
         }
         isLoading = false
-    }
-    
-    private func selectStation(_ station: RadioStation) async {
-        // If already playing this station, toggle
-        if radioPlayer.currentStation?.id == station.id {
-            radioPlayer.togglePlayback()
-            return
-        }
-        
-        loadingStationId = station.id
-        do {
-            let urls = try await SomaFMService.shared.resolveStreamURLs(for: station)
-            radioPlayer.play(station: station, streamURLs: urls)
-        } catch {
-            DiagnosticsLogManager.shared.log(
-                category: "[Radio]",
-                message: "Failed to resolve stream for \(station.title): \(error.localizedDescription)",
-                level: .error
-            )
-        }
-        loadingStationId = nil
     }
 }
 
@@ -201,6 +192,7 @@ struct RadioStationRow: View {
 struct NowPlayingBanner: View {
     let station: RadioStation
     @ObservedObject var player: RadioPlayerModel
+    let onStop: () -> Void
     
     var body: some View {
         HStack(spacing: 14) {
@@ -217,7 +209,8 @@ struct NowPlayingBanner: View {
                 Text(station.title)
                     .font(.subheadline.bold())
                     .lineLimit(1)
-                Text(player.isLoading ? "Буферизация…" : player.isPlaying ? "В эфире" : "Пауза")
+                Text(player.errorMessage != nil ? "Ошибка воспроизведения" :
+                    player.isLoading ? "Буферизация…" : player.isPlaying ? "В эфире" : "Пауза")
                     .font(.caption)
                     .foregroundColor(player.isPlaying ? .green : .secondary)
             }
@@ -230,7 +223,7 @@ struct NowPlayingBanner: View {
                     .foregroundColor(.blue)
             }
             
-            Button(action: { player.stop() }) {
+            Button(action: onStop) {
                 Image(systemName: "stop.fill")
                     .font(.title2)
                     .foregroundColor(.secondary)

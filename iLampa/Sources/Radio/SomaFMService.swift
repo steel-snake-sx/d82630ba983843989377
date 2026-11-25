@@ -25,11 +25,17 @@ actor SomaFMService {
     private var cacheDate: Date?
     private let cacheTTL: TimeInterval = 300 // 5 minutes
     
-    private var session: URLSession = {
+    private let session: URLSession
+
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+            return
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
-        return URLSession(configuration: config)
-    }()
+        self.session = URLSession(configuration: config)
+    }
     
     // Returns cached channels if fresh, otherwise fetches from network
     func channels(forceRefresh: Bool = false) async throws -> [RadioStation] {
@@ -91,12 +97,13 @@ actor SomaFMService {
             throw SomaFMError.plsParseFailure(url: playlist.url)
         }
         
-        let (data, _) = try await session.data(from: plsURL)
-        guard let text = String(data: data, encoding: .utf8) else {
+        let (data, response) = try await session.data(from: plsURL)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else {
             throw SomaFMError.plsParseFailure(url: playlist.url)
         }
         
-        let urls = parsePLS(text: text)
+        let urls = Self.parsePLS(text: text)
         guard !urls.isEmpty else {
             throw SomaFMError.plsParseFailure(url: playlist.url)
         }
@@ -104,22 +111,19 @@ actor SomaFMService {
     }
     
     // Parse PLS INI format: extract File1=, File2=, ... lines
-    private func parsePLS(text: String) -> [URL] {
-        var results: [URL] = []
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            // Match lines like "File1=http://..." or "file1=http://..."
-            let lower = trimmed.lowercased()
-            if lower.hasPrefix("file") {
-                let parts = trimmed.split(separator: "=", maxSplits: 1)
-                if parts.count == 2 {
-                    let urlStr = String(parts[1]).trimmingCharacters(in: .whitespaces)
-                    if let url = URL(string: urlStr), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                        results.append(url)
-                    }
-                }
-            }
+    static func parsePLS(text: String) -> [URL] {
+        text.components(separatedBy: .newlines).compactMap { line in
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            let key = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let index = key.dropFirst(4)
+            guard key.hasPrefix("file"), !index.isEmpty,
+                  index.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let number = Int(index), number > 0,
+                  let url = URL(string: parts[1].trimmingCharacters(in: .whitespaces)),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  let host = url.host, !host.isEmpty else { return nil }
+            return url
         }
-        return results
     }
 }

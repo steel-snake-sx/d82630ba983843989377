@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import iLampa
 
@@ -22,11 +23,11 @@ final class SomaFMServiceTests: XCTestCase {
         Version=2
         """
 
-        let urls = extractURLsFromPLS(text: plsText)
-        XCTAssertEqual(urls.count, 3)
-        XCTAssertEqual(urls[0].absoluteString, "https://ice1.somafm.com/groovesalad-128-mp3")
-        XCTAssertEqual(urls[1].absoluteString, "https://ice2.somafm.com/groovesalad-128-mp3")
-        XCTAssertEqual(urls[2].absoluteString, "https://ice3.somafm.com/groovesalad-128-mp3")
+        XCTAssertEqual(SomaFMService.parsePLS(text: plsText).map(\.absoluteString), [
+            "https://ice1.somafm.com/groovesalad-128-mp3",
+            "https://ice2.somafm.com/groovesalad-128-mp3",
+            "https://ice3.somafm.com/groovesalad-128-mp3"
+        ])
     }
 
     func testPLSParserHandlesCaseInsensitiveFileKeys() {
@@ -34,7 +35,7 @@ final class SomaFMServiceTests: XCTestCase {
         file1=https://stream.example.com/channel-128.mp3
         FILE2=https://stream2.example.com/channel-128.mp3
         """
-        let urls = extractURLsFromPLS(text: plsText)
+        let urls = SomaFMService.parsePLS(text: plsText)
         XCTAssertEqual(urls.count, 2)
     }
 
@@ -46,9 +47,8 @@ final class SomaFMServiceTests: XCTestCase {
         Title1=Some Title
         Length1=-1
         """
-        let urls = extractURLsFromPLS(text: plsText)
-        XCTAssertEqual(urls.count, 1)
-        XCTAssertEqual(urls[0].absoluteString, "https://ice1.somafm.com/channel-128.mp3")
+        XCTAssertEqual(SomaFMService.parsePLS(text: plsText).map(\.absoluteString),
+                       ["https://ice1.somafm.com/channel-128.mp3"])
     }
 
     func testPLSParserRejectsInvalidURLs() {
@@ -56,11 +56,12 @@ final class SomaFMServiceTests: XCTestCase {
         File1=not-a-valid-url
         File2=ftp://wrong-scheme.com/stream
         File3=https://valid.example.com/stream.mp3
+        File4=https:missing-host
+        FileName=https://wrong.example.com/not-a-stream.mp3
+        File0=https://wrong.example.com/not-a-stream.mp3
         """
-        let urls = extractURLsFromPLS(text: plsText)
-        // Only the https URL should be accepted
-        XCTAssertEqual(urls.count, 1)
-        XCTAssertEqual(urls[0].absoluteString, "https://valid.example.com/stream.mp3")
+        XCTAssertEqual(SomaFMService.parsePLS(text: plsText).map(\.absoluteString),
+                       ["https://valid.example.com/stream.mp3"])
     }
 
     // MARK: - RadioStation JSON Decoding
@@ -151,26 +152,170 @@ final class SomaFMServiceTests: XCTestCase {
         XCTAssertEqual(response.channels[0].id, "groovesalad")
     }
 
-    // MARK: - Helpers
+    func testLoadsCatalogFallbackAndResolvesOnlySuccessfulStationPlaylist() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SomaFMHTTPFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let service = SomaFMService(session: session)
+        let channels = try await service.channels()
+        XCTAssertEqual(channels.map(\.id), ["good", "unavailable"])
+        let good = try XCTUnwrap(channels.first { $0.id == "good" })
+        let urls = try await service.resolveStreamURLs(for: good)
+        XCTAssertEqual(urls.map(\.absoluteString), ["https://fixture.invalid/selected.mp3"])
+        let unavailable = try XCTUnwrap(channels.first { $0.id == "unavailable" })
+        do {
+            _ = try await service.resolveStreamURLs(for: unavailable)
+            XCTFail("A failed HTTP response is not a playable station even if its body resembles PLS")
+        } catch SomaFMError.plsParseFailure(let url) {
+            XCTAssertEqual(url, "https://somafm.com/unavailable.pls")
+        }
+    }
+}
 
-    /// Extracted PLS parsing logic (mirrors SomaFMService.parsePLS)
-    private func extractURLsFromPLS(text: String) -> [URL] {
-        var results: [URL] = []
-        for line in text.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let lower = trimmed.lowercased()
-            if lower.hasPrefix("file") {
-                let parts = trimmed.split(separator: "=", maxSplits: 1)
-                if parts.count == 2 {
-                    let urlStr = String(parts[1]).trimmingCharacters(in: .whitespaces)
-                    if let url = URL(string: urlStr),
-                       ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                        results.append(url)
-                    }
-                }
+private final class SomaFMHTTPFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let status: Int
+        let body: String
+        switch url.absoluteString {
+        case "https://somafm.com/channels.json":
+            status = 200
+            body = """
+            {"channels":[
+              {"id":"unavailable","listeners":10,"playlists":[{"url":"https://somafm.com/unavailable.pls","quality":"highest","format":"mp3"}]},
+              {"id":"good","listeners":"20","playlists":[
+                {"url":"https://somafm.com/good.pls","quality":"high","format":"mp3"},
+                {"url":"https://somafm.com/good320.pls","quality":"highest","format":"mp3"}]}
+            ]}
+            """
+        case "https://somafm.com/good320.pls":
+            status = 200
+            body = "[playlist]\r\nFile1=https://fixture.invalid/selected.mp3\r\n"
+        case "https://somafm.com/unavailable.pls":
+            status = 503
+            body = "[playlist]\nFile1=https://fixture.invalid/should-not-play.mp3"
+        default:
+            status = 503
+            body = ""
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@MainActor
+final class RadioStationPlaybackTests: XCTestCase {
+    private func station(_ id: String) -> RadioStation {
+        RadioStation(id: id, title: id, description: "", genre: "ambient", largeimage: "", listeners: 0, playlists: [])
+    }
+
+    func testSlowSelectionCannotReplaceLatestStationOrRestartAfterStop() async throws {
+        let first = station("first")
+        let second = station("second")
+        let third = station("third")
+        let url = URL(fileURLWithPath: "/unused-radio-selection-fixture.caf")
+        let player = RadioPlayerModel(playbackController: PlayerPlaybackController(deactivateAudio: {}),
+                                      installRemoteControls: false, activateAudio: {}, publishNowPlaying: { _ in })
+        let started = ["first", "second", "third"].reduce(into: [String: XCTestExpectation]()) {
+            $0[$1] = expectation(description: "\($1) requested")
+        }
+        var replies: [String: CheckedContinuation<[URL], Never>] = [:]
+        let selection = RadioStationSelection { station in
+            await withCheckedContinuation { continuation in
+                replies[station.id] = continuation
+                started[station.id]?.fulfill()
             }
         }
-        return results
+        defer {
+            selection.cancel()
+            for reply in replies.values { reply.resume(returning: [url]) }
+            player.stop()
+        }
+        let older = try XCTUnwrap(selection.select(first, player: player))
+        await fulfillment(of: [try XCTUnwrap(started[first.id])], timeout: 5)
+        let newer = try XCTUnwrap(selection.select(second, player: player))
+        await fulfillment(of: [try XCTUnwrap(started[second.id])], timeout: 5)
+        XCTAssertTrue(older.isCancelled)
+        XCTAssertEqual(selection.loadingStationID, second.id)
+        try XCTUnwrap(replies.removeValue(forKey: second.id)).resume(returning: [url])
+        await newer.value
+        let selectedItem = try XCTUnwrap(player.playerItem)
+        XCTAssertEqual(player.currentStation?.id, second.id)
+        try XCTUnwrap(replies.removeValue(forKey: first.id)).resume(returning: [url])
+        await older.value
+        XCTAssertEqual(player.currentStation?.id, second.id)
+        XCTAssertTrue(player.playerItem === selectedItem, "The obsolete result must not reinstall the player item")
+        XCTAssertNil(selection.loadingStationID)
+
+        let pending = try XCTUnwrap(selection.select(third, player: player))
+        await fulfillment(of: [try XCTUnwrap(started[third.id])], timeout: 5)
+        selection.cancel()
+        player.stop()
+        try XCTUnwrap(replies.removeValue(forKey: third.id)).resume(returning: [url])
+        await pending.value
+        XCTAssertNil(player.currentStation)
+        XCTAssertNil(player.playerItem)
+        XCTAssertNil(selection.loadingStationID)
+        XCTAssertNil(selection.errorMessage)
+    }
+
+    func testResolutionFailureIsReportedWithoutInstallingPlayerItem() async throws {
+        let player = RadioPlayerModel(installRemoteControls: false, publishNowPlaying: { _ in })
+        let selection = RadioStationSelection { _ in throw URLError(.notConnectedToInternet) }
+        let task = try XCTUnwrap(selection.select(station("offline"), player: player))
+        await task.value
+        XCTAssertNotNil(selection.errorMessage)
+        XCTAssertNil(selection.loadingStationID)
+        XCTAssertNil(player.playerItem)
+        selection.dismissError()
+        XCTAssertNil(selection.errorMessage)
+    }
+
+    func testRadioPlayerAdvancesBothSelectedTracksAndStops() async throws {
+        let firstURL = try PlayerStateIntegrationTests.makeIndependentFixture()
+        defer { try? FileManager.default.removeItem(at: firstURL) }
+        let secondURL = try PlayerStateIntegrationTests.makeIndependentFixture()
+        defer { try? FileManager.default.removeItem(at: secondURL) }
+        let first = station("first")
+        let second = station("second")
+        let player = RadioPlayerModel(installRemoteControls: false, publishNowPlaying: { _ in })
+        let selection = RadioStationSelection { [$0.id == first.id ? firstURL : secondURL] }
+        defer { selection.cancel(); player.stop() }
+
+        let initial = try await selectAndWaitForAudio(first, url: firstURL, selection: selection, radio: player)
+        let replacement = try await selectAndWaitForAudio(second, url: secondURL, selection: selection, radio: player)
+        XCTAssertFalse(initial === replacement)
+        XCTAssertNil(initial.currentItem, "Switching stations tears down the previous player")
+        player.stop()
+        XCTAssertNil(replacement.currentItem)
+        XCTAssertNil(player.currentStation)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    private func selectAndWaitForAudio(_ station: RadioStation, url: URL, selection: RadioStationSelection,
+                                       radio: RadioPlayerModel) async throws -> AVPlayer {
+        let task = try XCTUnwrap(selection.select(station, player: radio))
+        await task.value
+        XCTAssertEqual(radio.currentStation?.id, station.id)
+        let player = try XCTUnwrap(radio.player)
+        XCTAssertEqual((player.currentItem?.asset as? AVURLAsset)?.url, url)
+        let advanced = expectation(description: "\(station.title) audio clock advances")
+        advanced.assertForOverFulfill = false
+        let token = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) {
+            if CMTimeGetSeconds($0) > 0.2 { advanced.fulfill() }
+        }
+        defer { player.removeTimeObserver(token) }
+        await fulfillment(of: [advanced], timeout: 15)
+        XCTAssertEqual(player.currentItem?.status, .readyToPlay)
+        return player
     }
 }
 

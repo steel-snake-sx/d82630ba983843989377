@@ -7,6 +7,7 @@ const vm = require('node:vm');
 
 const probeCode = fs.readFileSync('iLampa/Resources/plugins/plugin_lab_probe.js', 'utf8');
 const eJsCode = fs.readFileSync('iLampa/Resources/plugins/e.js', 'utf8');
+const menuItems = [];
 
 // Set up simulated browser environment
 function appendNode(node) {
@@ -30,7 +31,8 @@ const $ = function (selector) {
             nodeType: 1,
             getAttribute: function (attr) { return attr === 'data-action' ? action : null; },
             textContent: text,
-            on: function (event, handler) { this.handler = handler; }
+            handlers: {},
+            on: function (event, handler) { this.handlers[event] = handler; }
         };
         return {
             on: function (evt, h) { item.on(evt, h); return this; },
@@ -42,7 +44,9 @@ const $ = function (selector) {
             eq: function (idx) {
                 return {
                     append: function (wrapper) {
-                        appendNode(wrapper.node || wrapper);
+                        const node = wrapper.node || wrapper;
+                        menuItems.push({ index: idx, node });
+                        appendNode(node);
                     }
                 };
             }
@@ -159,6 +163,24 @@ for (const event of nativeReport.events) {
 }
 assert.ok(nativeReport.events.some(e => JSON.parse(e.metadata).name === 'exit_m'),
     'Nested registration metadata must survive serialization');
+
+// The explicit exit action is platform-specific. A menu item on iOS must not
+// be counted as proof the plugin can close the iOS application.
+assert.equal(menuItems.length, 1);
+const [exitItem] = menuItems;
+assert.equal(exitItem.index, 1, 'The exit row must be inserted into the second menu group');
+const activateExit = exitItem.node.handlers['hover:enter'];
+assert.equal(typeof activateExit, 'function', 'The rendered row must have a Lampa activation callback');
+const exitActions = [];
+let platform = 'ios';
+globalObj.Lampa.Activity.out = () => exitActions.push('out');
+globalObj.Lampa.Platform.is = name => name === platform;
+globalObj.Lampa.Android = { exit: () => exitActions.push('android-exit') };
+activateExit();
+assert.deepEqual(exitActions, ['out'], 'On iOS the callback requests leaving the Lampa activity, not closing the app');
+platform = 'android';
+activateExit();
+assert.deepEqual(exitActions, ['out', 'out', 'android-exit'], 'Android branch calls its explicit platform API');
 
 // No-op plugin must produce no registrations, API touches, or synthetic PASS.
 globalObj.__pluginLab.beginPlugin('bundled://plugins/empty.js');

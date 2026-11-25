@@ -158,12 +158,12 @@ final class PlayerStateIntegrationTests: XCTestCase {
 
     /// Independently create the media with AVAudioFile, rather than the hand-written WAV header.
     func testIndependentAVAudioFileAndAVPlayer() async throws {
-        let url = try makeIndependentFixture()
+        let url = try Self.makeIndependentFixture()
         defer { try? FileManager.default.removeItem(at: url) }
         try await probe(url, exercisePlayback: true)
     }
 
-    func makeIndependentFixture() throws -> URL {
+    static func makeIndependentFixture() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("ilampa-independent-\(UUID().uuidString).caf")
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
         let frames: AVAudioFrameCount = 44_100 * 8

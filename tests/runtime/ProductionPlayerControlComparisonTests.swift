@@ -7,7 +7,7 @@ import XCTest
 /// NativePlayerView.makeUIViewController through real SwiftUI hosting.
 extension PlayerStateIntegrationTests {
     func testProductionStartupWithControlAsset() async throws {
-        let url = try makeIndependentFixture()
+        let url = try Self.makeIndependentFixture()
         defer { try? FileManager.default.removeItem(at: url) }
         let payload = PlayPayload(url: url.absoluteString, title: "Local control comparison", isDiagnostic: true)
         let host = UIHostingController(rootView: NativePlayerView(payload: .constant(payload)))

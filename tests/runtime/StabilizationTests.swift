@@ -230,8 +230,8 @@ final class StabilizationTests: XCTestCase {
         XCTAssertEqual(reports.first?.loser.origin, .bundled)
     }
 
-    // 8. Enable SomaFM, open its native function from the plugin details, switch stations and stop playback.
-    func testScenario8_SomaFMNativePluginDetailsAndPlayback() async {
+    // 8. A registered SomaFM capability is classified as radio, not playback evidence.
+    func testScenario8_SomaFMRadioCapabilityRegistration() {
         let registry = PluginCapabilityRegistry.shared
         let somaUrl = "https://tsynik.github.io/lampa/soma.js"
 
