@@ -59,11 +59,33 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var overview: String = ""
     var poster: String?
     var sources: [MediaLink] = []
+    var trailer: String?
+    var stremio: StremioReference?
 }
 
 struct MediaLink: Codable, Hashable {
     let title: String
     let url: String
+    var voice: String?
+    var quality: String?
+    var torrentFileIndex: Int?
+    var opensExternally: Bool?
+}
+
+func boundedHTTPSData(session: URLSession, url: URL, limit: Int = 2 * 1024 * 1024,
+                      delegate: URLSessionTaskDelegate? = nil) async throws -> Data {
+    guard httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
+    let (bytes, response) = try await session.bytes(from: url, delegate: delegate)
+    guard let http = response as? HTTPURLResponse, let final = http.url,
+          httpsURL(final.absoluteString) != nil else { throw MediaLocationError.invalidURL }
+    guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
+    guard http.expectedContentLength <= Int64(limit) else { throw MediaLocationError.invalidCatalog }
+    var body = Data()
+    for try await byte in bytes {
+        guard body.count < limit else { throw MediaLocationError.invalidCatalog }
+        body.append(byte)
+    }
+    return body
 }
 
 /// Data only: remote feeds cannot supply executable adapters or scripts.
@@ -71,17 +93,7 @@ struct MediaFeed {
     let session: URLSession
 
     func load(from url: URL) async throws -> [LibraryItem] {
-        let (data, response) = try await session.bytes(from: url)
-        guard let http = response as? HTTPURLResponse, let final = http.url,
-              httpsURL(final.absoluteString) != nil else { throw MediaLocationError.invalidURL }
-        guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
-        var body = Data()
-        let limit = 2 * 1024 * 1024
-        for try await byte in data {
-            guard body.count < limit else { throw MediaLocationError.invalidCatalog }
-            body.append(byte)
-        }
-        return try Self.decode(body, origin: url)
+        try Self.decode(await boundedHTTPSData(session: session, url: url), origin: url)
     }
 
     static func decode(_ data: Data, origin: URL) throws -> [LibraryItem] {
@@ -95,6 +107,7 @@ struct MediaFeed {
             let overview: String?
             let poster: String?
             let sources: [MediaLink]?
+            let trailer: String?
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         guard envelope.version == 1, envelope.items.count <= 5000 else { throw MediaLocationError.invalidCatalog }
@@ -106,7 +119,8 @@ struct MediaFeed {
             }
             return LibraryItem(id: "\(origin.absoluteString)#\(row.id)", title: row.title,
                                overview: row.overview ?? "", poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
-                               sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil })
+                                sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil },
+                                trailer: row.trailer.flatMap { httpsURL($0)?.absoluteString })
         }
     }
 }

@@ -10,6 +10,10 @@ private struct LibraryScreen: View {
     @AppStorage("library") private var savedData = Data()
     @AppStorage("feedURLs") private var feedData = Data()
     @State private var feedInput = ""
+    @State private var addonInput = ""
+    @State private var addons = AddonSettings.load()
+    @State private var kodikToken = AddonSettings.load("kodik-token-v1").first ?? ""
+    @State private var kodikInput = ""
     @State private var streamInput = ""
     @State private var token = ""
     @State private var query = ""
@@ -29,7 +33,8 @@ private struct LibraryScreen: View {
 
     private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
     private var feeds: [String] { (try? JSONDecoder().decode([String].self, from: feedData)) ?? [] }
-    private var refreshID: RefreshID { RefreshID(query: query, feeds: feeds, reload: reload) }
+    private var refreshID: RefreshID { RefreshID(query: query, feeds: feeds, addons: addons, reload: reload) }
+    private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
 
     var body: some View {
         TabView {
@@ -39,7 +44,7 @@ private struct LibraryScreen: View {
                     ForEach(messages.indices, id: \.self) { Text(messages[$0]).font(.footnote) }
                     if !loading && remote.isEmpty && messages.isEmpty {
                         ContentUnavailableView("Каталог пуст", systemImage: "film",
-                                               description: Text("Добавь JSON-каталог или ключ TMDB во вкладке «Источники»."))
+                                               description: Text("Добавь Stremio, JSON-каталог или ключ TMDB во вкладке «Источники». Для Kodik введи название в поиск."))
                     }
                     ForEach(remote) { item in
                         NavigationLink { detail(item) } label: { row(item) }
@@ -86,6 +91,39 @@ private struct LibraryScreen: View {
                             .autocorrectionDisabled()
                         Button("Обновить каталог") { reload = UUID() }
                     }
+                    Section("Источники Stremio") {
+                        ForEach(addons, id: \.self) { address in Text(httpsURL(address)?.host ?? "Stremio") }
+                            .onDelete { offsets in
+                                var current = addons
+                                current.remove(atOffsets: offsets)
+                                updateAddons(current)
+                            }
+                        address("Ссылка на manifest.json", text: $addonInput)
+                        Button("Добавить источник") {
+                            do {
+                                let address = try StremioEndpoint(addonInput).manifest.absoluteString
+                                guard addons.count < 8 || addons.contains(address) else {
+                                    error = "Можно подключить до 8 источников Stremio."; return
+                                }
+                                if !addons.contains(address) { updateAddons(addons + [address]) }
+                                addonInput = ""
+                            } catch { self.error = "Нужна ссылка HTTPS или stremio://, оканчивающаяся на manifest.json." }
+                        }
+                    }
+                    Section("Kodik") {
+                        SecureField("Свой API-токен Kodik", text: $kodikInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Подключить токен") {
+                            let value = kodikInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !value.isEmpty else { return }
+                            saveKodik(value)
+                        }
+                        if !kodikToken.isEmpty {
+                            Text("Токен сохранён. Доступ проверяется при поиске.").foregroundStyle(.secondary)
+                            Button("Отключить Kodik", role: .destructive) { saveKodik("") }
+                        }
+                    }
                     Section("Прямое воспроизведение") {
                         address("HTTPS-видео или magnet", text: $streamInput)
                         Button("Открыть") { play(streamInput) }
@@ -126,24 +164,13 @@ private struct LibraryScreen: View {
     }
 
     private func detail(_ item: LibraryItem) -> some View {
-        List {
-            HStack(alignment: .top) {
-                poster(item, width: 95)
-                Text(item.overview.isEmpty ? "Описание отсутствует" : item.overview)
-            }
-            Button(saved.contains { $0.id == item.id } ? "Убрать из медиатеки" : "Сохранить в медиатеку") {
+        MediaDetailScreen(item: item, endpoints: addonEndpoints, session: Self.session,
+                          isSaved: saved.contains { $0.id == item.id }, toggleSaved: {
                 let retained = saved.filter { $0.id != item.id }
-                let next = retained.count == saved.count ? retained + [item] : retained
+                // Persist metadata, not resolved addon playback URLs/tickets.
+                let next = retained.count == saved.count ? retained + [$0] : retained
                 savedData = (try? JSONEncoder().encode(next)) ?? Data()
-            }
-            Section("Смотреть") {
-                if item.sources.isEmpty { Text("Для этой карточки нет источников.").foregroundStyle(.secondary) }
-                ForEach(Array(item.sources.enumerated()), id: \.offset) { entry in
-                    Button(entry.element.title) { play(entry.element.url) }
-                }
-            }
-        }
-        .navigationTitle(item.title)
+        }, play: play)
     }
 
     private func poster(_ item: LibraryItem, width: CGFloat) -> some View {
@@ -172,6 +199,25 @@ private struct LibraryScreen: View {
             do { results += try await TMDBCatalog(session: Self.session, token: key).load(query: search) }
             catch { failures.append("TMDB: \(displayError(error))") }
         }
+        if !search.isEmpty && !kodikToken.isEmpty && !Task.isCancelled {
+            do { results += try await KodikSource(session: Self.session, token: kodikToken).search(search) }
+            catch { failures.append("Kodik: \(displayError(error))") }
+        }
+        for address in wanted.addons {
+            guard !Task.isCancelled else { return }
+            guard let endpoint = try? StremioEndpoint(address) else { continue }
+            let addon = StremioSource(session: Self.session, endpoint: endpoint)
+            do {
+                let manifest = try await addon.manifest()
+                for catalog in (manifest.catalogs ?? []).filter({ $0.supports(query: search) }).prefix(4) {
+                    guard !Task.isCancelled else { return }
+                    do { results += try await addon.catalog(catalog, query: search) }
+                    catch { failures.append("\(endpoint.manifest.host ?? "Stremio") · \(catalog.type): \(displayError(error))") }
+                }
+            } catch {
+                failures.append("\(endpoint.manifest.host ?? "Stremio"): \(displayError(error))")
+            }
+        }
         for feed in wanted.feeds {
             guard !Task.isCancelled else { return }
             guard let url = httpsURL(feed) else { continue }
@@ -198,9 +244,24 @@ private struct LibraryScreen: View {
         catch { self.error = error.localizedDescription }
     }
 
+    private func updateAddons(_ values: [String]) {
+        guard AddonSettings.save(values) else { error = "Не удалось сохранить источник в связке ключей."; return }
+        addons = values
+    }
+
+    private func saveKodik(_ value: String) {
+        guard AddonSettings.save(value.isEmpty ? [] : [value], account: "kodik-token-v1") else {
+            error = "Не удалось сохранить токен в связке ключей."; return
+        }
+        kodikToken = value
+        kodikInput = ""
+        reload = UUID()
+    }
+
     private struct RefreshID: Equatable {
         let query: String
         let feeds: [String]
+        let addons: [String]
         let reload: UUID
     }
 }
@@ -213,13 +274,24 @@ private struct Playback: Identifiable {
 private struct StreamPlayer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    @State private var presentationHeight: Int?
+    @State private var didFail = false
     let url: URL
 
     var body: some View {
         NavigationStack {
             VideoPlayer(player: player)
                 .background(.black)
-                .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Закрыть") { dismiss() } } }
+                .overlay {
+                    if didFail { ContentUnavailableView("Поток не открылся", systemImage: "exclamationmark.triangle",
+                                                        description: Text("Попробуй другой источник.")) }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) { Button("Закрыть") { dismiss() } }
+                    ToolbarItem(placement: .principal) {
+                        if let presentationHeight { Text("Текущее: \(presentationHeight)p") }
+                    }
+                }
         }
         .onAppear {
             player = AVPlayer(url: url)
@@ -229,6 +301,15 @@ private struct StreamPlayer: View {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
+        }
+        .task {
+            while !Task.isCancelled {
+                let height = player?.currentItem?.presentationSize.height ?? 0
+                presentationHeight = height.isFinite && (1...8640).contains(height) ? Int(height.rounded()) : nil
+                didFail = player?.currentItem?.status == .failed
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+            }
         }
     }
 }
