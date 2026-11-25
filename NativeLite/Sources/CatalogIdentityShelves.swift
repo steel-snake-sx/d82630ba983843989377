@@ -179,7 +179,7 @@ extension CinemetaCatalog {
         struct Envelope: Decodable { let meta: Metadata }
         let row = try JSONDecoder().decode(Envelope.self, from: data).meta
         guard row.type == reference.type, row.id == reference.itemID, CatalogIdentity.imdbID(row.id),
-              CatalogIdentity.kind(forStremioType: row.type) != nil else { return nil }
+              CatalogIdentity.kind(forStremioType: reference.type) != nil else { return nil }
         return row.verifiedTMDBID
     }
 
