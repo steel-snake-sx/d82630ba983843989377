@@ -5,6 +5,30 @@ enum StreamQuality {
         let width: Int
         let height: Int
         var id: Self { self }
+        var dimensions: String { "\(width)×\(height)" }
+    }
+
+    /// AVPlayerItem.presentationSize describes the presented video, not the
+    /// display or the maximum resolution advertised by a playlist.
+    static func presentedResolution(width: Double, height: Double) -> Resolution? {
+        guard width.isFinite, height.isFinite,
+              (1...16_384).contains(width), (1...16_384).contains(height) else { return nil }
+        return Resolution(width: Int(width.rounded()), height: Int(height.rounded()))
+    }
+
+    static func declaredLabel(for link: MediaLink) -> String? {
+        guard let quality = link.quality?.trimmingCharacters(in: .whitespacesAndNewlines), !quality.isEmpty else {
+            return declared(in: link.title)
+        }
+        // Canonicalize aliases only if the entire explicit label is an
+        // alias; retain distinguishing suffixes such as "HDR" or "HEVC".
+        switch quality.lowercased() {
+        case "8k": return "4320p"
+        case "4k", "uhd": return "2160p"
+        default:
+            let lower = quality.lowercased()
+            return declared(in: lower) == lower ? lower : quality
+        }
     }
 
     static func declared(in title: String) -> String? {
@@ -60,9 +84,13 @@ enum StreamQuality {
         return resolutions.map(\.height).max()
     }
 
+    static func canInspectHLS(at url: URL) -> Bool {
+        httpsURL(url.absoluteString) != nil && url.pathExtension.lowercased() == "m3u8"
+    }
+
     static func advertisedResolutions(session: URLSession, url: URL) async throws -> [Resolution] {
         // Only fetch playlists here; never download a video to guess its height.
-        guard url.pathExtension.lowercased() == "m3u8" else { return [] }
+        guard canInspectHLS(at: url) else { return [] }
         let data = try await boundedHTTPSData(session: session, url: url, limit: 512 * 1024)
         return String(data: data, encoding: .utf8).map(hlsResolutions) ?? []
     }

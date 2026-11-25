@@ -16,7 +16,7 @@ case "$#:${1:-}" in
 esac
 [[ "$build" =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'Expected a build number (1–9999)' >&2; exit 1; }
 commit=$(git rev-parse HEAD)
-inputs=(project.yml Sources Scripts)
+inputs=(project.yml Sources Resources Scripts)
 if (( with_torrent )); then inputs+=(TorrentProbe); fi
 if [[ -n "$(git status --porcelain -- "${inputs[@]}")" ]]; then
     echo 'Commit changes to the Lite build inputs before packaging.' >&2

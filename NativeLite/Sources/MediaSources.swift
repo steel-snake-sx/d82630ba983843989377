@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum MediaLocationError: LocalizedError {
@@ -54,7 +55,7 @@ enum PlaybackLocation: Equatable {
 }
 
 struct LibraryItem: Codable, Identifiable, Equatable {
-    let id: String
+    var id: String
     let title: String
     var overview: String = ""
     var poster: String?
@@ -69,6 +70,10 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var aniLibriaIDs: [Int]?
     var personal: PersonalReference?
     var kodik: KodikReference?
+    var originalTitle: String?
+    var backdrop: String?
+    var genres: [String]?
+    var catalogTMDBID: Int?
 
     static func animeID(mal: Int?, fallback: String) -> String {
         guard let mal, mal > 0 else { return fallback }
@@ -78,6 +83,12 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var metadataOnly: Self {
         var copy = self
         copy.sources = []
+        if id.hasPrefix("feed:") {
+            // Artwork and trailers in private feeds can contain signed URLs.
+            copy.poster = nil
+            copy.backdrop = nil
+            copy.trailer = nil
+        }
         if let kodik {
             copy.kodik = KodikReference(providerID: kodik.providerID, translation: kodik.translation, episodes: [])
         }
@@ -104,6 +115,14 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             result[i].rating = result[i].rating ?? item.rating
             result[i].episodeCount = result[i].episodeCount ?? item.episodeCount
             result[i].stremio = result[i].stremio ?? item.stremio
+            result[i].originalTitle = result[i].originalTitle ?? item.originalTitle
+            result[i].backdrop = result[i].backdrop ?? item.backdrop
+            result[i].catalogTMDBID = result[i].catalogTMDBID ?? item.catalogTMDBID
+            if let genres = item.genres, !genres.isEmpty {
+                let existing = result[i].genres ?? []
+                var known = Set(existing.map { $0.lowercased() })
+                result[i].genres = existing + genres.filter { known.insert($0.lowercased()).inserted }
+            }
             if result[i].kodik == nil || (result[i].kodik?.episodes.isEmpty == true && item.kodik?.episodes.isEmpty == false) {
                 result[i].kodik = item.kodik
             }
@@ -128,6 +147,16 @@ struct MediaLink: Codable, Hashable {
     var quality: String?
     var torrentFileIndex: Int?
     var opensExternally: Bool?
+    var externalSubtitles: [ExternalSubtitle]?
+    var continuityID: String?
+
+    var nativeSubtitles: [ExternalSubtitle] {
+        var seen = Set<String>()
+        return (externalSubtitles ?? []).filter {
+            httpsURL($0.url) != nil && !$0.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && seen.insert($0.url).inserted
+        }.prefix(12).map { $0 }
+    }
 
     /// Keep the same named direct variant between episodes, never infer a
     /// different dub from resolution or pick a torrent automatically.
@@ -177,6 +206,19 @@ struct MediaFeed {
         try Self.decode(await boundedHTTPSData(session: session, url: url), origin: url)
     }
 
+    static func namespace(for origin: URL) -> String {
+        let digest = SHA256.hash(data: Data(origin.absoluteString.utf8))
+        return "feed:" + digest.map { String(format: "%02x", $0) }.joined() + ":"
+    }
+
+    static func migratedBookmark(_ item: LibraryItem) -> LibraryItem {
+        guard item.id.hasPrefix("https:"), let split = item.id.lastIndex(of: "#"),
+              let origin = httpsURL(String(item.id[..<split])) else { return item }
+        var copy = item
+        copy.id = namespace(for: origin) + String(item.id[item.id.index(after: split)...])
+        return copy.metadataOnly
+    }
+
     static func decode(_ data: Data, origin: URL) throws -> [LibraryItem] {
         struct Envelope: Decodable {
             let version: Int
@@ -191,20 +233,26 @@ struct MediaFeed {
             let trailer: String?
             let kind: String?
             let year: Int?
+            let originalTitle: String?
+            let backdrop: String?
+            let genres: [String]?
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         guard envelope.version == 1, envelope.items.count <= 5000 else { throw MediaLocationError.invalidCatalog }
         var identities = Set<String>()
+        let namespace = namespace(for: origin)
         return try envelope.items.map { row in
             guard !row.id.isEmpty, row.id.count <= 128, identities.insert(row.id).inserted,
                   !row.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw MediaLocationError.invalidCatalog
             }
-            return LibraryItem(id: "\(origin.absoluteString)#\(row.id)", title: row.title,
+            return LibraryItem(id: namespace + row.id, title: row.title,
                                overview: row.overview ?? "", poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
                                sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil },
                                trailer: row.trailer.flatMap { httpsURL($0)?.absoluteString },
-                               kind: row.kind.flatMap(MediaKind.init(rawValue:)), year: row.year)
+                               kind: row.kind.flatMap(MediaKind.init(rawValue:)), year: row.year,
+                               originalTitle: row.originalTitle, backdrop: row.backdrop.flatMap { httpsURL($0)?.absoluteString },
+                               genres: row.genres)
         }
     }
 }
@@ -220,9 +268,7 @@ struct TMDBCatalog {
         if !trending { parts.queryItems?.append(.init(name: "query", value: query)) }
         var request = URLRequest(url: parts.url!, timeoutInterval: 15)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw MediaLocationError.invalidCatalog }
-        guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
+        let data = try await boundedHTTPSData(session: session, request: request, delegate: NoRedirects())
         return try Self.decode(data)
     }
 
@@ -232,8 +278,12 @@ struct TMDBCatalog {
             let media_type: String
             let title: String?
             let name: String?
+            let original_title: String?
+            let original_name: String?
             let overview: String?
             let poster_path: String?
+            let backdrop_path: String?
+            let genre_ids: [Int]?
             let release_date: String?
             let first_air_date: String?
             let vote_average: Double?
@@ -241,15 +291,36 @@ struct TMDBCatalog {
         struct Response: Decodable { let results: [Result] }
         return try JSONDecoder().decode(Response.self, from: data).results.compactMap {
             guard ["movie", "tv"].contains($0.media_type), let title = $0.title ?? $0.name else { return nil }
-            let poster: String? = $0.poster_path.flatMap { path in
-                path.range(of: #"^/[a-zA-Z0-9_.-]+$"#, options: .regularExpression) == nil
-                    ? nil : "https://image.tmdb.org/t/p/w342\(path)"
-            }
             return LibraryItem(id: "tmdb:\($0.media_type):\($0.id)", title: title,
-                               overview: $0.overview ?? "", poster: poster,
+                               overview: $0.overview ?? "", poster: artwork($0.poster_path, width: 342),
                                kind: $0.media_type == "movie" ? .movie : .series,
                                year: ($0.release_date ?? $0.first_air_date).flatMap { Int($0.prefix(4)) },
-                               rating: $0.vote_average)
+                               rating: $0.vote_average, originalTitle: $0.original_title ?? $0.original_name,
+                               backdrop: artwork($0.backdrop_path, width: 780),
+                               genres: $0.genre_ids?.compactMap { genreNames[$0] })
+        }
+    }
+
+    private static func artwork(_ path: String?, width: Int) -> String? {
+        guard let path, path.range(of: #"\A/[a-zA-Z0-9_-]+\.(?:jpg|png|webp)\z"#,
+                                   options: .regularExpression) != nil else { return nil }
+        return "https://image.tmdb.org/t/p/w\(width)\(path)"
+    }
+
+    private static let genreNames = [
+        12: "Приключения", 14: "Фэнтези", 16: "Анимация", 18: "Драма", 27: "Ужасы",
+        28: "Боевик", 35: "Комедия", 36: "История", 37: "Вестерн", 53: "Триллер",
+        80: "Криминал", 99: "Документальный", 878: "Фантастика", 9648: "Детектив",
+        10402: "Музыка", 10749: "Мелодрама", 10751: "Семейный", 10752: "Военный",
+        10759: "Боевик и приключения", 10762: "Детский", 10763: "Новости", 10764: "Реалити",
+        10765: "Фантастика и фэнтези", 10766: "Мыльная опера", 10767: "Ток-шоу",
+        10768: "Война и политика", 10770: "Телефильм"
+    ]
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
         }
     }
 }

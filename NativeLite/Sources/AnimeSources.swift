@@ -3,19 +3,77 @@ import Foundation
 struct ShikimoriCatalog {
     let session: URLSession
 
+    enum Shelf: String, CaseIterable {
+        case season, ranked
+
+        var title: String {
+            switch self {
+            case .season: return "Аниме этого года"
+            case .ranked: return "Аниме с высокой оценкой"
+            }
+        }
+    }
+
     func load(query: String) async throws -> [LibraryItem] {
-        var request = URLRequest(url: URL(string: "https://shikimori.io/api/graphql")!)
+        try await fetch(Self.request(query: query))
+    }
+
+    func homeShelves(year: Int = Calendar(identifier: .gregorian)
+                      .component(.year, from: Date())) async throws -> [CatalogIdentityShelf] {
+        let shelves = await withTaskGroup(of: (Int, CatalogIdentityShelf?).self) { group in
+            for (index, shelf) in Shelf.allCases.enumerated() {
+                group.addTask {
+                    do {
+                        let items = try await fetch(Self.request(shelf: shelf, year: year))
+                        return (index, items.isEmpty ? nil : .init(id: "shikimori-\(shelf.rawValue)", title: shelf.title, items: items))
+                    } catch {
+                        return (index, nil)
+                    }
+                }
+            }
+            var result: [(Int, CatalogIdentityShelf)] = []
+            for await (index, shelf) in group {
+                if let shelf { result.append((index, shelf)) }
+            }
+            return result.sorted { $0.0 < $1.0 }.map { $0.1 }
+        }
+        try Task.checkCancellation()
+        guard !shelves.isEmpty else { throw MediaLocationError.invalidCatalog }
+        return shelves
+    }
+
+    private func fetch(_ request: URLRequest) async throws -> [LibraryItem] {
+        try Self.decode(await boundedHTTPSData(session: session, request: request))
+    }
+
+    static func request(query: String = "", shelf: Shelf? = nil, year: Int? = nil) throws -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://shikimori.io/api/graphql")!, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("iLampa Lite", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let variables: [String: String] = query.isEmpty ? [:] : ["search": String(query.prefix(120))]
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let variables: [String: String]
+        if !text.isEmpty {
+            variables = ["search": String(text.prefix(120))]
+        } else {
+            switch shelf {
+            case .season:
+                guard let year, (1917...9999).contains(year) else { throw MediaLocationError.invalidCatalog }
+                variables = ["order": "popularity", "season": String(year)]
+            case .ranked:
+                variables = ["order": "ranked"]
+            case nil:
+                variables = ["order": "popularity"]
+            }
+        }
         let payload: [String: Any] = [
             "query": """
-                query AnimeCatalog($search: String) {
-                    animes(search: $search, limit: 24, censored: true) {
-                        id malId name russian kind description episodes score
+                query AnimeCatalog($search: String, $order: OrderEnum, $season: SeasonString) {
+                    animes(search: $search, order: $order, season: $season, limit: 24, censored: true) {
+                        id malId name russian english japanese kind description episodes score
                         airedOn { year } poster { mainUrl }
+                        genres { name russian kind }
                         videos { kind url }
                     }
                 }
@@ -23,7 +81,7 @@ struct ShikimoriCatalog {
             "variables": variables
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        return try Self.decode(await boundedHTTPSData(session: session, request: request))
+        return request
     }
 
     static func decode(_ data: Data) throws -> [LibraryItem] {
@@ -31,10 +89,13 @@ struct ShikimoriCatalog {
             struct Poster: Decodable { let mainUrl: String? }
             struct Date: Decodable { let year: Int? }
             struct Video: Decodable { let kind: String?; let url: String? }
+            struct Genre: Decodable { let name: String?; let russian: String?; let kind: String? }
             let id: String
             let malId: String?
             let name: String
             let russian: String?
+            let english: String?
+            let japanese: String?
             let kind: String?
             let description: String?
             let episodes: Int?
@@ -42,23 +103,30 @@ struct ShikimoriCatalog {
             let airedOn: Date?
             let poster: Poster?
             let videos: [Video]?
+            let genres: [Genre]?
         }
         struct Results: Decodable { let animes: [Anime] }
         struct Envelope: Decodable { let data: Results? }
         guard let results = try JSONDecoder().decode(Envelope.self, from: data).data else {
             throw MediaLocationError.invalidCatalog
         }
-        return results.animes.compactMap { row in
-            guard let id = Int(row.id), id > 0 else { return nil }
-            let title = (row.russian ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return results.animes.prefix(24).compactMap { row in
+            guard let id = Int(row.id), id > 0,
+                  let title = CatalogIdentity.nonblank(row.russian) ?? CatalogIdentity.nonblank(row.name) else { return nil }
+            let kind = animeKind(row.kind)
+            let original = [row.japanese, row.english, row.name].compactMap(CatalogIdentity.nonblank).first { $0 != title }
             let trailer = row.videos?.lazy
                 .filter { ["pv", "trailer", "teaser"].contains($0.kind ?? "") }
                 .compactMap { $0.url.flatMap(httpsURL)?.absoluteString }.first
-            return LibraryItem(id: LibraryItem.animeID(mal: row.malId.flatMap { Int($0) }, fallback: "shiki:\(id)"),
-                               title: title.isEmpty ? row.name : title, overview: row.description ?? "",
-                               poster: row.poster?.mainUrl.flatMap(httpsURL)?.absoluteString, trailer: trailer,
-                               kind: animeKind(row.kind), anime: true, year: row.airedOn?.year,
-                               rating: row.score, episodeCount: row.episodes)
+            return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.malId.flatMap { Int($0) },
+                                                       fallback: "shiki:\(id)"),
+                                title: title, overview: row.description ?? "",
+                                poster: row.poster?.mainUrl.flatMap(httpsURL)?.absoluteString, trailer: trailer,
+                                kind: kind, anime: true, year: row.airedOn?.year,
+                                rating: row.score, episodeCount: row.episodes, originalTitle: original,
+                                genres: row.genres?.filter { $0.kind == "genre" }.compactMap {
+                                    CatalogIdentity.nonblank($0.russian) ?? CatalogIdentity.nonblank($0.name)
+                                })
         }
     }
 }
@@ -69,10 +137,12 @@ struct AniLibriaSource {
     private static let root = "https://anilibria.top"
 
     func load(query: String) async throws -> [LibraryItem] {
-        let path = query.isEmpty ? "anime/releases/latest" : "app/search/releases"
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = text.isEmpty ? "anime/releases/latest" : "app/search/releases"
         var parts = URLComponents(string: "\(Self.root)/api/v1/\(path)")!
-        parts.queryItems = query.isEmpty ? [.init(name: "limit", value: "20")]
-            : [.init(name: "query", value: String(query.prefix(120)))]
+        parts.queryItems = text.isEmpty ? [.init(name: "limit", value: "20")]
+            : [.init(name: "query", value: String(text.prefix(120)))]
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return try Self.decodeCatalog(await boundedHTTPSData(session: session, url: parts.url!))
     }
 
@@ -100,17 +170,21 @@ struct AniLibriaSource {
             let is_blocked_by_copyrights: Bool?
         }
         return try JSONDecoder().decode([Release].self, from: data).prefix(50).compactMap { row in
-            guard row.id > 0, let name = row.name.main ?? row.name.english,
-                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            guard row.id > 0, let name = CatalogIdentity.nonblank(row.name.main)
+                ?? CatalogIdentity.nonblank(row.name.english) else { return nil }
             let poster = row.poster?.src.flatMap { path in
                 path.hasPrefix("/") && !path.hasPrefix("//") ? httpsURL(Self.root + path) : httpsURL(path)
             }
             let allowed = row.is_blocked_by_geo != true && row.is_blocked_by_copyrights != true
-            return LibraryItem(id: LibraryItem.animeID(mal: row.mal?.id, fallback: "anilibria:\(row.id)"), title: name,
-                               overview: row.description ?? "", poster: poster?.absoluteString,
-                               kind: animeKind(row.type?.value), anime: true, year: row.year,
-                               rating: row.mal?.rating, episodeCount: row.episodes_total,
-                               aniLibriaIDs: allowed ? [row.id] : nil)
+            let kind = animeKind(row.type?.value)
+            let original = CatalogIdentity.nonblank(row.name.english)
+            return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.mal?.id,
+                                                       fallback: "anilibria:\(row.id)"), title: name,
+                                overview: row.description ?? "", poster: poster?.absoluteString,
+                                kind: kind, anime: true, year: row.year,
+                                rating: row.mal?.rating, episodeCount: row.episodes_total,
+                                aniLibriaIDs: allowed ? [row.id] : nil,
+                                originalTitle: original == name ? nil : original)
         }
     }
 

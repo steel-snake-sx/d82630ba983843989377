@@ -197,7 +197,17 @@ struct PersonalLibrarySource {
                   let url = connection.url(restPath("Videos/\(id)/stream.\(container)"),
                                            query: [.init(name: "static", value: "true"),
                                                    .init(name: "MediaSourceId", value: sourceID)], playback: true) else { return nil }
-            return link(url, height: source.MediaStreams?.first { $0.type == "Video" }?.Height)
+            let tracks = (source.MediaStreams ?? []).filter {
+                $0.type == "Subtitle" && $0.IsExternal == true && $0.IsTextSubtitleStream == true
+            }.prefix(12).compactMap { track -> ExternalSubtitle? in
+                guard let index = track.Index, (0...10_000).contains(index),
+                      let address = connection.url(restPath("Videos/\(id)/\(sourceID)/Subtitles/\(index)/Stream.vtt"),
+                                                   playback: true) else { return nil }
+                let label = track.DisplayTitle ?? track.Language ?? "Дорожка \(index)"
+                return ExternalSubtitle(label: String(label.prefix(80)), url: address.absoluteString)
+            }
+            return link(url, height: source.MediaStreams?.first { $0.type == "Video" }?.Height,
+                        subtitles: tracks)
         }
     }
 
@@ -209,9 +219,10 @@ struct PersonalLibrarySource {
                            personal: PersonalReference(provider: connection.provider, connectionID: connection.id, itemID: id))
     }
 
-    private func link(_ url: URL, height: Int?) -> MediaLink {
+    private func link(_ url: URL, height: Int?, subtitles: [ExternalSubtitle] = []) -> MediaLink {
         MediaLink(title: "\(connection.provider.rawValue) · прямое видео", url: url.absoluteString,
-                  quality: height.flatMap { (1...8640).contains($0) ? "\($0)p" : nil })
+                  quality: height.flatMap { (1...8640).contains($0) ? "\($0)p" : nil },
+                  externalSubtitles: subtitles.isEmpty ? nil : subtitles)
     }
 
     private func restPath(_ path: String) -> String {
@@ -262,10 +273,15 @@ struct PersonalLibrarySource {
             struct Track: Decodable {
                 let type: String?
                 let Height: Int?
+                let Index: Int?
+                let IsExternal: Bool?
+                let IsTextSubtitleStream: Bool?
+                let DisplayTitle: String?
+                let Language: String?
 
                 private enum CodingKeys: String, CodingKey {
                     case type = "Type"
-                    case Height
+                    case Height, Index, IsExternal, IsTextSubtitleStream, DisplayTitle, Language
                 }
             }
             let Id: String?

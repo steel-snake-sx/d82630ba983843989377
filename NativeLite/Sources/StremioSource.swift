@@ -4,10 +4,26 @@ import Security
 struct StremioReference: Codable, Equatable {
     let type: String
     let itemID: String
+    var scope: String?
+
+    var isGlobal: Bool { scope == nil && CatalogIdentity.imdbID(itemID) }
+
+    func allowedEndpoints(_ configured: [StremioEndpoint]) -> [StremioEndpoint] {
+        if let scope { return configured.filter { $0.identity == scope } }
+        // Old custom references predate scoping. If their origin is no
+        // longer unambiguous, require reopening the current catalog card.
+        return isGlobal || configured.count == 1 ? configured : []
+    }
+
+    var catalogID: String {
+        if let scope { return "stremio:\(scope):\(type):\(itemID)" }
+        return "stremio:\(type):\(itemID)"
+    }
 }
 
 struct StremioEndpoint: Equatable {
     let manifest: URL
+    var identity: String { PlaybackVariantPreference.digest(manifest.absoluteString) }
 
     init(_ input: String) throws {
         let normalized = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,9 +200,11 @@ struct StremioSource {
         return items.compactMap { meta in
             guard meta.type == nil || meta.type == entry.type, !meta.id.isEmpty,
                   let title = meta.name, !title.isEmpty else { return nil }
-            return LibraryItem(id: "stremio:\(entry.type):\(meta.id)", title: title,
-                               overview: meta.description ?? "", poster: meta.poster.flatMap { httpsURL($0)?.absoluteString },
-                               trailer: meta.trailerURL, stremio: .init(type: entry.type, itemID: meta.id),
+            let reference = StremioReference(type: entry.type, itemID: meta.id,
+                                             scope: CatalogIdentity.imdbID(meta.id) ? nil : endpoint.identity)
+            return LibraryItem(id: reference.catalogID, title: title,
+                                overview: meta.description ?? "", poster: meta.poster.flatMap { httpsURL($0)?.absoluteString },
+                                trailer: meta.trailerURL, stremio: reference,
                                kind: entry.type == "movie" ? .movie : .series,
                                year: meta.releaseInfo?.value.flatMap { Int($0.prefix(4)) },
                                rating: meta.imdbRating?.value.flatMap { Double($0) })
@@ -211,37 +229,129 @@ struct StremioSource {
     }
 
     static func decodeStreams(_ data: Data) throws -> [MediaLink] {
-        struct Response: Decodable { let streams: [Stream] }
-        struct Hints: Decodable {
-            let proxyHeaders: Headers?
-            struct Headers: Decodable {}
+        struct Response: Decodable {
+            let streams: [MediaLink]
+            enum CodingKeys: CodingKey { case streams }
+
+            init(from decoder: Decoder) throws {
+                let response = try decoder.container(keyedBy: CodingKeys.self)
+                var rows = try response.nestedUnkeyedContainer(forKey: .streams)
+                var links: [MediaLink] = []
+                while !rows.isAtEnd, rows.currentIndex < 150 {
+                    // A malformed or unsupported row must not hide other playable streams.
+                    let row = try rows.superDecoder()
+                    if let stream = try? Stream(from: row), let link = stream.link {
+                        links.append(link)
+                    }
+                }
+                streams = links
+            }
         }
-        struct Stream: Decodable {
-            let name: String?
-            let title: String?
-            let description: String?
-            let url: String?
-            let infoHash: String?
-            let fileIdx: Int?
-            let behaviorHints: Hints?
-        }
-        return try JSONDecoder().decode(Response.self, from: data).streams.prefix(150).compactMap { item in
-            let title = [item.name, item.description ?? item.title].compactMap { $0 }.filter { !$0.isEmpty }
+        return try JSONDecoder().decode(Response.self, from: data).streams
+    }
+
+    private struct Stream: Decodable {
+        enum Keys: CodingKey { case name, title, description, url, infoHash, fileIdx, sources, subtitles, behaviorHints }
+        enum HintKeys: CodingKey { case proxyHeaders, bingeGroup }
+        enum SubtitleKeys: CodingKey { case url, lang, label }
+        let link: MediaLink?
+
+        init(from decoder: Decoder) throws {
+            let row = try decoder.container(keyedBy: Keys.self)
+            let name = try? row.decode(String.self, forKey: .name)
+            let description = (try? row.decode(String.self, forKey: .description))
+                ?? (try? row.decode(String.self, forKey: .title))
+            let title = [name, description].compactMap { $0 }.filter { !$0.isEmpty }
                 .joined(separator: " · ")
             let label = title.isEmpty ? "Источник Stremio" : String(title.prefix(240))
             let quality = StreamQuality.declared(in: title)
-            if let url = item.url, let location = try? PlaybackLocation(url), item.behaviorHints?.proxyHeaders == nil {
+
+            let index = try? row.decode(Int32.self, forKey: .fileIdx)
+            let validIndex = (index.map { $0 >= 0 }) ?? (!row.contains(.fileIdx) || (try? row.decodeNil(forKey: .fileIdx)) == true)
+            let fileIndex = index.map(Int.init)
+            let needsHeaders: Bool
+            let continuityID: String?
+            if let hints = try? row.nestedContainer(keyedBy: HintKeys.self, forKey: .behaviorHints) {
+                needsHeaders = hints.contains(.proxyHeaders) && (try? hints.decodeNil(forKey: .proxyHeaders)) != true
+                continuityID = (try? hints.decode(String.self, forKey: .bingeGroup)).flatMap {
+                    $0.utf8.count <= 256 ? PlaybackVariantPreference.nonempty($0) : nil
+                }
+            } else {
+                needsHeaders = row.contains(.behaviorHints) && (try? row.decodeNil(forKey: .behaviorHints)) != true
+                continuityID = nil
+            }
+            let subtitles = Self.subtitles(in: row)
+
+            if let url = try? row.decode(String.self, forKey: .url), let location = try? PlaybackLocation(url) {
                 switch location {
-                case .stream, .torrent:
-                    return MediaLink(title: label, url: url, quality: quality)
+                case .stream(let direct) where !needsHeaders:
+                    link = MediaLink(title: label, url: direct.absoluteString, quality: quality,
+                                     externalSubtitles: subtitles, continuityID: continuityID)
+                    return
+                case .torrent(let torrent) where validIndex && (!needsHeaders || torrent.scheme?.lowercased() == "magnet"):
+                    link = MediaLink(title: label, url: torrent.absoluteString, quality: quality,
+                                     torrentFileIndex: fileIndex, externalSubtitles: subtitles)
+                    return
+                default: break
                 }
             }
-            if let hash = item.infoHash, hash.range(of: #"^[0-9a-fA-F]{40}$"#, options: .regularExpression) != nil,
-               item.fileIdx.map({ $0 >= 0 }) ?? true {
-                return MediaLink(title: label, url: "magnet:?xt=urn:btih:\(hash.lowercased())",
-                                 quality: quality, torrentFileIndex: item.fileIdx)
+            guard validIndex, let hash = try? row.decode(String.self, forKey: .infoHash),
+                  hash.utf8.count == 40, hash.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else {
+                link = nil
+                return
             }
-            return nil
+            var sources: [String] = []
+            if var values = try? row.nestedUnkeyedContainer(forKey: .sources) {
+                while !values.isAtEnd, values.currentIndex < 64 {
+                    let value = try values.superDecoder().singleValueContainer()
+                    if let source = try? value.decode(String.self) { sources.append(source) }
+                }
+            }
+            link = MediaLink(title: label, url: Self.magnet(hash: hash, sources: sources),
+                             quality: quality, torrentFileIndex: fileIndex, externalSubtitles: subtitles)
+        }
+
+        private static func subtitles(in row: KeyedDecodingContainer<Keys>) -> [ExternalSubtitle]? {
+            guard var tracks = try? row.nestedUnkeyedContainer(forKey: .subtitles) else { return nil }
+            var result: [ExternalSubtitle] = []
+            var seen = Set<String>()
+            while !tracks.isAtEnd, tracks.currentIndex < 32, result.count < 16 {
+                guard let next = try? tracks.superDecoder() else { break }
+                guard let track = try? next.container(keyedBy: SubtitleKeys.self),
+                      let raw = try? track.decode(String.self, forKey: .url), raw.utf8.count <= 8192,
+                      let url = httpsURL(raw)?.absoluteString, seen.insert(url).inserted else { continue }
+                let label = [SubtitleKeys.label, .lang].lazy.compactMap { key -> String? in
+                    let value = (try? track.decode(String.self, forKey: key))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return value.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
+                }.first ?? "Субтитры"
+                result.append(ExternalSubtitle(label: label, url: url))
+            }
+            return result.isEmpty ? nil : result
+        }
+
+        private static func magnet(hash: String, sources: [String]) -> String {
+            var result = "magnet:?xt=urn:btih:\(hash.lowercased())"
+            let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+            var seen = Set<String>()
+            for source in sources where source.hasPrefix("tracker:") {
+                let address = String(source.dropFirst("tracker:".count))
+                // `dht:<hash>` is not a bootstrap endpoint. libtorrent uses
+                // its own DHT; this build has UDP and HTTP tracker support.
+                guard address.utf8.count <= 1024, !address.contains("\\"),
+                      address.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+                      var tracker = URLComponents(string: address),
+                      let scheme = tracker.scheme?.lowercased(), ["udp", "http"].contains(scheme),
+                      tracker.host?.isEmpty == false, tracker.user == nil, tracker.password == nil, tracker.fragment == nil,
+                      tracker.port.map({ (1...65535).contains($0) }) ?? (scheme == "http") else { continue }
+                tracker.scheme = scheme
+                guard let value = tracker.url?.absoluteString, !seen.contains(value),
+                      let encoded = value.addingPercentEncoding(withAllowedCharacters: unreserved),
+                      result.utf8.count + 4 + encoded.utf8.count <= 8192 else { continue }
+                seen.insert(value)
+                result += "&tr=\(encoded)"
+                if seen.count == 16 { break }
+            }
+            return result
         }
     }
 

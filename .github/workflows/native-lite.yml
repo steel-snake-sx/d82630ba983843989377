@@ -40,7 +40,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO
             -resultBundlePath NativeLite.xcresult CODE_SIGNING_ALLOWED=NO
           )
-          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-* ]]; then
+          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-* && "$GITHUB_REF_NAME" != native-lite-ipa-torrent-candidate-* ]]; then
             args+=(
               -only-testing:NativeLiteTests/MediaSourcesTests/testFeedKeepsOnlySupportedLinksAndNamespacesItsIDs
               -only-testing:NativeLiteTests/MediaSourcesTests/testTorrentIsRecognizedButNeverSentToAVPlayer
@@ -49,7 +49,7 @@ jobs:
               -only-testing:NativeLiteTests/MediaSourcesTests/testContinueEpisodeOnlyKeepsSameNamedDirectVariant
             )
           fi
-          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-torrent-* ]]; then
+          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-torrent-* && "$GITHUB_REF_NAME" != native-lite-ipa-torrent-candidate-* ]]; then
             args+=(
               -only-testing:NativeLiteTests/MediaSourcesTests/testTorrentResourceRangeUsesCurrentOffsetAndClampsEOF
               -only-testing:NativeLiteTests/EpisodeNavigationTests
@@ -58,6 +58,9 @@ jobs:
             )
           fi
           xcodebuild test "${args[@]}"
+      - name: Run the private peer torrent fixture for the candidate
+        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-')
+        run: bash Scripts/probe-torrent-ios.sh --peer-fixture
       - name: Run the selected local torrent check
         if: startsWith(github.ref, 'refs/tags/native-lite-p2p-')
         run: |
@@ -84,13 +87,13 @@ jobs:
             NativeLite/build/device/iLampa-Lite-*.sha256
           if-no-files-found: error
       - name: Archive results
-        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-')) }}
         run: |
           if [ -d NativeLite.xcresult ]; then
             ditto -c -k --keepParent NativeLite.xcresult NativeLite.xcresult.zip
           fi
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
+        if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-')) }}
         with:
           name: native-lite-tests-${{ github.run_id }}
           path: NativeLite/NativeLite.xcresult.zip

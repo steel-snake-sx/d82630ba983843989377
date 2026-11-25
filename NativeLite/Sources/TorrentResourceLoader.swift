@@ -31,6 +31,13 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
         let deadline: ContinuousClock.Instant
     }
 
+    private final class HTTPSRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(request.url.flatMap { httpsURL($0.absoluteString) } == nil ? nil : request)
+        }
+    }
+
     private let scratch: URL
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent", qos: .userInitiated)
     // Only the queue uses/deletes the C handle. The lock lets `close` signal
@@ -43,6 +50,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     private var file: File?
     private var pending: [Read] = []
     private var pumping = false
+    private var buffer = Data()
 
     private init(handle: OpaquePointer, scratch: URL) {
         self.handle = handle
@@ -51,46 +59,62 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
 
     deinit {
         if let handle { lite_torrent_close(handle) }
-        try? FileManager.default.removeItem(at: scratch)
+        TorrentScratchSpace.shared.remove(scratch)
     }
 
     static func open(_ url: URL, session: URLSession) async throws -> TorrentResourceLoader {
         let metadata: Data?
-        if url.scheme == "magnet" {
+        let magnet: String?
+        if url.isFileURL {
+            metadata = try await background { try TorrentMetainfo.readImported(url) }
+            magnet = nil
+        } else if let normalized = TorrentMetainfo.magnetURI(url) {
             metadata = nil
+            magnet = normalized
         } else {
-            metadata = try await boundedHTTPSData(session: session, url: url)
+            guard url.pathExtension.lowercased() == "torrent", httpsURL(url.absoluteString) != nil else {
+                throw Failure.invalid
+            }
+            metadata = try await boundedHTTPSData(session: session, url: url, limit: TorrentMetainfo.limit,
+                                                  delegate: HTTPSRedirect())
+            magnet = nil
         }
         try Task.checkCancellation()
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    let root = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
-                                                           appropriateFor: nil, create: true)
-                    let scratch = root.appendingPathComponent("Torrent-\(UUID().uuidString)", isDirectory: true)
-                    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false)
-                    let handle = scratch.path.withCString { path -> OpaquePointer? in
-                        if let metadata {
-                            return metadata.withUnsafeBytes { data in
-                                lite_torrent_metainfo(data.baseAddress, data.count, path)
-                            }
-                        }
-                        return url.absoluteString.withCString { lite_torrent_magnet($0, path) }
+        let loader = try await background {
+            let root = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                                                    appropriateFor: nil, create: true)
+            let scratch = try TorrentScratchSpace.shared.make(in: root)
+            let handle = scratch.path.withCString { path -> OpaquePointer? in
+                if let metadata {
+                    return metadata.withUnsafeBytes { data in
+                        lite_torrent_metainfo(data.baseAddress, data.count, path)
                     }
-                    guard let handle else {
-                        try? FileManager.default.removeItem(at: scratch)
-                        throw Failure.invalid
-                    }
-                    continuation.resume(returning: TorrentResourceLoader(handle: handle, scratch: scratch))
-                } catch {
-                    continuation.resume(throwing: error)
                 }
+                return magnet?.withCString { lite_torrent_magnet($0, path) } ?? nil
+            }
+            guard let handle else {
+                TorrentScratchSpace.shared.remove(scratch)
+                throw Failure.invalid
+            }
+            return TorrentResourceLoader(handle: handle, scratch: scratch)
+        }
+        if Task.isCancelled {
+            loader.close()
+            throw CancellationError()
+        }
+        return loader
+    }
+
+    private static func background<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try work() })
             }
         }
     }
 
     func files() async throws -> [File] {
-        let end = ContinuousClock.now.advanced(by: .seconds(35))
+        let end = ContinuousClock.now.advanced(by: .seconds(60))
         while ContinuousClock.now < end {
             try Task.checkCancellation()
             if let result = try await filesIfAvailable() { return result }
@@ -138,8 +162,8 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     return
                 }
                 let disk = try? self.scratch.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-                guard let available = disk?.volumeAvailableCapacityForImportantUsage,
-                      available > file.bytes + 128 * 1024 * 1024 else {
+                guard file.bytes > 0, let available = disk?.volumeAvailableCapacityForImportantUsage,
+                      available > file.bytes, available - file.bytes > 128 * 1024 * 1024 else {
                     continuation.resume(throwing: Failure.space)
                     return
                 }
@@ -147,9 +171,18 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     continuation.resume(throwing: Failure.unsupported)
                     return
                 }
-                self.file = file
                 let ext = (file.name as NSString).pathExtension.lowercased()
-                let asset = AVURLAsset(url: URL(string: "ilampa-torrent://local/video.\(ext)")!)
+                var address = URLComponents()
+                address.scheme = "ilampa-torrent"
+                address.host = "local"
+                address.path = "/\(self.scratch.lastPathComponent)/video.\(ext)"
+                guard let url = address.url else {
+                    continuation.resume(throwing: Failure.invalid)
+                    return
+                }
+                self.file = file
+                self.buffer = Data(count: 256 * 1024)
+                let asset = AVURLAsset(url: url)
                 asset.resourceLoader.setDelegate(self, queue: self.queue)
                 continuation.resume(returning: asset)
             }
@@ -166,14 +199,17 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
         if let handle { lite_torrent_cancel(handle) }
         lock.unlock()
         queue.async {
-            for read in self.pending { read.request.finishLoading(with: CancellationError()) }
+            for read in self.pending where !read.request.isFinished && !read.request.isCancelled {
+                read.request.finishLoading(with: CancellationError())
+            }
             self.pending.removeAll()
+            self.buffer = Data()
             self.lock.lock()
             let handle = self.handle
             self.handle = nil
             self.lock.unlock()
             if let handle { lite_torrent_close(handle) }
-            try? FileManager.default.removeItem(at: self.scratch)
+            TorrentScratchSpace.shared.remove(self.scratch)
         }
     }
 
@@ -185,7 +221,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
-        guard activeHandle != nil, let file, pending.count < 16 else { return false }
+        guard activeHandle != nil, let file else { return false }
         if let info = request.contentInformationRequest {
             let ext = (file.name as NSString).pathExtension
             info.contentType = UTType(filenameExtension: ext)?.identifier ?? UTType.movie.identifier
@@ -196,6 +232,8 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
             request.finishLoading()
             return true
         }
+        pending.removeAll { $0.request.isCancelled || $0.request.isFinished }
+        guard pending.count < 16 else { return false }
         pending.append(Read(request: request, deadline: ContinuousClock.now.advanced(by: .seconds(40))))
         startPump()
         return true
@@ -203,10 +241,11 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
         pending.removeAll { $0.request === request }
+        startPump()
     }
 
     private func startPump(delay: DispatchTimeInterval = .milliseconds(0)) {
-        guard !pumping, !pending.isEmpty else { return }
+        guard !pumping else { return }
         pumping = true
         queue.asyncAfter(deadline: .now() + delay) {
             self.pumping = false
@@ -215,43 +254,69 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     }
 
     private func pump() {
-        guard let handle = activeHandle, let file, let read = pending.first else { return }
-        pending.removeFirst()
-        let request = read.request
-        guard !request.isCancelled, !request.isFinished else { startPump(); return }
-        guard let data = request.dataRequest,
-              let range = TorrentByteRange(requestedOffset: data.requestedOffset, currentOffset: data.currentOffset,
-                                           requestedLength: data.requestedLength, toEnd: data.requestsAllDataToEndOfResource,
-                                           fileSize: file.bytes) else {
-            request.finishLoading(with: Failure.invalid)
-            startPump()
-            return
-        }
-        guard range.count > 0 else { request.finishLoading(); startPump(); return }
-        var buffer = Data(count: Int(min(range.count, 256 * 1024)))
-        let bytes = buffer.withUnsafeMutableBytes {
-            lite_torrent_read(handle, range.lower, $0.baseAddress, Int32($0.count))
-        }
-        guard !request.isCancelled, !request.isFinished else { startPump(); return }
-        if bytes == -2 && ContinuousClock.now < read.deadline {
-            // Keep the same piece prioritized until it arrives or AVPlayer
-            // cancels the range. Alternating incomplete requests could starve both.
-            pending.insert(read, at: 0)
-            startPump(delay: .milliseconds(25))
-            return
-        }
-        if bytes > 0 && Int(bytes) <= buffer.count {
-            buffer.count = Int(bytes)
-            data.respond(with: buffer)
-            if Int64(bytes) == range.count {
-                request.finishLoading()
-            } else {
-                pending.append(Read(request: request, deadline: ContinuousClock.now.advanced(by: .seconds(40))))
+        guard let handle = activeHandle, let file else { return }
+        let reads = pending
+        pending.removeAll(keepingCapacity: true)
+        var live: [(read: Read, data: AVAssetResourceLoadingDataRequest, range: TorrentByteRange)] = []
+        for read in reads {
+            let request = read.request
+            guard !request.isCancelled, !request.isFinished else { continue }
+            guard let data = request.dataRequest,
+                  let range = TorrentByteRange(requestedOffset: data.requestedOffset, currentOffset: data.currentOffset,
+                                               requestedLength: data.requestedLength, toEnd: data.requestsAllDataToEndOfResource,
+                                               fileSize: file.bytes) else {
+                request.finishLoading(with: Failure.invalid)
+                continue
             }
-        } else {
-            request.finishLoading(with: bytes == -2 ? Failure.noData : Failure.invalid)
+            if range.count == 0 { request.finishLoading() }
+            else { live.append((read, data, range)) }
         }
-        startPump()
+
+        // A new seek wins the read-ahead window, but a simultaneous start/end
+        // probe (e.g. a MOV/MP4 index at EOF) never blocks the other reads.
+        let offsets = live.reversed().map { $0.range.lower }
+        let prioritized = offsets.withUnsafeBufferPointer { lite_torrent_prioritize(handle, $0.baseAddress, $0.count) }
+        guard prioritized == 0 else {
+            let error: Error = prioritized == -3 ? CancellationError() : Failure.invalid
+            for entry in live where !entry.read.request.isCancelled { entry.read.request.finishLoading(with: error) }
+            close()
+            return
+        }
+        var progressed = false
+        for (read, data, range) in live {
+            let request = read.request
+            guard !request.isCancelled, !request.isFinished else { continue }
+            let capacity = Int32(min(range.count, Int64(buffer.count)))
+            let bytes = buffer.withUnsafeMutableBytes {
+                lite_torrent_read(handle, range.lower, $0.baseAddress, capacity)
+            }
+            guard !request.isCancelled, !request.isFinished else { continue }
+            if bytes > 0, bytes <= capacity, activeHandle != nil {
+                progressed = true
+                let chunk = buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: Int(bytes)) }
+                data.respond(with: chunk)
+                if Int64(bytes) == range.count {
+                    request.finishLoading()
+                } else {
+                    pending.append(Read(request: request, deadline: ContinuousClock.now.advanced(by: .seconds(40))))
+                }
+            } else if bytes == -2, ContinuousClock.now < read.deadline {
+                pending.append(read)
+            } else {
+                let error: Error
+                switch bytes {
+                case -2: error = Failure.noData
+                case -3: error = CancellationError()
+                default: error = Failure.invalid
+                }
+                request.finishLoading(with: error)
+            }
+        }
+        if pending.isEmpty {
+            _ = lite_torrent_prioritize(handle, nil, 0)
+        } else {
+            startPump(delay: .milliseconds(progressed ? 0 : 35))
+        }
     }
 }
 #endif

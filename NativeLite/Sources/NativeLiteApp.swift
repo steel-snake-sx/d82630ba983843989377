@@ -1,5 +1,10 @@
 import AVKit
+import CoreVideo
+import QuartzCore
 import SwiftUI
+#if NATIVE_TORRENT
+import UniformTypeIdentifiers
+#endif
 
 @main
 struct NativeLiteApp: App {
@@ -9,11 +14,14 @@ struct NativeLiteApp: App {
 private struct LibraryScreen: View {
     @AppStorage("library") private var savedData = Data()
     @AppStorage("watch-history-v1") private var historyData = Data()
-    @AppStorage("feedURLs") private var feedData = Data()
+    @AppStorage("feedURLs") private var legacyFeedData = Data()
+    @AppStorage("lite-appearance-v1") private var appearance = LiteAppearance.system
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
     @AppStorage("prelinger-enabled") private var prelingerEnabled = true
+    @AppStorage("open-cinema-enabled") private var openCinemaEnabled = true
+    @State private var feedURLs = AddonSettings.load("catalog-feeds-v1")
     @State private var feedInput = ""
     @State private var addonInput = ""
     @State private var addons = AddonSettings.load()
@@ -25,12 +33,14 @@ private struct LibraryScreen: View {
     @State private var personalToken = ""
     @State private var personalUser = ""
     @State private var videoHubInput = ""
-    @State private var videoHubBearer = ""
+    @State private var videoHubBearer = AddonSettings.load("videohub-partner-v1").first ?? ""
     @State private var streamInput = ""
-    @State private var token = ""
+    @State private var tmdbInput = ""
+    @State private var tmdbToken = AddonSettings.load("tmdb-read-v1").first ?? ""
     @State private var query = ""
     @State private var category: CatalogCategory = .all
     @State private var remote: [LibraryItem] = []
+    @State private var itemsQuery: String?
     @State private var messages: [String] = []
     @State private var loading = false
     @State private var reload = UUID()
@@ -40,6 +50,7 @@ private struct LibraryScreen: View {
     #if NATIVE_TORRENT
     @State private var torrentRequest: TorrentRequest?
     @State private var queuedTorrentPlayback: Playback?
+    @State private var importingTorrent = false
     #endif
 
     private static let session: URLSession = {
@@ -51,133 +62,84 @@ private struct LibraryScreen: View {
 
     private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
     private var history: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }
-    private var feeds: [String] { (try? JSONDecoder().decode([String].self, from: feedData)) ?? [] }
     private var refreshID: RefreshID {
-        RefreshID(query: query, feeds: feeds, addons: addons, shikimori: shikimoriEnabled,
-                  anilibria: aniLibriaEnabled, cinemeta: cinemetaEnabled, prelinger: prelingerEnabled, reload: reload)
+        RefreshID(query: query.trimmingCharacters(in: .whitespacesAndNewlines), feeds: feedURLs,
+                  addons: addons, shikimori: shikimoriEnabled, anilibria: aniLibriaEnabled,
+                  cinemeta: cinemetaEnabled, prelinger: prelingerEnabled, openCinema: openCinemaEnabled, reload: reload)
     }
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
 
     var body: some View {
         TabView {
             NavigationStack {
-                VStack(spacing: 0) {
-                    CategoryChips(category: $category)
-                    ScrollView {
-                        if loading { ProgressView("Загрузка каталога…").padding() }
-                        if !messages.isEmpty {
-                            DisclosureGroup("Не все источники ответили") {
-                                ForEach(messages.indices, id: \.self) { Text(messages[$0]).font(.footnote) }
-                            }
-                            .padding(.horizontal, 16)
-                        }
-                        let visible = remote.filter(category.includes)
-                        if !loading && visible.isEmpty {
-                            ContentUnavailableView(query.isEmpty ? "Каталог пуст" : "Ничего не найдено", systemImage: "film",
-                                                   description: Text("Попробуй другую категорию или подключи источники."))
-                        }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 174), spacing: 12)], spacing: 16) {
-                            ForEach(visible) { item in
-                                NavigationLink { detail(item) } label: { PosterTile(item: item, artwork: artwork(for: item)) }
-                                    .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                    }
-                    .refreshable { reload = UUID() }
-                }
-                .navigationTitle("Каталог")
-                .searchable(text: $query, prompt: "Фильм, сериал или аниме")
+                LiteCatalogScreen(items: remote, itemsQuery: itemsQuery, loading: loading, messages: messages,
+                                  query: $query, category: $category, artwork: artwork(for:),
+                                  onReload: { reload = UUID() }) { item in detail(item) }
             }
             .tabItem { Label("Каталог", systemImage: "film.stack") }
 
             NavigationStack {
-                List {
-                    let inProgress = history.filter(\.canResume)
-                    if !inProgress.isEmpty {
-                        Section("Продолжить просмотр") {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(inProgress.prefix(20)) { record in
-                                        NavigationLink {
-                                            detail(record.item, episode: record.episodeID)
-                                        } label: {
-                                            ContinueTile(record: record)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                        }
-                    }
-                    Section("Избранное и закладки") {
-                        if saved.isEmpty {
-                            Text("Добавь карточку в мой список.").foregroundStyle(.secondary)
-                        }
-                        ForEach(saved) { item in
-                            NavigationLink { detail(item) } label: { row(item) }
-                        }
-                        .onDelete { offsets in
-                            var remaining = saved
-                            remaining.remove(atOffsets: offsets)
-                            savedData = (try? JSONEncoder().encode(remaining)) ?? Data()
-                        }
-                    }
-                    if !history.isEmpty {
-                        Section("История просмотров") {
-                            ForEach(history) { record in
-                                NavigationLink {
-                                    detail(record.item, episode: record.episodeID)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(record.item.title)
-                                        Text(record.episodeLabel ?? "Фильм").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .onDelete { offsets in
-                                var remaining = history
-                                remaining.remove(atOffsets: offsets)
-                                historyData = (try? JSONEncoder().encode(remaining)) ?? Data()
-                            }
-                        }
-                    }
+                LiteMyLibraryScreen(saved: saved, history: history, artwork: artwork(for:),
+                                    removeSaved: removeSaved, removeHistory: removeHistory) { item, episode in
+                    detail(item, episode: episode)
                 }
-                .navigationTitle("Моё")
             }
             .tabItem { Label("Моё", systemImage: "play.square.stack") }
 
             NavigationStack {
                 Form {
+                    Section("Оформление") {
+                        Picker("Тема", selection: $appearance) {
+                            ForEach(LiteAppearance.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }
+                    }
                     Section("Каталоги") {
+                        Toggle("Blender Open Movies · видео без аккаунта", isOn: $openCinemaEnabled)
+                        Link("Лицензии открытых фильмов",
+                             destination: URL(string: "https://github.com/steel-snake-sx/ILampa-CI/blob/integration/native-lite/NativeLite/OPEN-CINEMA.md")!)
                         Toggle("Shikimori · каталог аниме", isOn: $shikimoriEnabled)
                         Toggle("AniLibria · каталог и видео", isOn: $aniLibriaEnabled)
                         Toggle("Cinemeta · фильмы и сериалы", isOn: $cinemetaEnabled)
                         Toggle("Prelinger · архивные фильмы", isOn: $prelingerEnabled)
-                        ForEach(feeds, id: \.self) { feed in
+                        ForEach(feedURLs, id: \.self) { feed in
                             Text(httpsURL(feed)?.host ?? "Каталог")
                         }
                         .onDelete { offsets in
-                            var current = feeds
+                            var current = feedURLs
                             current.remove(atOffsets: offsets)
-                            feedData = (try? JSONEncoder().encode(current)) ?? Data()
+                            updateFeeds(current)
                         }
                         address("HTTPS-адрес JSON-каталога", text: $feedInput)
                         Button("Добавить каталог") {
                             guard let url = httpsURL(feedInput) else { error = MediaLocationError.invalidURL.localizedDescription; return }
-                            if !feeds.contains(url.absoluteString) && feeds.count < 8 {
-                                feedData = (try? JSONEncoder().encode(feeds + [url.absoluteString])) ?? Data()
+                            if !feedURLs.contains(url.absoluteString) {
+                                guard feedURLs.count < 8 else { error = "Можно подключить до 8 JSON-каталогов."; return }
+                                guard updateFeeds(feedURLs + [url.absoluteString]) else { return }
                             }
                             feedInput = ""
                         }
                     }
                     Section("TMDB") {
-                        SecureField("Read Access Token (до перезапуска)", text: $token)
+                        SecureField("Свой Read Access Token", text: $tmdbInput)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button("Обновить каталог") { reload = UUID() }
+                        Button("Сохранить токен") {
+                            guard let value = validToken(tmdbInput) else { error = "Проверь токен TMDB."; return }
+                            guard storeCredential(value, account: "tmdb-read-v1") else { return }
+                            tmdbToken = value
+                            tmdbInput = ""
+                            reload = UUID()
+                        }
+                        .disabled(tmdbInput.isEmpty)
+                        if !tmdbToken.isEmpty {
+                            Button("Отключить TMDB", role: .destructive) {
+                                guard storeCredential("", account: "tmdb-read-v1") else { return }
+                                tmdbToken = ""
+                                reload = UUID()
+                            }
+                        }
+                        Text("TMDB дополняет встроенные каталоги. Для доступа нужен собственный токен.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Section("Источники Stremio") {
                         ForEach(addons, id: \.self) { address in Text(httpsURL(address)?.host ?? "Stremio") }
@@ -203,10 +165,10 @@ private struct LibraryScreen: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         Button("Подключить токен") {
-                            let value = kodikInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !value.isEmpty else { return }
+                            guard let value = validToken(kodikInput) else { error = "Проверь токен Kodik."; return }
                             saveKodik(value)
                         }
+                        .disabled(kodikInput.isEmpty)
                         if !kodikToken.isEmpty {
                             Text("Токен сохранён. Доступ проверяется при поиске.").foregroundStyle(.secondary)
                             Button("Отключить Kodik", role: .destructive) { saveKodik("") }
@@ -217,21 +179,40 @@ private struct LibraryScreen: View {
                     Section("Прямое воспроизведение") {
                         address("HTTPS-видео или magnet", text: $streamInput)
                         Button("Открыть") { play(MediaLink(title: "Видео", url: streamInput), nil) }
+                            .disabled(streamInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        #if NATIVE_TORRENT
+                        Button("Открыть .torrent из «Файлов»") { importingTorrent = true }
+                        #endif
                     }
                 }
-                .navigationTitle("Источники")
+                .navigationTitle("Настройки")
             }
-            .tabItem { Label("Источники", systemImage: "link") }
+            .tabItem { Label("Настройки", systemImage: "gearshape") }
         }
+        .preferredColorScheme(appearance.scheme)
+        .onAppear(perform: migratePrivateCatalogSettings)
         .task(id: refreshID) { await loadCatalog() }
         #if NATIVE_TORRENT
+        .fileImporter(isPresented: $importingTorrent, allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]) { result in
+            do {
+                let url = try result.get()
+                guard url.isFileURL, url.pathExtension.lowercased() == "torrent" else {
+                    error = "Выбери файл с расширением .torrent."
+                    return
+                }
+                torrentRequest = TorrentRequest(url: url, index: nil, position: 0, context: nil)
+            } catch {
+                self.error = "Не удалось открыть выбранный файл."
+            }
+        }
         .sheet(item: $torrentRequest, onDismiss: {
             playback = queuedTorrentPlayback
             queuedTorrentPlayback = nil
         }) { request in
             TorrentPicker(url: request.url, preferredIndex: request.index, session: Self.session) { asset, loader in
                 queuedTorrentPlayback = Playback(url: asset.url, position: request.position,
-                                                 context: request.context, asset: asset, stop: loader.close)
+                                                 context: request.context, subtitles: request.subtitles,
+                                                 asset: asset, stop: loader.close)
             }
         }
         #endif
@@ -244,12 +225,15 @@ private struct LibraryScreen: View {
                 afterPlayback = action
             }) { seconds, duration in
                 guard let context = playback.context else { return }
-                let next = WatchRecord.record(in: history, item: context.item, episodeID: context.episodeID,
-                                              episodeLabel: context.episodeLabel, seconds: seconds, duration: duration)
-                historyData = (try? JSONEncoder().encode(next)) ?? Data()
+                let previous = history.filter { record in
+                    record.target == context.target || record.episodeID != context.episodeID
+                        || !CatalogIdentity.matches(record.item, context.item)
+                }
+                let next = WatchRecord.record(in: previous, context: context, seconds: seconds, duration: duration)
+                if let data = try? JSONEncoder().encode(next) { historyData = data }
             }
         }
-        .alert("Не удалось открыть источник", isPresented: Binding(
+        .alert("Не удалось выполнить действие", isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
         )) {
             Button("OK") { error = nil }
@@ -303,13 +287,15 @@ private struct LibraryScreen: View {
 
     private var videoHubSettings: some View {
         Section("CDN VideoHub · каталог для партнёров") {
-            SecureField("Партнёрский токен (до перезапуска)", text: $videoHubInput)
+            SecureField("Свой партнёрский токен", text: $videoHubInput)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Подключить каталог") {
                 do {
-                    _ = try VideoHubCatalog(partnerBearer: videoHubInput)
-                    videoHubBearer = videoHubInput
+                    guard let value = validToken(videoHubInput) else { error = "Проверь партнёрский токен."; return }
+                    _ = try VideoHubCatalog(partnerBearer: value)
+                    guard storeCredential(value, account: "videohub-partner-v1") else { return }
+                    videoHubBearer = value
                     videoHubInput = ""
                     reload = UUID()
                 } catch {
@@ -319,6 +305,7 @@ private struct LibraryScreen: View {
             .disabled(videoHubInput.isEmpty)
             if !videoHubBearer.isEmpty {
                 Button("Отключить CDN VideoHub", role: .destructive) {
+                    guard storeCredential("", account: "videohub-partner-v1") else { return }
                     videoHubBearer = ""
                     remote.removeAll { $0.id.hasPrefix("cdnvideohub:") }
                     reload = UUID()
@@ -359,14 +346,16 @@ private struct LibraryScreen: View {
         reload = UUID()
     }
 
-    private func row(_ item: LibraryItem) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            LitePoster(address: item.poster, artwork: artwork(for: item)).frame(width: 48)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(.headline)
-                Text(item.overview).lineLimit(2).foregroundStyle(.secondary)
-            }
-        }
+    private func removeSaved(_ offsets: IndexSet) {
+        var remaining = saved
+        remaining.remove(atOffsets: offsets)
+        if let data = try? JSONEncoder().encode(remaining) { savedData = data }
+    }
+
+    private func removeHistory(_ offsets: IndexSet) {
+        var remaining = history
+        remaining.remove(atOffsets: offsets)
+        if let data = try? JSONEncoder().encode(remaining) { historyData = data }
     }
 
     private func personalConnection(for item: LibraryItem) -> PersonalConnection? {
@@ -381,43 +370,69 @@ private struct LibraryScreen: View {
     }
 
     private func detail(_ item: LibraryItem, episode: String? = nil) -> some View {
-        let current = LibraryItem.merged([item] + remote.filter { $0.id == item.id }).first ?? item
+        let current = CatalogIdentity.enriched(item, from: remote)
         let metadataFallbacks = cinemetaEnabled && !addonEndpoints.contains(CinemetaCatalog.endpoint)
             ? [CinemetaCatalog.endpoint] : []
+        let lastVariant = matchingHistory(for: current, episodeID: episode)?.variant
         return MediaDetailScreen(item: current, endpoints: addonEndpoints, fallbackMetadata: metadataFallbacks,
                                  session: Self.session,
-                                 isSaved: saved.contains { $0.id == item.id }, initialEpisode: episode,
+                                 isSaved: saved.contains { CatalogIdentity.matches($0, current) }, initialEpisode: episode,
                                  aniLibriaEnabled: aniLibriaEnabled, kodikToken: kodikToken,
                                  personalConnection: personalConnection(for: current), toggleSaved: {
-                let retained = saved.filter { $0.id != item.id }
-                // Persist metadata, not resolved addon playback URLs/tickets.
-                 let bookmark = $0.personal == nil && $0.kodik == nil ? $0 : $0.metadataOnly
-                 let next = retained.count == saved.count ? retained + [bookmark] : retained
-                savedData = (try? JSONEncoder().encode(next)) ?? Data()
-        }, play: play)
+                 let retained = saved.filter { !CatalogIdentity.matches($0, current) }
+                 let next = retained.count == saved.count ? retained + [$0.metadataOnly] : retained
+                 if let data = try? JSONEncoder().encode(next) { savedData = data }
+        }, play: play, initialVariant: lastVariant, resolveCatalogLinks: catalogResolver(for: current))
+    }
+
+    private func catalogResolver(for item: LibraryItem) -> (() async throws -> [MediaLink])? {
+        guard item.id.hasPrefix("feed:"),
+              let url = feedURLs.compactMap(httpsURL).first(where: { item.id.hasPrefix(MediaFeed.namespace(for: $0)) })
+        else { return nil }
+        let id = item.id
+        return {
+            let entries = try await MediaFeed(session: Self.session).load(from: url)
+            return entries.first(where: { $0.id == id })?.sources ?? []
+        }
     }
 
     @MainActor
     private func loadCatalog() async {
         let wanted = refreshID
-        let search = wanted.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let search = wanted.query
+        let tmdb = tmdbToken
+        let kodik = kodikToken
+        let videoHub = videoHubBearer
+        let connections = personalConnections
+        let base = wanted.openCinema ? OpenCinemaSource.catalog(query: search) : []
         loading = true
-        var results: [LibraryItem] = []
-        var failures: [String] = []
+        messages = []
+        if itemsQuery != search {
+            remote = base
+            itemsQuery = search
+        }
         do {
-            if !search.isEmpty { try await Task.sleep(for: .milliseconds(850)) }
+            if !search.isEmpty { try await Task.sleep(for: .milliseconds(400)) }
         } catch { return }
         let catalogSession = Self.session
-        let builtIns = await withTaskGroup(of: CatalogBatch.self, returning: [CatalogBatch].self) { group in
+        await withTaskGroup(of: CatalogBatch.self) { group in
             if wanted.cinemeta {
                 group.addTask { await Self.catalogBatch(name: "Cinemeta", rank: search.isEmpty ? 0 : 2) {
-                    try await CinemetaCatalog.load(search, session: catalogSession)
+                    if search.isEmpty {
+                        let shelves = try await CinemetaCatalog.homeShelves(session: catalogSession)
+                        return CatalogIdentityShelf.interleaved(shelves)
+                    }
+                    return try await CinemetaCatalog.search(search, session: catalogSession)
                 } }
             }
             if wanted.shikimori {
                 group.addTask { await Self.catalogBatch(name: "Shikimori", rank: search.isEmpty ? 1 : 0) {
-                    try await ShikimoriCatalog(session: catalogSession).load(query: search)
+                    let source = ShikimoriCatalog(session: catalogSession)
+                    if search.isEmpty {
+                        let shelves = try await source.homeShelves()
+                        return CatalogIdentityShelf.interleaved(shelves)
+                    }
+                    return try await source.load(query: search)
                 } }
             }
             if wanted.anilibria {
@@ -425,84 +440,98 @@ private struct LibraryScreen: View {
                     try await AniLibriaSource(session: catalogSession).load(query: search)
                 } }
             }
+            if !tmdb.isEmpty {
+                group.addTask { await Self.catalogBatch(name: "TMDB", rank: 3) {
+                    try await TMDBCatalog(session: catalogSession, token: tmdb).load(query: search)
+                } }
+            }
+            if !search.isEmpty && !kodik.isEmpty {
+                group.addTask { await Self.catalogBatch(name: "Kodik", rank: 4) {
+                    try await KodikSource(session: catalogSession, token: kodik).search(search)
+                } }
+            }
+            if !videoHub.isEmpty {
+                group.addTask { await Self.catalogBatch(name: "CDN VideoHub", rank: 5) {
+                    let catalog = try VideoHubCatalog(partnerBearer: videoHub)
+                    if search.isEmpty { return try await catalog.browse().items }
+                    return try await catalog.search(search)
+                } }
+            }
+            if wanted.prelinger {
+                group.addTask { await Self.catalogBatch(name: "Prelinger", rank: 6) {
+                    try await PublicMediaSource(session: catalogSession).catalog(query: search)
+                } }
+            }
+            for (index, connection) in connections.enumerated() {
+                group.addTask { await Self.catalogBatch(name: connection.provider.rawValue, rank: 10 + index) {
+                    try await PersonalLibrarySource(session: catalogSession, connection: connection).catalog(query: search)
+                } }
+            }
+            for (index, address) in wanted.addons.enumerated() {
+                guard let endpoint = try? StremioEndpoint(address) else { continue }
+                group.addTask {
+                    await Self.addonCatalog(endpoint: endpoint, search: search, session: catalogSession, rank: 20 + index)
+                }
+            }
+            for (index, address) in wanted.feeds.enumerated() {
+                guard let url = httpsURL(address) else { continue }
+                group.addTask { await Self.catalogBatch(name: url.host ?? "JSON-каталог", rank: 30 + index) {
+                    let rows = try await MediaFeed(session: catalogSession).load(from: url)
+                    return search.isEmpty ? rows : rows.filter { item in
+                        item.title.localizedStandardContains(search) || item.originalTitle?.localizedStandardContains(search) == true
+                    }
+                } }
+            }
+
             var batches: [CatalogBatch] = []
             for await batch in group {
-                guard !Task.isCancelled, wanted == refreshID else { group.cancelAll(); break }
+                guard !Task.isCancelled, wanted == refreshID else { group.cancelAll(); return }
                 batches.append(batch)
                 batches.sort { $0.rank < $1.rank }
-                remote = LibraryItem.merged(batches.flatMap(\.items))
+                remote = Self.catalogCards(base: base, batches: batches, search: search)
+                messages = batches.compactMap(\.failure)
             }
-            return batches
-        }
-        guard !Task.isCancelled, wanted == refreshID else { return }
-        results = builtIns.flatMap(\.items)
-        failures = builtIns.compactMap(\.failure)
-        remote = LibraryItem.merged(results)
-        if !key.isEmpty {
-            do { results += try await TMDBCatalog(session: Self.session, token: key).load(query: search) }
-            catch { failures.append("TMDB: \(displayError(error))") }
-        }
-        if !search.isEmpty && !kodikToken.isEmpty && !Task.isCancelled {
-            do { results += try await KodikSource(session: Self.session, token: kodikToken).search(search) }
-            catch { failures.append("Kodik: \(displayError(error))") }
-        }
-        if !videoHubBearer.isEmpty && !Task.isCancelled {
-            do {
-                let videoHub = try VideoHubCatalog(partnerBearer: videoHubBearer)
-                if search.isEmpty {
-                    let page = try await videoHub.browse()
-                    results += page.items
-                } else {
-                    results += try await videoHub.search(search)
+            guard !Task.isCancelled, wanted == refreshID else { return }
+            remote = Self.catalogCards(base: base, batches: batches, search: search)
+            if !search.isEmpty, let tmdbBatch = batches.first(where: { $0.rank == 3 }), !tmdbBatch.items.isEmpty,
+               let cinemetaBatch = batches.first(where: { $0.rank == 2 }), !cinemetaBatch.items.isEmpty {
+                let resolved = await CinemetaCatalog.resolveSearchAliases(cinemetaBatch.items,
+                                                                          against: tmdbBatch.items,
+                                                                          session: catalogSession)
+                guard !Task.isCancelled, wanted == refreshID else { return }
+                if let index = batches.firstIndex(where: { $0.rank == cinemetaBatch.rank }) {
+                    batches[index] = CatalogBatch(rank: cinemetaBatch.rank, items: resolved, failure: cinemetaBatch.failure)
+                    remote = Self.catalogCards(base: base, batches: batches, search: search)
                 }
-            } catch {
-                failures.append("CDN VideoHub: \(displayError(error))")
             }
+            messages = batches.compactMap(\.failure)
+            loading = false
         }
-        if wanted.prelinger && !Task.isCancelled {
-            do { results += try await PublicMediaSource(session: Self.session).catalog(query: search) }
-            catch { failures.append("Prelinger: \(displayError(error))") }
-        }
-        for connection in personalConnections {
-            guard !Task.isCancelled else { return }
-            do { results += try await PersonalLibrarySource(session: Self.session, connection: connection).catalog(query: search) }
-            catch { failures.append("\(connection.provider.rawValue): \(displayError(error))") }
-        }
-        guard !Task.isCancelled, wanted == refreshID else { return }
-        remote = LibraryItem.merged(results)
-        for address in wanted.addons {
-            guard !Task.isCancelled else { return }
-            guard let endpoint = try? StremioEndpoint(address) else { continue }
-            let addon = StremioSource(session: Self.session, endpoint: endpoint)
-            do {
-                let manifest = try await addon.manifest()
-                for catalog in (manifest.catalogs ?? []).filter({ $0.supports(query: search) }).prefix(4) {
-                    guard !Task.isCancelled else { return }
-                    do { results += try await addon.catalog(catalog, query: search) }
-                    catch { failures.append("\(endpoint.manifest.host ?? "Stremio") · \(catalog.type): \(displayError(error))") }
-                }
-            } catch {
-                failures.append("\(endpoint.manifest.host ?? "Stremio"): \(displayError(error))")
-            }
-        }
-        for feed in wanted.feeds {
-            guard !Task.isCancelled else { return }
-            guard let url = httpsURL(feed) else { continue }
-            do {
-                let rows = try await MediaFeed(session: Self.session).load(from: url)
-                results += search.isEmpty ? rows : rows.filter { $0.title.localizedCaseInsensitiveContains(search) }
-            } catch {
-                failures.append("\(url.host ?? "Каталог"): \(displayError(error))")
-            }
-        }
-        guard !Task.isCancelled, wanted == refreshID else { return }
-        remote = LibraryItem.merged(results)
-        messages = failures
-        loading = false
     }
 
-    private func displayError(_ error: Error) -> String {
-        (error as? MediaLocationError)?.localizedDescription ?? "Не удалось загрузить данные."
+    nonisolated private static func catalogCards(base: [LibraryItem], batches: [CatalogBatch], search: String) -> [LibraryItem] {
+        guard search.isEmpty else { return CatalogIdentity.merged(base + batches.flatMap(\.items)) }
+        let catalogs = batches.map { CatalogIdentityShelf(id: String($0.rank), title: "", items: $0.items) }
+        return CatalogIdentity.merged(base + CatalogIdentityShelf.interleaved(catalogs))
+    }
+
+    nonisolated private static func addonCatalog(endpoint: StremioEndpoint, search: String, session: URLSession,
+                                                  rank: Int) async -> CatalogBatch {
+        let addon = StremioSource(session: session, endpoint: endpoint)
+        let name = endpoint.manifest.host ?? "Stremio"
+        return await catalogBatch(name: name, rank: rank) {
+            let manifest = try await addon.manifest()
+            var rows: [LibraryItem] = []
+            var diagnostic: Error?
+            let catalogs = (manifest.catalogs ?? []).filter { $0.supports(query: search) }.prefix(4)
+            for catalog in catalogs {
+                try Task.checkCancellation()
+                do { rows += try await addon.catalog(catalog, query: search) }
+                catch { diagnostic = error }
+            }
+            if rows.isEmpty, let diagnostic { throw diagnostic }
+            return rows
+        }
     }
 
     private struct CatalogBatch: Sendable {
@@ -521,15 +550,22 @@ private struct LibraryScreen: View {
     }
 
     private func play(_ link: MediaLink, _ context: WatchContext?) {
-        let record = context.flatMap { target in history.first { $0.target == target.target && $0.canResume } }
+        guard link.opensExternally != true else {
+            error = "Этот источник не предоставляет нативный поток."
+            return
+        }
+        let record = context.flatMap { matchingHistory(for: $0.item, episodeID: $0.episodeID) }
+        let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
         do {
             switch try PlaybackLocation(link.url) {
             case .stream(let url):
-                playback = Playback(url: url, position: record?.seconds ?? 0, context: context)
+                playback = Playback(url: url, position: position, context: context,
+                                    subtitles: link.nativeSubtitles)
             case .torrent(let url):
                 #if NATIVE_TORRENT
                 torrentRequest = TorrentRequest(url: url, index: link.torrentFileIndex,
-                                                position: record?.seconds ?? 0, context: context)
+                                                position: position, context: context,
+                                                subtitles: link.nativeSubtitles)
                 #else
                 _ = url
                 throw MediaLocationError.torrentNeedsEngine
@@ -539,18 +575,67 @@ private struct LibraryScreen: View {
         catch { self.error = error.localizedDescription }
     }
 
+    private func matchingHistory(for item: LibraryItem, episodeID: String?) -> WatchRecord? {
+        let records = history
+        return records.first { $0.target == WatchTarget(itemID: item.id, episodeID: episodeID) }
+            ?? records.first { $0.episodeID == episodeID && CatalogIdentity.matches($0.item, item) }
+    }
+
     private func updateAddons(_ values: [String]) {
         guard AddonSettings.save(values) else { error = "Не удалось сохранить источник в связке ключей."; return }
         addons = values
     }
 
     private func saveKodik(_ value: String) {
-        guard AddonSettings.save(value.isEmpty ? [] : [value], account: "kodik-token-v1") else {
-            error = "Не удалось сохранить токен в связке ключей."; return
-        }
+        guard storeCredential(value, account: "kodik-token-v1") else { return }
         kodikToken = value
         kodikInput = ""
         reload = UUID()
+    }
+
+    private func validToken(_ input: String) -> String? {
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !value.isEmpty && value.utf8.count <= 4096 && value.utf8.allSatisfy { (33...126).contains($0) }
+            ? value : nil
+    }
+
+    private func storeCredential(_ value: String, account: String) -> Bool {
+        guard AddonSettings.save(value.isEmpty ? [] : [value], account: account) else {
+            error = "Не удалось изменить запись в связке ключей."
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func updateFeeds(_ values: [String]) -> Bool {
+        guard AddonSettings.save(values, account: "catalog-feeds-v1") else {
+            error = "Не удалось сохранить каталоги в связке ключей."
+            return false
+        }
+        feedURLs = values
+        return true
+    }
+
+    private func migratePrivateCatalogSettings() {
+        if !legacyFeedData.isEmpty {
+            let old = (try? JSONDecoder().decode([String].self, from: legacyFeedData)) ?? []
+            var seen = Set<String>()
+            let combined = (feedURLs + old).filter { httpsURL($0) != nil && seen.insert($0).inserted }
+            if updateFeeds(Array(combined.prefix(8))) { legacyFeedData = Data() }
+        }
+        let oldSaved = saved
+        let migrated = oldSaved.map(MediaFeed.migratedBookmark)
+        if migrated != oldSaved, let data = try? JSONEncoder().encode(migrated) { savedData = data }
+        let oldHistory = history
+        if oldHistory.contains(where: { $0.item.id.hasPrefix("https:") }) {
+            let migratedHistory = oldHistory.map { record in
+                WatchRecord(item: MediaFeed.migratedBookmark(record.item), episodeID: record.episodeID,
+                            episodeLabel: record.episodeLabel, seconds: record.seconds,
+                            duration: record.duration, updatedAt: record.updatedAt, variant: record.variant)
+            }
+            if let data = try? JSONEncoder().encode(migratedHistory) { historyData = data }
+        }
     }
 
     private struct RefreshID: Equatable {
@@ -561,7 +646,28 @@ private struct LibraryScreen: View {
         let anilibria: Bool
         let cinemeta: Bool
         let prelinger: Bool
+        let openCinema: Bool
         let reload: UUID
+    }
+}
+
+private enum LiteAppearance: String, CaseIterable {
+    case system, light, dark
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .system: "Системная"
+        case .light: "Светлая"
+        case .dark: "Тёмная"
+        }
     }
 }
 
@@ -570,6 +676,7 @@ private struct Playback: Identifiable {
     let url: URL
     let position: Double
     let context: WatchContext?
+    var subtitles: [ExternalSubtitle] = []
     var asset: AVURLAsset? = nil
     var stop: (() -> Void)? = nil
 }
@@ -581,6 +688,7 @@ private struct TorrentRequest: Identifiable {
     let index: Int?
     let position: Double
     let context: WatchContext?
+    var subtitles: [ExternalSubtitle] = []
 }
 #endif
 
@@ -588,10 +696,15 @@ private struct StreamPlayer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var player: AVPlayer?
-    @State private var presentationHeight: Int?
+    @State private var videoOutput: AVPlayerItemVideoOutput?
+    @State private var frameHeight: Int?
     @State private var didFail = false
     @State private var initialSeekDone = false
+    @State private var resumeWaitStarted: Date?
     @State private var lastSaved = Date.distantPast
+    @State private var selectedSubtitle: ExternalSubtitle?
+    @State private var subtitleText: String?
+    @State private var subtitleFailed = false
     let playback: Playback
     let session: URLSession
     let switchEpisode: (@escaping () -> Void) -> Void
@@ -601,35 +714,60 @@ private struct StreamPlayer: View {
         NavigationStack {
             VideoPlayer(player: player)
                 .background(.black)
+                .overlay(alignment: .bottom) {
+                    if let subtitleText, !didFail {
+                        Text(verbatim: subtitleText)
+                            .font(.body.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.80), in: RoundedRectangle(cornerRadius: 6))
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 74)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .overlay {
-                    if didFail { ContentUnavailableView("Поток не открылся", systemImage: "exclamationmark.triangle",
-                                                        description: Text("Попробуй другой источник.")) }
+                    if didFail {
+                        ContentUnavailableView("Поток не открылся", systemImage: "exclamationmark.triangle",
+                                               description: Text("Попробуй другой источник."))
+                            .foregroundStyle(.white)
+                    }
                 }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) { Button("Закрыть") { dismiss() } }
                     ToolbarItem(placement: .principal) {
-                        if let presentationHeight { Text("Текущее: \(presentationHeight)p") }
+                        if let frameHeight { Text("Текущее: \(frameHeight)p") }
                     }
                     if let player {
                         ToolbarItem(placement: .topBarTrailing) {
                             PlaybackOptions(player: player, url: playback.url, session: session,
                                             previous: navigationAction(playback.context?.previousEpisode),
-                                            next: navigationAction(playback.context?.nextEpisode))
+                                            next: navigationAction(playback.context?.nextEpisode),
+                                            declaredQuality: playback.context?.declaredQuality,
+                                            externalSubtitles: playback.subtitles,
+                                            externalSelection: $selectedSubtitle,
+                                            externalSubtitleFailed: subtitleFailed)
                         }
                     }
                 }
         }
         .onAppear {
-            if let asset = playback.asset {
-                player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-            } else {
-                player = AVPlayer(url: playback.url)
-            }
-            player?.play()
+            guard player == nil else { return }
+            let item = AVPlayerItem(asset: playback.asset ?? AVURLAsset(url: playback.url))
+            let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+            item.add(output)
+            videoOutput = output
+            let current = AVPlayer(playerItem: item)
+            player = current
+            if playback.position > 0 { resumeWaitStarted = .now } else { current.play() }
         }
         .onDisappear {
             captureProgress()
             player?.pause()
+            if let videoOutput { player?.currentItem?.remove(videoOutput) }
+            videoOutput = nil
             player?.replaceCurrentItem(with: nil)
             player = nil
             playback.stop?()
@@ -641,18 +779,58 @@ private struct StreamPlayer: View {
                 dismiss()
             }
         }
+        .task(id: selectedSubtitle) {
+            subtitleText = nil
+            subtitleFailed = false
+            guard let selected = selectedSubtitle, let url = httpsURL(selected.url) else { return }
+            do {
+                let data = try await boundedHTTPSData(session: session, url: url, limit: 1024 * 1024)
+                let timeline = try ExternalSubtitleTimeline(data: data)
+                try Task.checkCancellation()
+                while !Task.isCancelled, selectedSubtitle == selected {
+                    let sample = player.map { timeline.text(at: $0.currentTime().seconds) } ?? nil
+                    if subtitleText != sample { subtitleText = sample }
+                    try await Task.sleep(for: .milliseconds(180))
+                }
+            } catch {
+                if !Task.isCancelled, selectedSubtitle == selected { subtitleFailed = true }
+            }
+        }
         .task {
             while !Task.isCancelled {
-                let height = player?.currentItem?.presentationSize.height ?? 0
-                presentationHeight = height.isFinite && (1...8640).contains(height) ? Int(height.rounded()) : nil
-                didFail = player?.currentItem?.status == .failed
+                if let videoOutput, (player?.rate ?? 0) > 0 {
+                    let time = videoOutput.itemTime(forHostTime: CACurrentMediaTime())
+                    if time.isValid, videoOutput.hasNewPixelBuffer(forItemTime: time),
+                       let pixel = videoOutput.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+                        let height = CVPixelBufferGetHeight(pixel)
+                        frameHeight = (1...8640).contains(height) ? height : nil
+                    }
+                }
+                if player?.currentItem?.status == .failed {
+                    didFail = true
+                    frameHeight = nil
+                    playback.stop?()
+                    return
+                }
                 if let player, let item = player.currentItem, item.status == .readyToPlay, !initialSeekDone {
                     let duration = item.duration.seconds
-                    if playback.position > 0, duration.isFinite, playback.position < duration * 0.95 {
-                        await player.seek(to: CMTime(seconds: playback.position, preferredTimescale: 600))
+                    if playback.position > 0 {
+                        let target = CMTime(seconds: playback.position, preferredTimescale: 600)
+                        let inKnownDuration = duration.isFinite && playback.position < duration * 0.95
+                        let inSeekableRange = !duration.isFinite && item.seekableTimeRanges
+                            .contains { CMTimeRangeContainsTime($0.timeRangeValue, time: target) }
+                        if inKnownDuration || inSeekableRange {
+                            await player.seek(to: target)
+                            guard !Task.isCancelled else { return }
+                            initialSeekDone = true
+                            player.play()
+                        } else if duration.isFinite || Date().timeIntervalSince(resumeWaitStarted ?? .now) >= 8 {
+                            initialSeekDone = true
+                            player.play()
+                        }
+                    } else {
+                        initialSeekDone = true
                     }
-                    guard !Task.isCancelled else { return }
-                    initialSeekDone = true
                 }
                 if Date().timeIntervalSince(lastSaved) >= 5 {
                     captureProgress()

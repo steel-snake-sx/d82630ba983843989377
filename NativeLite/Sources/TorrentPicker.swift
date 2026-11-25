@@ -21,8 +21,10 @@ struct TorrentPicker: View {
             List {
                 if let problem {
                     Text(problem).foregroundStyle(.secondary)
+                } else if selecting != nil {
+                    ProgressView("Подготавливаю видео…")
                 } else if files.isEmpty {
-                    ProgressView("Получаю список файлов от пиров…")
+                    ProgressView(url.isFileURL ? "Читаю файл раздачи…" : "Получаю список файлов раздачи…")
                 }
                 ForEach(files) { file in
                     Button {
@@ -40,7 +42,12 @@ struct TorrentPicker: View {
             .navigationTitle("Файлы раздачи")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Отмена", action: { dismiss() }) }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") {
+                        engine?.close()
+                        dismiss()
+                    }
+                }
             }
         }
         .task {
@@ -61,6 +68,7 @@ struct TorrentPicker: View {
                 } else {
                     guard !choices.isEmpty else { throw TorrentResourceLoader.Failure.unsupported }
                     files = choices
+                    if choices.count == 1 { selecting = choices[0].id }
                 }
             } catch {
                 engine?.close()
@@ -90,7 +98,10 @@ struct TorrentPicker: View {
     }
 
     private func torrentMessage(_ error: Error) -> String {
-        (error as? TorrentResourceLoader.Failure)?.localizedDescription ?? "Не удалось открыть раздачу."
+        if let error = error as? TorrentResourceLoader.Failure { return error.localizedDescription }
+        if let error = error as? TorrentMetainfo.Failure { return error.localizedDescription }
+        if let error = error as? MediaLocationError { return error.localizedDescription }
+        return "Не удалось открыть раздачу."
     }
 }
 #endif

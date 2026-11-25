@@ -37,8 +37,9 @@ common=(
 )
 if [[ "$mode" == --peer-fixture ]]; then
     cmake -S TorrentProbe -B "$work/host" "${common[@]}" -DLITE_TORRENT_FIXTURE=ON
-    cmake --build "$work/host" --target native-lite-torrent-fixture --parallel 3
+    cmake --build "$work/host" --target native-lite-torrent-fixture native-lite-torrent-range-fixture --parallel 3
     "$work/host/native-lite-torrent-fixture" "$work/fixture"
+    "$work/host/native-lite-torrent-range-fixture" "$work/range-fixture"
     exit
 fi
 

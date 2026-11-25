@@ -101,4 +101,33 @@ final class KodikEpisodeTests: XCTestCase {
         XCTAssertEqual(cards.dropFirst().first?.kodik?.episodes.first?.link.url, "https://kodik.example/seria/8")
         XCTAssertTrue(cards.last?.sources.isEmpty == true)
     }
+
+    func testMalformedCatalogRowsDoNotHideValidKodikReleases() throws {
+        let data = Data("""
+        {"results":[null,7,{"id":42,"title":"Missing ID","link":"//kodik.example/video/42"},
+          {"id":" ","title":"Blank ID","link":"//kodik.example/video/1"},
+          {"id":"movie-1","title":"  Movie  ","link":"//kodik.example/video/1","quality":720,"translation":[]},
+          {"id":"serial-2","title":"Series","type":"anime-serial","link":[],"translation":{"title":"Studio"},
+           "seasons":{"1":{"episodes":{"1":"//kodik.example/seria/2"}}}},
+          {"id":"movie-3","title":"  ","link":"//kodik.example/video/3"}
+        ]}
+        """.utf8)
+        let cards = try KodikSource.decode(data)
+        XCTAssertEqual(cards.map(\.id), ["kodik:movie-1", "kodik:serial-2"])
+        XCTAssertEqual(cards.map(\.title), ["Movie", "Series"])
+        XCTAssertEqual(cards.first?.sources.first?.opensExternally, true)
+        XCTAssertNil(cards.first?.sources.first?.quality)
+        XCTAssertEqual(cards.last?.kodik?.episodes.first?.link.voice, "Studio")
+        XCTAssertEqual(cards.last?.kodik?.episodes.first?.link.opensExternally, true)
+    }
+
+    func testMediaLookingKodikLinksAreStillExternal() throws {
+        let data = Data("""
+        {"results":[{"id":"serial-1","title":"Series","link":"https://kodik.example/movie.mp4",
+         "seasons":{"1":{"episodes":{"1":"https://kodik.example/episode.m3u8"}}}}]}
+        """.utf8)
+        let card = try XCTUnwrap(KodikSource.decode(data).first)
+        XCTAssertEqual(card.sources.first?.opensExternally, true)
+        XCTAssertEqual(card.kodik?.episodes.first?.link.opensExternally, true)
+    }
 }

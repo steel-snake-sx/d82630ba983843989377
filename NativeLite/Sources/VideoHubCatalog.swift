@@ -122,6 +122,7 @@ struct VideoHubCatalog {
         let id: String?
         let name: String?
         let type: String?
+        let isSeries: Bool?
         let posterUrl: String?
         let year: Int?
         let imdbRating: Double?
@@ -145,13 +146,18 @@ struct VideoHubCatalog {
             case "tv": kind = .series
             default: return nil
             }
+            // A documented series flag must not contradict the declared type.
+            // External IDs are an untyped provider map and do not bind to
+            // other catalog/playback sources without a verified contract.
+            if let isSeries = row.isSeries, isSeries != (kind == .series) { return nil }
             guard let id = row.id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let title = row.name?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
                   seen.insert(id).inserted else { return nil }
+            let rating = row.imdbRating.flatMap { (0.01...10).contains($0) ? $0 : nil }
             return LibraryItem(id: "cdnvideohub:\(id)", title: title,
                                overview: "CDN VideoHub · каталог, без воспроизведения",
                                poster: row.posterUrl.flatMap(httpsURL)?.absoluteString,
-                               kind: kind, year: row.year, rating: row.imdbRating)
+                               kind: kind, year: row.year, rating: rating)
         }
     }
 }

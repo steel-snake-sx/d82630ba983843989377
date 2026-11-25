@@ -12,10 +12,23 @@ final class MediaSourcesTests: XCTestCase {
         {"title":"Insecure","url":"http://media.example/film.m3u8"}]}]}
         """.utf8)
         let item = try XCTUnwrap(MediaFeed.decode(data, origin: origin).first)
-        XCTAssertEqual(item.id, "https://library.example/catalog.json#42")
+        XCTAssertEqual(item.id, MediaFeed.namespace(for: origin) + "42")
         XCTAssertEqual(item.overview, "Description")
         XCTAssertEqual(item.poster, "https://library.example/poster.png")
         XCTAssertEqual(item.sources.map(\.title), ["Watch"])
+    }
+
+    func testPrivateFeedAddressesAndSignedAssetsAreNotWrittenIntoMetadata() throws {
+        let origin = try XCTUnwrap(URL(string: "https://library.example/private/test-secret/catalog.json?key=test-secret"))
+        let legacy = LibraryItem(id: origin.absoluteString + "#42", title: "Private",
+                                 poster: "https://library.example/poster.png?key=test-secret",
+                                 sources: [.init(title: "Watch", url: "https://library.example/video.mp4?key=test-secret")])
+        let bookmark = MediaFeed.migratedBookmark(legacy)
+        XCTAssertEqual(bookmark.id, MediaFeed.namespace(for: origin) + "42")
+        let encoded = try JSONEncoder().encode(bookmark)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("test-secret"))
+        XCTAssertNil(bookmark.poster)
+        XCTAssertTrue(bookmark.sources.isEmpty)
     }
 
     func testFeedRejectsDuplicateIDs() throws {

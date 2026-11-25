@@ -6,7 +6,7 @@ targets:
   NativeLite:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources: [Sources, Resources]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite
@@ -16,6 +16,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: "iLampa Lite"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "iLampa подключается к выбранному медиасерверу и пирам разрешённых раздач."
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
   NativeLiteTests:
     type: bundle.unit-test

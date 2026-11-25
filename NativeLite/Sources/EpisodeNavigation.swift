@@ -3,11 +3,12 @@ import Foundation
 /// An episode ID is only meaningful within its provider's lineup, not at a
 /// matching season/episode number in another provider or release.
 struct EpisodeNavigation {
-    enum Track: Hashable {
+    enum Track: Codable, Hashable {
         case stremio
         case aniLibria(release: Int)
         case personal(provider: PersonalProvider, connection: UUID)
         case kodik(releaseID: String)
+        case openCinema
 
         var label: String {
             switch self {
@@ -15,6 +16,7 @@ struct EpisodeNavigation {
             case .aniLibria(let release): return "AniLibria · релиз \(release)"
             case .personal(let provider, _): return provider.rawValue
             case .kodik: return "Kodik"
+            case .openCinema: return OpenCinemaSource.name
             }
         }
     }
@@ -34,6 +36,7 @@ struct EpisodeNavigation {
                 case .aniLibria(let release): return "anilibria:\(release):\(value)"
                 case .personal: return "personal:\(value)"
                 case .kodik: return value
+                case .openCinema: return "opencinema:\(value)"
                 }
             }
         }
