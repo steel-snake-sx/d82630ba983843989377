@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 
 /// Built only when both the C bridge and the platform's libtorrent slice are
 /// supplied. The delegate never serves bytes from an unverified partial file.
-final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
-    struct File: Identifiable {
+final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    struct File: Identifiable, Sendable {
         let id: Int32
         let name: String
         let bytes: Int64
@@ -33,6 +33,8 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     private let scratch: URL
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent", qos: .userInitiated)
+    // Only the queue uses/deletes the C handle. The lock lets `close` signal
+    // the C atomic cancellation flag from another thread without a use-after-free.
     private let lock = NSLock()
     private var handle: OpaquePointer?
     private var closing = false

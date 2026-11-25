@@ -128,10 +128,16 @@ struct StremioMetadata: Decodable {
         let value: String?
 
         init(from decoder: Decoder) throws {
-            let value = try decoder.singleValueContainer()
-            self.value = (try? value.decode(String.self))
-                ?? (try? value.decode(Int.self)).map { String($0) }
-                ?? (try? value.decode(Double.self)).map { String($0) }
+            let container = try decoder.singleValueContainer()
+            if let text = try? container.decode(String.self) {
+                value = text
+            } else if let integer = try? container.decode(Int.self) {
+                value = String(integer)
+            } else if let number = try? container.decode(Double.self) {
+                value = String(number)
+            } else {
+                value = nil
+            }
         }
     }
 
