@@ -137,7 +137,7 @@ struct PersonalLibrarySource {
         }
         let response: RestItems = try decode(await get(restPath("Shows/\(id)/Episodes"), userQuery))
         return response.Items.prefix(1000).compactMap { row in
-            guard row.Type == "Episode", row.SeriesId == id, PersonalConnection.safeID(row.Id) else { return nil }
+            guard row.type == "Episode", row.SeriesId == id, PersonalConnection.safeID(row.Id) else { return nil }
             return Episode(id: row.Id, title: row.Name, season: row.ParentIndexNumber, number: row.IndexNumber)
         }
     }
@@ -170,7 +170,7 @@ struct PersonalLibrarySource {
         }
         let result: RestItems = try decode(data)
         return result.Items.prefix(60).compactMap { row in
-            guard let kind: MediaKind = row.Type == "Movie" ? .movie : row.Type == "Series" ? .series : nil else { return nil }
+            guard let kind: MediaKind = row.type == "Movie" ? .movie : row.type == "Series" ? .series : nil else { return nil }
             return card(row.Id, row.Name, row.Overview, kind, row.ProductionYear, row.CommunityRating)
         }
     }
@@ -197,7 +197,7 @@ struct PersonalLibrarySource {
                   let url = connection.url(restPath("Videos/\(id)/stream.\(container)"),
                                            query: [.init(name: "static", value: "true"),
                                                    .init(name: "MediaSourceId", value: sourceID)], playback: true) else { return nil }
-            return link(url, height: source.MediaStreams?.first { $0.Type == "Video" }?.Height)
+            return link(url, height: source.MediaStreams?.first { $0.type == "Video" }?.Height)
         }
     }
 
@@ -244,17 +244,30 @@ struct PersonalLibrarySource {
     private struct RestItem: Decodable {
         let Id: String
         let Name: String
-        let Type: String
+        let type: String
         let ProductionYear: Int?
         let Overview: String?
         let CommunityRating: Double?
         let SeriesId: String?
         let ParentIndexNumber: Int?
         let IndexNumber: Int?
+
+        private enum CodingKeys: String, CodingKey {
+            case Id, Name, ProductionYear, Overview, CommunityRating, SeriesId, ParentIndexNumber, IndexNumber
+            case type = "Type"
+        }
     }
     private struct PlaybackInfo: Decodable {
         struct Source: Decodable {
-            struct Track: Decodable { let Type: String?; let Height: Int? }
+            struct Track: Decodable {
+                let type: String?
+                let Height: Int?
+
+                private enum CodingKeys: String, CodingKey {
+                    case type = "Type"
+                    case Height
+                }
+            }
             let Id: String?
             let Container: String?
             let SupportsDirectPlay: Bool?
