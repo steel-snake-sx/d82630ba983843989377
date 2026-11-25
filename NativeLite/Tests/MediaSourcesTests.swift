@@ -20,7 +20,7 @@ final class MediaSourcesTests: XCTestCase {
 
     func testPrivateFeedAddressesAndSignedAssetsAreNotWrittenIntoMetadata() throws {
         let origin = try XCTUnwrap(URL(string: "https://library.example/private/test-secret/catalog.json?key=test-secret"))
-        let legacy = LibraryItem(id: origin.absoluteString + "#42", title: "Private",
+        let legacy = NativeLite.LibraryItem(id: origin.absoluteString + "#42", title: "Private",
                                  poster: "https://library.example/poster.png?key=test-secret",
                                  sources: [.init(title: "Watch", url: "https://library.example/video.mp4?key=test-secret")])
         let bookmark = MediaFeed.migratedBookmark(legacy)
@@ -58,7 +58,7 @@ final class MediaSourcesTests: XCTestCase {
     }
 
     func testWatchHistoryStoresEpisodeProgressWithoutPlaybackURLs() throws {
-        let item = LibraryItem(id: "title", title: "Example",
+        let item = NativeLite.LibraryItem(id: "title", title: "Example",
                                sources: [MediaLink(title: "Source", url: "https://media.example/file.mp4?token=mock")])
         let first = WatchRecord.record(in: [], item: item, episodeID: "ep1", episodeLabel: "One",
                                        seconds: 24, duration: 120)

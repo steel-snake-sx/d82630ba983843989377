@@ -3,6 +3,8 @@ import XCTest
 @testable import NativeLite
 
 final class CatalogIdentityTests: XCTestCase {
+    private typealias LibraryItem = NativeLite.LibraryItem
+
     private func movieDB(_ id: Int, type: MediaKind = .movie, title: String = "Оно", year: Int = 2017) -> LibraryItem {
         LibraryItem(id: "tmdb:\(type == .series ? "tv" : "movie"):\(id)", title: title,
                     overview: "Локализованное описание", kind: type, year: year, originalTitle: "It")

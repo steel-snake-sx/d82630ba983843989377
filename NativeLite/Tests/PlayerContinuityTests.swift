@@ -53,7 +53,7 @@ final class PlayerContinuityTests: XCTestCase {
             manifestDigest: PlaybackVariantPreference.digest("https://addon.example/\(credential)/manifest.json")
         )
         let preference = try XCTUnwrap(PlaybackVariantPreference(source: source, link: candidate))
-        let item = LibraryItem(id: "title", title: "Example", sources: [candidate])
+        let item = NativeLite.LibraryItem(id: "title", title: "Example", sources: [candidate])
         let context = WatchContext(item: item, episodeID: "stremio:ep1", episodeLabel: "Серия 1", variant: preference)
         let history = WatchRecord.record(in: [], context: context, seconds: 18, duration: 40)
         let encoder = JSONEncoder()

@@ -145,7 +145,7 @@ final class ProviderTests: XCTestCase {
          {"id":43,"name":{"main":"Black Clover"},"mal":{"id":34572},"is_blocked_by_geo":true,
           "type":{"value":"TV"}}]
         """.utf8)
-        let cards = try LibraryItem.merged(ShikimoriCatalog.decode(catalog) + AniLibriaSource.decodeCatalog(releases))
+        let cards = try NativeLite.LibraryItem.merged(ShikimoriCatalog.decode(catalog) + AniLibriaSource.decodeCatalog(releases))
         XCTAssertEqual(cards.count, 2)
         XCTAssertEqual(cards.map(\.id), ["mal:anime:34572", "mal:anime:48585"])
         XCTAssertEqual(cards.first?.title, "Чёрный клевер")
