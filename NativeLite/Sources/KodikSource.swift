@@ -6,14 +6,20 @@ struct KodikSource {
 
     func search(_ query: String) async throws -> [LibraryItem] {
         guard !query.isEmpty else { return [] }
-        var parts = URLComponents(string: "https://kodikapi.com/search")!
+        let url = Self.searchURL(token: token, query: query)
+        return try Self.decode(await boundedHTTPSData(session: session, url: url, delegate: NoRedirects()))
+    }
+
+    static func searchURL(token: String, query: String) -> URL {
+        var parts = URLComponents(string: "https://kodik-api.com/search")!
         parts.queryItems = [
             .init(name: "token", value: token),
             .init(name: "title", value: String(query.prefix(120))),
             .init(name: "limit", value: "30")
         ]
-        return try Self.decode(await boundedHTTPSData(session: session, url: parts.url!,
-                                                      delegate: NoRedirects()))
+        // Form-style API parsers treat a literal '+' as a space.
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return parts.url!
     }
 
     // The provider expects the user's token in the query. Never follow a redirect

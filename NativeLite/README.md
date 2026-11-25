@@ -12,7 +12,8 @@ for user-supplied HTTPS media. Sources do not execute downloaded code.
   queried. A series uses the exact selected video ID. Provider-configured
   manifest URLs are stored in Keychain, not printed in errors. Streams that
   require custom request headers are not supported in this slice.
-- Add your API token under **Kodik** and search by title. Kodik's translation
+- Add your API token under **Kodik** and search by title. Lite uses the fixed
+  HTTPS API host `kodik-api.com` without redirects or token rotation. Kodik's translation
   and declared quality are visible. Its links open the provider's player
   externally; the search API does not establish native playability.
 - TMDB is metadata only; the read token lives in memory for the session. JSON

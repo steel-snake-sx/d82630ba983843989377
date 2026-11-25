@@ -82,6 +82,20 @@ final class ProviderTests: XCTestCase {
         XCTAssertThrowsError(try KodikSource.decode(Data(#"{"error":"Invalid token"}"#.utf8)))
     }
 
+    func testKodikSearchUsesFixedHTTPSHostAndEncodesQueryValues() throws {
+        let url = KodikSource.searchURL(token: "fixture+token&title=wrong", query: "Наруто & друзья")
+        let parts = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(parts.scheme, "https")
+        XCTAssertEqual(parts.host, "kodik-api.com")
+        XCTAssertEqual(parts.path, "/search")
+        XCTAssertTrue(url.absoluteString.contains("token=fixture%2Btoken%26title%3Dwrong"))
+        XCTAssertEqual(parts.queryItems, [
+            .init(name: "token", value: "fixture+token&title=wrong"),
+            .init(name: "title", value: "Наруто & друзья"),
+            .init(name: "limit", value: "30")
+        ])
+    }
+
     func testStremioTrailerUsesAnExplicitHTTPSURLOrYoutubeID() throws {
         let data = Data("""
         {"id":"tt123","trailers":[{"source":"javascript:alert(1)","type":"Trailer"},
