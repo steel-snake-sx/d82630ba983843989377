@@ -1,13 +1,13 @@
 name: Native Lite iOS
 on:
   push:
-    branches: ['integration/native-lite']
-    paths: ['NativeLite/**', '.github/workflows/native-lite.yml']
-  workflow_dispatch:
+    tags:
+      - 'native-lite-ipa-*'
+      - 'native-lite-tests-*'
 permissions:
   contents: read
 jobs:
-  simulator:
+  lite:
     runs-on: macos-15
     timeout-minutes: 35
     defaults:
@@ -19,7 +19,7 @@ jobs:
         run: |
           brew install xcodegen
           xcodegen generate
-      - name: Test on iOS 18
+      - name: Check Lite on iOS 18
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c '
@@ -32,17 +32,39 @@ jobs:
                           raise SystemExit(0)
           raise SystemExit("iOS 18 iPhone simulator not available")
           ')
-          xcodebuild test -project NativeLite.xcodeproj -scheme NativeLite \
-            -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO \
+          args=(
+            -project NativeLite.xcodeproj -scheme NativeLite
+            -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO
             -resultBundlePath NativeLite.xcresult CODE_SIGNING_ALLOWED=NO
+          )
+          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-* ]]; then
+            args+=(
+              -only-testing:NativeLiteTests/MediaSourcesTests/testFeedKeepsOnlySupportedLinksAndNamespacesItsIDs
+              -only-testing:NativeLiteTests/MediaSourcesTests/testTorrentIsRecognizedButNeverSentToAVPlayer
+              -only-testing:NativeLiteTests/ProviderTests/testStreamsDistinguishBrowserHeadersDirectVideoAndTorrentFileIndex
+              -only-testing:NativeLiteTests/ProviderTests/testHLSMaximumRequiresMasterVariantsWithResolution
+            )
+          fi
+          xcodebuild test "${args[@]}"
+      - name: Build and verify the unsigned XS preview IPA
+        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
+        run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
+        with:
+          name: native-lite-ipa-${{ github.run_number }}
+          path: |
+            NativeLite/build/device/iLampa-Lite-*.ipa
+            NativeLite/build/device/iLampa-Lite-*.sha256
+          if-no-files-found: error
       - name: Archive results
-        if: always()
+        if: ${{ !cancelled() && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
         run: |
           if [ -d NativeLite.xcresult ]; then
             ditto -c -k --keepParent NativeLite.xcresult NativeLite.xcresult.zip
           fi
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-')) }}
         with:
           name: native-lite-tests-${{ github.run_id }}
           path: NativeLite/NativeLite.xcresult.zip

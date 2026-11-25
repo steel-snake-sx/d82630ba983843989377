@@ -56,6 +56,36 @@ for user-supplied HTTPS media. Sources do not execute downloaded code.
   built-in system player tracks are separate. HLS/MP4 support depends on the
   OS player and content.
 
-Generate with `xcodegen generate` from this directory; test the `NativeLite`
-scheme on an iOS 18 simulator. This is an isolated development target, not a
-signed IPA or an update to the installed iLampa.
+## XS preview builds
+
+The unsigned preview is for a real arm64 device with iOS 18 or later. Sign it
+with RyukSign before installing. It installs separately from the old iLampa;
+the preview does not implement on-device torrent playback or HDRezka login.
+
+Regular branch pushes do not start macOS CI for Lite. To request a preview,
+tag a commit on `integration/native-lite` with a fresh name, then push just
+that tag:
+
+```sh
+git tag native-lite-ipa-xs-01
+git push origin refs/tags/native-lite-ipa-xs-01
+```
+
+The run checks a small set of simulator tests before packaging and verifying
+the same commit. Download only the `native-lite-ipa-*` artifact (IPA + SHA-256)
+for signing. For the full simulator suite without an IPA, push a fresh
+`native-lite-tests-*` tag instead. Neither run signs, delivers or installs
+anything.
+
+On a Mac with Xcode, XcodeGen and Python 3.11+, there is no need for CI to
+package locally: from `NativeLite`, run `bash Scripts/package-ipa.sh 1` on
+committed sources (choose a new build number for each package). The files
+land in `build/device/`. For local simulator work, run `xcodegen generate`
+in the same directory and use the `NativeLite` scheme.
+
+After installation, open **Источники → Прямое воспроизведение** and paste
+[Apple's BipBop HLS example](https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8).
+Confirm the video starts, the current video height appears, and seeking works.
+Then try a compatible Stremio add-on you can access; test the selected episode
+and source separately. Passing ZIP and simulator checks does not establish
+playback on the phone.
