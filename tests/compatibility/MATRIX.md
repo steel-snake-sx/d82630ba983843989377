@@ -29,3 +29,10 @@ and UI XCTest targets against the pinned ByLampa core. An unsigned IPA is allowe
 only if both gates succeed for the same commit. The separate device handoff
 must record app SHA/build and opt in to physical checks. Do not install or
 enable an unreviewed corpus on the owner's phone as a compatibility shortcut.
+
+Predecessor evidence: [run 45624056626](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45624056626)
+at `0f0b9e0` passed 244 runtime tests but failed the new episode UI test at the
+first Next button hit test, before dispatch. The fixture reached the initial
+episode in the native player. No IPA job ran; the direct/deferred transition is
+not yet a simulator pass. The follow-up keeps the production auto-hide behavior
+and gives only that UI fixture a persistent toolbar to exercise the real buttons.

@@ -85,10 +85,6 @@ final class LampaRuntimePresentationTests: XCTestCase {
             XCTAssertEqual(XCTWaiter.wait(for: [current], timeout: 15), .completed)
         }
         func tapNext() {
-            if !next.isHittable {
-                // Same production AVKit gesture path as the existing player tests.
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            }
             XCTAssertTrue(next.waitForExistence(timeout: 8))
             XCTAssertTrue(next.isHittable)
             next.tap()

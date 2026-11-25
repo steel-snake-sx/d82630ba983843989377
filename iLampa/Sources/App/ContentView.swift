@@ -438,6 +438,16 @@ struct ContentView: View {
         print("[PlayerGesture] showing auxiliary actions (wasVisible=\(playerActionsVisible))")
         hidePlayerActionsTask?.cancel()
         playerActionsVisible = true
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        // This fixture tests the real episode controls and WebKit callback, not
+        // the separate auto-hide gesture contract. XCUI snapshots alone can
+        // consume the full 3-second production window on a CI simulator.
+        if arguments.contains("--uitesting") && arguments.contains("--test-real-plugin-episodes") {
+            hidePlayerActionsTask = nil
+            return
+        }
+        #endif
         hidePlayerActionsTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
