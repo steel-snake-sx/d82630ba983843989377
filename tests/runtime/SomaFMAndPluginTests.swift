@@ -209,6 +209,22 @@ final class PluginCollisionTests: XCTestCase {
         let reports = PluginCollisionPolicy.resolveCollisions(in: [somaFM, anilibria])
         XCTAssertTrue(reports.isEmpty, "No collision expected between distinct plugins")
     }
+
+    func testSimilarNamesAndQueryStringsDoNotClaimNativeAdaptersOrDisablePlugins() {
+        let urls = [
+            "https://soma.example.test/plugins/catalog.js",
+            "https://example.test/online.js",
+            "https://example.test/radio.js?next=online_mod",
+            "https://tsynik.github.io/lampa/soma.js?variant=unreviewed"
+        ]
+        let plugins = (urls + [PluginAdapterIdentity.bundledOnlineModURL, PluginAdapterIdentity.bundledSomaURL])
+            .map { LampaPluginRecord(url: URL(string: $0)!, name: "Soma or Online Mod", lifecycleState: .active) }
+        for url in urls {
+            XCTAssertFalse(PluginAdapterIdentity.isSomaFM(url))
+            XCTAssertFalse(PluginAdapterIdentity.isOnlineMod(url))
+        }
+        XCTAssertTrue(PluginCollisionPolicy.resolveCollisions(in: plugins).isEmpty)
+    }
 }
 
 // MARK: - OnlineMod Status & Headless Bridge Gate Tests

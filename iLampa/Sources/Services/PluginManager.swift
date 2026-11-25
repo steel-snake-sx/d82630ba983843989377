@@ -265,49 +265,6 @@ struct CuratedPlugin: Identifiable, Hashable {
         installedPlugins.contains { $0.urlString == urlString && $0.isEligibleForAutomaticRuntime }
     }
 
-    /// Asynchronous ownership attribution matching component names to active plugins
-    func resolveOwnerPlugin(forComponentName componentName: String) -> String? {
-        let lower = componentName.lowercased()
-        let eligible = installedPlugins.filter { $0.isEligibleForAutomaticRuntime }
-
-        for plugin in eligible {
-            let urlLower = plugin.urlString.lowercased()
-            let nameLower = plugin.name.lowercased()
-
-            if lower.hasPrefix("myshows") && (urlLower.contains("myshows") || nameLower.contains("myshows")) {
-                return plugin.urlString
-            }
-            if lower.hasPrefix("jellyfin") && (urlLower.contains("jellyfin") || nameLower.contains("jellyfin")) {
-                return plugin.urlString
-            }
-            if (lower.hasPrefix("online_fx") || lower.contains("filmix")) && (urlLower.contains("fx") || nameLower.contains("filmix")) {
-                return plugin.urlString
-            }
-            if lower.hasPrefix("cinema") && (urlLower.contains("cinema") || nameLower.contains("cinema")) {
-                return plugin.urlString
-            }
-            if lower.hasPrefix("netfix") && (urlLower.contains("netfix") || nameLower.contains("netfix")) {
-                return plugin.urlString
-            }
-            if lower.hasPrefix("online_kp") && (urlLower.contains("kp") || urlLower.contains("kinopub")) {
-                return plugin.urlString
-            }
-            if (lower.contains("record") || lower == "radiovera") && (urlLower.contains("record") || nameLower.contains("record")) {
-                return plugin.urlString
-            }
-            if lower == "somafm" && urlLower.contains("soma") {
-                return plugin.urlString
-            }
-            if lower == "exit_m" && urlLower.contains("/e.js") {
-                return plugin.urlString
-            }
-            if lower == "timetable" && (urlLower.contains("myshows") || urlLower.contains("timetable")) {
-                return plugin.urlString
-            }
-        }
-        return nil
-    }
-
     /// Transactional batch addition for imported plugins.
     /// Newly imported plugins are staged disabled by default, preventing WebKit restart storms.
     func batchAdd(records: [LampaPluginRecord]) {
@@ -355,7 +312,7 @@ struct CuratedPlugin: Identifiable, Hashable {
         installedPlugins = updated
     }
 
-    // Installs a curated plugin with script retrieval, disk caching, and execution
+    // Stages curated plugin bytes without enabling or granting execution.
     func install(curated: CuratedPlugin, operationID: UUID = UUID(), completion: ((Bool, String?) -> Void)? = nil) {
         guard !storageReadFailed else { completion?(false, lastError); return }
         let urlString = curated.url
@@ -370,13 +327,14 @@ struct CuratedPlugin: Identifiable, Hashable {
         installationTokens[urlString] = installationToken
         lastError = nil
 
-        if urlString.starts(with: "ilampa://") {
+        if urlString == "ilampa://internal/diagnostic_plugin.js" {
             installInternalPlugin(curated: curated, completion: completion)
             return
         }
 
         guard let url = URL(string: urlString) else {
             installingUrls.remove(urlString)
+            installationTokens[urlString] = nil
             let msg = "Некорректный адрес плагина"
             lastError = msg
             completion?(false, msg)
@@ -386,6 +344,14 @@ struct CuratedPlugin: Identifiable, Hashable {
         // Check bundled fallback first
         if let bundledScript = loadBundledFallback(urlString: urlString) {
             installScriptDirectly(script: bundledScript, url: url, name: curated.name, author: "Curated Community", origin: .communityRemote, completion: completion)
+            return
+        }
+
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
+            installingUrls.remove(urlString)
+            installationTokens[urlString] = nil
+            lastError = "Некорректный адрес плагина"
+            completion?(false, lastError)
             return
         }
 
@@ -399,6 +365,7 @@ struct CuratedPlugin: Identifiable, Hashable {
                 guard self.installationTokens[urlString] == installationToken else { completion?(false, "Installation cancelled"); return }
                 self.installationTasks[urlString] = nil
                 self.installingUrls.remove(urlString)
+                self.installationTokens[urlString] = nil
 
                 if let error = error {
                     // Try bundled fallback on network error
@@ -412,29 +379,32 @@ struct CuratedPlugin: Identifiable, Hashable {
                     return
                 }
 
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    if let bundled = self.loadBundledFallback(urlString: urlString) {
-                        self.installScriptDirectly(script: bundled, url: url, name: curated.name, author: "Curated (Bundled Fallback)", origin: .communityRemote, completion: completion)
-                        return
-                    }
-                    let msg = "Сервер вернул ошибку \(http.statusCode)"
-                    self.lastError = msg
-                    completion?(false, msg)
-                    return
-                }
-
-                guard let data = data, let script = String(data: data, encoding: .utf8), !script.isEmpty else {
-                    let msg = "Получен пустой файл скрипта"
-                    self.lastError = msg
-                    completion?(false, msg)
-                    return
-                }
-
-                self.installScriptDirectly(script: script, url: url, name: curated.name, author: "Verified Community", origin: .communityRemote, completion: completion)
+                self.stageInstallation(data: data, response: response, url: url, name: curated.name,
+                                       author: nil, origin: .communityRemote, completion: completion)
             }
         }
         installationTasks[urlString] = task
         task.resume()
+    }
+
+    private func stageInstallation(
+        data: Data?, response: URLResponse?, url: URL, name: String,
+        author: String?, origin: PluginOrigin, completion: ((Bool, String?) -> Void)?
+    ) {
+        guard let data, data.count <= 2_000_000 else {
+            lastError = "Код плагина отсутствует или превышает 2 МБ."
+            completion?(false, lastError)
+            return
+        }
+        let diagnostic = pluginResponseDiagnostic(data: data, response: response, requestedURL: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let script = String(data: data, encoding: .utf8), Data(script.utf8) == data,
+              isAcceptablePluginScript(script, diagnostic: diagnostic) else {
+            lastError = PluginScriptFetchError.invalidResponse(diagnostic).localizedDescription
+            completion?(false, lastError)
+            return
+        }
+        installScriptDirectly(script: script, url: url, name: name, author: author, origin: origin, completion: completion)
     }
 
     private func installScriptDirectly(
@@ -469,7 +439,7 @@ struct CuratedPlugin: Identifiable, Hashable {
         var components: Set<String> = []
         var sourceKeys: [String] = []
 
-        if isSomaPlugin(urlString) {
+        if PluginAdapterIdentity.isSomaFM(urlString) {
             components.insert("somafm")
             sourceKeys.append("somafm_radio")
         } else if ["https://tsynik.github.io/lampa/e.js", "bundled://plugins/e.js"].contains(urlString) {
@@ -530,7 +500,7 @@ struct CuratedPlugin: Identifiable, Hashable {
         guard !storageReadFailed else { completion?(false, lastError); return }
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !installingUrls.contains(trimmed) else { completion?(false, "Installation already in progress"); return }
-        guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+        guard let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
             let msg = "URL должен начинаться с http:// или https://"
             lastError = msg
             completion?(false, msg)
@@ -557,6 +527,7 @@ struct CuratedPlugin: Identifiable, Hashable {
                 guard self.installationTokens[trimmed] == installationToken else { completion?(false, "Installation cancelled"); return }
                 self.installationTasks[trimmed] = nil
                 self.installingUrls.remove(trimmed)
+                self.installationTokens[trimmed] = nil
 
                 if let error = error {
                     let msg = "Ошибка соединения: \(error.localizedDescription)"
@@ -565,20 +536,8 @@ struct CuratedPlugin: Identifiable, Hashable {
                     return
                 }
 
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    completion?(false, "Plugin HTTP request failed")
-                    return
-                }
-
-                guard let data = data, let script = String(data: data, encoding: .utf8), !script.isEmpty else {
-                    let msg = "Получен пустой ответ от сервера"
-                    self.lastError = msg
-                    completion?(false, msg)
-                    return
-                }
-
-                let hostName = url.host ?? "Custom Plugin"
-                self.installScriptDirectly(script: script, url: url, name: hostName, author: "Custom", origin: .userCustom, completion: completion)
+                self.stageInstallation(data: data, response: response, url: url, name: url.host ?? "Custom Plugin",
+                                       author: "Custom", origin: .userCustom, completion: completion)
             }
         }
         installationTasks[trimmed] = task
@@ -611,7 +570,7 @@ struct CuratedPlugin: Identifiable, Hashable {
         installedPlugins[idx].registeredComponents.insert(name)
         persist()
 
-        let capability: PluginCapabilityKind = isSomaPlugin(urlString) || name == "somafm" ? .radio : .interactiveComponent
+        let capability: PluginCapabilityKind = PluginAdapterIdentity.isSomaFM(urlString) && name == "somafm" ? .radio : .interactiveComponent
         let description: String
         if capability == .radio {
             description = "Радиостанции выбираются в исходном интерфейсе SomaFM"
@@ -985,7 +944,7 @@ struct CuratedPlugin: Identifiable, Hashable {
 
     private func registerCapabilities(plugin: LampaPluginRecord) {
         let urlString = plugin.url.absoluteString
-        if isSomaPlugin(urlString) {
+        if PluginAdapterIdentity.isSomaFM(urlString) {
             // SomaFM is a dedicated audio radio service, not a video provider.
             PluginCapabilityRegistry.shared.registerSource(
                 pluginUrl: urlString,
@@ -1031,7 +990,7 @@ struct CuratedPlugin: Identifiable, Hashable {
         }
     }
 
-    private func pluginResponseDiagnostic(data: Data, response: URLResponse, requestedURL: URL) -> PluginScriptResponseDiagnostic {
+    private func pluginResponseDiagnostic(data: Data, response: URLResponse?, requestedURL: URL) -> PluginScriptResponseDiagnostic {
         let http = response as? HTTPURLResponse
         let contentType = http?.value(forHTTPHeaderField: "Content-Type")?.lowercased()
         let bodyKind: PluginScriptResponseBodyKind
@@ -1053,7 +1012,7 @@ struct CuratedPlugin: Identifiable, Hashable {
         }
         return PluginScriptResponseDiagnostic(statusCode: http?.statusCode, contentType: contentType,
                                               requestedURL: safeURLString(requestedURL),
-                                              finalURL: response.url.map { self.safeURLString($0) }, bodyKind: bodyKind,
+                                              finalURL: response.flatMap(\.url).map { self.safeURLString($0) }, bodyKind: bodyKind,
                                               byteCount: data.count)
     }
 
@@ -1066,12 +1025,8 @@ struct CuratedPlugin: Identifiable, Hashable {
         return components.string ?? "unknown"
     }
 
-    private func isSomaPlugin(_ url: String) -> Bool {
-        ["https://tsynik.github.io/lampa/soma.js", "bundled://plugins/soma.js"].contains(url)
-    }
-
     private func isOnlineModPlugin(_ url: String) -> Bool {
-        url == "bundled://plugins/online_mod.js"
+        url == PluginAdapterIdentity.bundledOnlineModURL
     }
 
     private func isDiagnosticPlugin(_ url: String) -> Bool {

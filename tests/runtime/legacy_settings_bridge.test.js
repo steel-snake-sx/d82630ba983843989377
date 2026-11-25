@@ -58,4 +58,33 @@ assert.equal(window.__ilampaExecutingPluginURL, null);
 Lampa.SettingsApi.removeParams('fixture');
 assert.equal(change('plugin', settings[0].id, 'false', 1, 'doc').success, false);
 assert.equal(messages.at(-1).settings.length, 0);
+
+function register(owner, component, key, label, attributes = {}) {
+  window.__ilampaExecutingPluginURL = owner;
+  Lampa.SettingsApi.addParam({
+    component, param: { name: key, type: 'input', default: 'fixture value', ...attributes },
+    field: { name: label }
+  });
+  window.__ilampaExecutingPluginURL = null;
+}
+const lastFor = owner => messages.filter(message => message.owner === owner).at(-1).settings;
+register('sync', 'sync_ui', 'generic_value', 'Account', { inputType: 'password' });
+register('sync', 'sync_ui', 'myShowsAccessToken', 'Value');
+assert.equal(lastFor('sync').length, 0, 'Credential values must not cross into native settings');
+assert.equal(params.sync_ui.length, 2, 'Original Lampa settings must remain registered');
+
+register('first', 'first_ui', 'shared_value', 'First');
+const oldHandle = lastFor('first')[0].id;
+register('second', 'second_ui', 'shared_value', 'Second');
+assert.equal(lastFor('first').length, 0, 'A conflict must revoke an already-published row');
+assert.equal(lastFor('second').length, 0);
+assert.equal(change('first', oldHandle, 'overwritten', 1, 'doc').success, false);
+assert.equal(store.has('shared_value'), false, 'Stale native UI cannot write a shared key');
+Lampa.SettingsApi.removeParams('second_ui');
+assert.equal(lastFor('first').length, 0, 'Removal can leave global Lampa Params state; keep the key hidden until reload');
+assert.equal(change('first', oldHandle, 'updated', 1, 'doc').success, false);
+
+register(null, 'core_ui', 'core_shared', 'Built-in setting');
+register('first', 'first_ui', 'core_shared', 'Plugin setting');
+assert.equal(lastFor('first').some(setting => setting.name === 'Plugin setting'), false);
 console.log('legacy bridge contract passed (not native WKWebView verification)');

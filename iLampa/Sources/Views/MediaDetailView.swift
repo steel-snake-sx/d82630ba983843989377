@@ -63,7 +63,7 @@ struct MediaDetailView: View {
 
     private var onlineModIsEnabled: Bool {
         pluginManager.installedPlugins.contains {
-            ($0.urlString.contains("online_mod") || $0.urlString.contains("online.js")) &&
+            PluginAdapterIdentity.isOnlineMod($0.urlString) &&
             $0.isEligibleForAutomaticRuntime
         }
     }
@@ -189,7 +189,7 @@ struct MediaDetailView: View {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text("Выбрать компонент плагина")
                                                 .font(.headline).foregroundColor(.primary)
-                                            Text("Filmix, NetFix и другие зарегистрированные источники")
+                                            Text("Открывается в Lampa; работа с этой карточкой зависит от плагина")
                                                 .font(.caption).foregroundColor(.secondary)
                                         }
                                         Spacer()

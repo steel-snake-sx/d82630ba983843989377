@@ -75,14 +75,14 @@ final class PluginLabCoordinator: ObservableObject {
 
     private func recalculateCounters() {
         discoveredCount = inventory.count
-        testedCount = inventory.filter { $0.stage == .completed || $0.stage == .failed }.count
+        testedCount = inventory.filter { $0.stage.isTested }.count
         passCount = inventory.filter { $0.status == .pass }.count
         partialCount = inventory.filter { $0.status == .partial }.count
         failCount = inventory.filter { $0.status == .fail }.count
         inconclusiveCount = inventory.filter { $0.status == .blocked || $0.status == .untested }.count
 
         if discoveredCount > 0 {
-            progress = Double(testedCount) / Double(discoveredCount)
+            progress = Double(inventory.filter { $0.stage.isProcessed }.count) / Double(discoveredCount)
         } else {
             progress = 0.0
         }
@@ -102,6 +102,7 @@ final class PluginLabCoordinator: ObservableObject {
         }
 
         activeTestTask = Task {
+            guard !Task.isCancelled else { return }
             currentStageText = "Подготовка кампании тестирования..."
 
             // If inventory is empty, refresh discovery
@@ -110,37 +111,38 @@ final class PluginLabCoordinator: ObservableObject {
                 recalculateCounters()
             }
 
-            var completedIDs: [String] = inventory.filter { $0.stage == .completed }.map(\.id)
-
             // Sequentially test each uncompleted plugin
             for index in 0..<inventory.count {
-                if Task.isCancelled || !self.isDiagnosticsActive { break }
+                guard !Task.isCancelled, isDiagnosticsActive else { return }
 
-                var item = inventory[index]
-                if item.stage == .completed { continue }
+                let item = inventory[index]
+                if item.stage.isProcessed { continue }
 
                 currentPlugin = item
                 currentStageText = "Тестирование: \(item.name)..."
 
                 // Run the complete lifecycle test
-                let resultItem = await runner.runDiagnostic(
+                let result = await runner.runDiagnostic(
                     item: item,
                     runtimeProbe: runtimeProbe,
-                    onStageChanged: { [weak self] stage, stageMessage in
-                        guard let self else { return }
+                    onStageChanged: { [weak self] _, stageMessage in
+                        guard let self, !Task.isCancelled else { return }
                         self.currentStageText = "\(item.name): \(stageMessage)"
                     }
                 )
 
-                self.inventory[index] = resultItem
-                completedIDs.append(resultItem.id)
+                // Pausing and starting again can happen while WebKit is awaiting a reply.
+                // Only the current, uncancelled task owns any writes or final teardown.
+                guard !Task.isCancelled, let result else { return }
+                if let evidence = result.evidence { PluginDiagnosticsRecorder.shared.recordEvidence(evidence) }
+                self.inventory[index] = result.item
                 recalculateCounters()
 
                 // Save persistent checkpoint after each completed test
                 PluginDiagnosticsRecorder.shared.saveCheckpoint(
                     sessionID: self.sessionID,
                     items: self.inventory,
-                    completedIDs: completedIDs
+                    completedIDs: inventory.filter { $0.stage.isTested }.map(\.id)
                 )
             }
 
@@ -156,6 +158,7 @@ final class PluginLabCoordinator: ObservableObject {
             currentStageText = "Диагностика завершена за \(String(format: "%.1f", duration)) с"
 
             isSessionRunning = false
+            activeTestTask = nil
             isDiagnosticsActive = false
 
             // Prepare ZIP, but surface failures rather than silently swallowing them.
@@ -207,7 +210,7 @@ final class PluginLabCoordinator: ObservableObject {
             deviceModel: UIDevice.current.model,
             runtimeType: "WebKit + PluginLabProbe",
             webkitConfiguration: "Unobtrusive Inactive Policy None",
-            testRunnerVersion: "PluginLab-Runner/2.1",
+            testRunnerVersion: "PluginLab-Runner/2.2",
             startedAt: exportStarted,
             finishedAt: exportFinished
         )

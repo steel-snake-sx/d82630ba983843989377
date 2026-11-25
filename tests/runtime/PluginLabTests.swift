@@ -65,6 +65,34 @@ final class PluginLabTests: XCTestCase {
         // This is observed UI construction, not a trusted user click or playback PASS.
     }
 
+    func testAutomaticLabNeverOpensRuntimeForCatalogCustomOrUnknownBundledURLs() async throws {
+        let runner = PluginTestRunner()
+        let probe = PluginRuntimeProbe()
+        defer { probe.teardown() }
+        let fixtures: [(PluginLabOrigin, String)] = [
+            (.catalog, "https://example.invalid/catalog.js"),
+            (.installed, "https://example.invalid/installed.js"),
+            (.custom, "http://example.invalid/custom.js"),
+            (.bundled, "bundled://elsewhere/soma.js"),
+            (.bundled, "bundled://plugins/plugin_lab_probe.js")
+        ]
+        for (origin, url) in fixtures {
+            let item = PluginLabItem(id: UUID().uuidString, name: "Do not run", url: url,
+                                     origin: origin, initialEnabledState: true, isInstalled: true)
+            let candidate = await runner.runDiagnostic(item: item, runtimeProbe: probe) { _, _ in
+                XCTFail("Skipped item must never start a test stage")
+            }
+            let result = try XCTUnwrap(candidate)
+            XCTAssertEqual(result.item.stage, .skipped)
+            XCTAssertEqual(result.item.status, .untested)
+            XCTAssertFalse(result.item.stage.isTested)
+            XCTAssertTrue(result.item.stage.isProcessed)
+            XCTAssertNil(result.item.testedAt)
+            XCTAssertNil(result.evidence)
+        }
+        XCTAssertEqual(PluginLabDiscovery.bundledFixtureName(for: "bundled://plugins/soma.js"), "soma")
+    }
+
     func testStableIdGeneration() {
         let id1 = PluginLabItem.makeStableId(url: "https://tsynik.github.io/lampa/e.js", name: "e.js (Меню выхода)")
         XCTAssertFalse(id1.isEmpty)

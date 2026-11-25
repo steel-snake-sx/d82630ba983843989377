@@ -488,6 +488,54 @@ final class PluginPersistenceTests: XCTestCase {
         }
     }
 
+    func testManualAndCatalogInstallRejectJSONOrHTMLBeforeStaging() async throws {
+        try await withStore { defaults, cache in
+            for curated in [false, true] {
+                for (type, body, kind) in [
+                    ("application/json", #"{"error":"replaced"}"#, "json"),
+                    ("text/plain", "<HTML><body>Not a script</body></HTML>", "html")
+                ] {
+                    try await self.withTransport { session, url, exchange in
+                        let manager = PluginManager(defaults: defaults, cacheDirectory: cache, session: session,
+                                                    runtimeConfiguration: { _, _ in })
+                        let finished = self.expectation(description: "Rejected invalid plugin response")
+                        let completion: (Bool, String?) -> Void = { accepted, error in
+                            XCTAssertFalse(accepted)
+                            XCTAssertTrue(error?.contains("body=\(kind)") == true)
+                            finished.fulfill()
+                        }
+                        if curated {
+                            manager.install(curated: CuratedPlugin(name: "Catalog fixture", description: "",
+                                url: url.absoluteString, iconName: "puzzlepiece.extension"), completion: completion)
+                        } else {
+                            manager.addCustom(url: url.absoluteString, completion: completion)
+                        }
+                        await self.fulfillment(of: [exchange.started], timeout: 3)
+                        exchange.complete(statusCode: 200, contentType: type, body: Data(body.utf8))
+                        await self.fulfillment(of: [finished], timeout: 3)
+                        XCTAssertTrue(manager.installedPlugins.isEmpty)
+                        XCTAssertTrue(manager.installingUrls.isEmpty)
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: manager.scriptURL(for: url.absoluteString).path))
+                    }
+                }
+            }
+        }
+    }
+
+    func testCustomSomafmComponentDoesNotClaimBuiltInRadioAdapter() async throws {
+        try await withStore { defaults, cache in
+            let plugin = self.record()
+            try self.seed([plugin], in: defaults)
+            let manager = self.makeManager(defaults: defaults, cache: cache)
+            defer { PluginCapabilityRegistry.shared.unregisterAll(for: plugin.urlString) }
+            manager.markComponentRegistered(urlString: plugin.urlString, name: "somafm")
+            let capability = try XCTUnwrap(PluginCapabilityRegistry.shared.registeredSources.first { $0.pluginUrl == plugin.urlString })
+            XCTAssertEqual(capability.capability, .interactiveComponent)
+            XCTAssertFalse(capability.hasExecutableResolver)
+            XCTAssertNotEqual(capability.id, "somafm_radio")
+        }
+    }
+
     func testExplicitRetryIsTheOnlyWayToReincludeAutomaticallyBlockedPlugin() async throws {
         try await withStore { defaults, cache in
             let url = "https://plugins.example.test/retired.js"

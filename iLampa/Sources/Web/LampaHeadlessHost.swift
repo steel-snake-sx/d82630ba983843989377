@@ -500,7 +500,7 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
         triggerMovieSearch(context: context, component: component)
     }
 
-    func triggerMovieSearch(context: MediaResolutionContext, component: String? = nil) {
+    func triggerMovieSearch(context: MediaResolutionContext, component: String? = nil, expectedOwner: String? = nil) {
         guard context.generation == currentGeneration else { return }
         sourceDiscoveryWaiters.cancelAll()
         self.activeResolutionContext = context
@@ -525,6 +525,7 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
         params["season"] = context.season
         params["episode"] = context.episode
         params["original_title"] = context.originalTitle
+        params["expectedComponentOwner"] = expectedOwner
         if let balancer = context.balancer, !balancer.isEmpty {
             params["balancer"] = balancer
         }
@@ -1011,7 +1012,7 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
             DiagnosticsLogManager.shared.log(category: "[HeadlessHost]", message: "Плагин зарегистрировал компонент: «" + name + "»", level: .success)
             PluginManager.shared.markComponentRegistered(urlString: resolvedURL, name: name)
 
-            if name == "somafm" {
+            if name == "somafm", PluginAdapterIdentity.isSomaFM(resolvedURL) {
                 SourceManager.shared.updateOperationalStatus(sourceKey: "somafm_radio", status: .initialized)
                 PluginCapabilityRegistry.shared.updateOperationalStatus(id: "somafm_radio", status: .initialized)
             }
@@ -1209,7 +1210,8 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
                     )
                 }
 
-                if payload.url.contains("somafm") {
+                if payload.mediaType == "audio", payload.selectionContext == "user_station_select",
+                   payload.pluginId == "somafm_radio" {
                     PluginCapabilityRegistry.shared.updateOperationalStatus(id: "somafm_radio", status: .streamResolved)
                 }
             } catch let decodingError as DecodingError {

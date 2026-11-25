@@ -74,6 +74,7 @@ final class RealWebKitBootstrapTests: XCTestCase {
         Lampa.SettingsApi.addParam({component:'fixture_\(suffix)',param:{name:'\(key)_select',type:'select',values:{a:'Option A',b:'Option B'},default:'a'},field:{name:'Fixture select'}});
         Lampa.SettingsApi.addParam({component:'fixture_\(suffix)',param:{type:'title'},field:{name:'Fixture heading'}});
         Lampa.SettingsApi.addParam({component:'fixture_\(suffix)',param:{name:'\(key)_input',type:'input',default:'initial'},field:{name:'Fixture input'},onChange:function(v){window.__legacyEvents.push('input:' + v + ':' + window.__ilampaExecutingPluginURL);}});
+        Lampa.SettingsApi.addParam({component:'fixture_\(suffix)',param:{name:'\(key)_token',type:'input',default:'fixture-only',inputType:'password'},field:{name:'Fixture token'}});
         """
         defer {
             if let record = manager.installedPlugins.first(where: { $0.urlString == url }) { manager.remove(plugin: record) }
@@ -90,6 +91,9 @@ final class RealWebKitBootstrapTests: XCTestCase {
         let toggle = try XCTUnwrap(host.legacySettings.first { $0.owner == url && $0.type == "trigger" })
         try await host.changeLegacySetting(toggle, value: "true")
         let webView = try XCTUnwrap(host.webView)
+        XCTAssertFalse(host.legacySettings.contains { $0.owner == url && $0.name == "Fixture token" })
+        let originalTokenSetting = try await webView.evaluateJavaScript("Lampa.Storage.field('\(key)_token')") as? String
+        XCTAssertEqual(originalTokenSetting, "fixture-only", "The original Lampa-only setting must still work")
         let events = try await webView.evaluateJavaScript("window.__legacyEvents.join(',')") as? String
         XCTAssertEqual(events, "storage:true,callback:true")
         try await host.changeLegacySetting(toggle, value: "false")

@@ -150,10 +150,31 @@
     // Entries and callbacks never leave this document. Native receives only descriptors.
     var legacySettings = [];
     var legacyComponents = Object.create(null);
+    var legacyRegisteredKeys = Object.create(null);
+    var legacyConflictingKeys = Object.create(null);
     var legacySequence = 0;
     var legacyRevision = 0;
     function legacyOwner() {
         return typeof window.__ilampaExecutingPluginURL === 'string' ? window.__ilampaExecutingPluginURL : '';
+    }
+    function rememberLegacyKey(data, owner) {
+        var param = data && data.param;
+        if (!param || ['trigger', 'select', 'input'].indexOf(param.type) < 0 ||
+            typeof param.name !== 'string' || !param.name) return '';
+        // Storage and Params are keyed globally in Lampa, not by plugin or section.
+        // Removal does not undo earlier default/type changes, so quarantine until reload.
+        var previous = legacyRegisteredKeys[param.name];
+        if (previous !== undefined && previous !== owner) legacyConflictingKeys[param.name] = true;
+        legacyRegisteredKeys[param.name] = owner;
+        return param.name;
+    }
+    function isCredentialInput(param, field) {
+        if (param.type !== 'input') return false;
+        if (param.secure === true || param.secret === true || param.password === true ||
+            /^(password|secure)$/i.test(String(param.inputType || field.type || ''))) return true;
+        var labels = [param.name, field.name, param.placeholder].filter(function (value) { return typeof value === 'string'; })
+            .join(' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+        return /password|passwd|passphrase|credential|token|api[\s_.-]*key|client[\s_.-]*secret|authorization|cookie|парол|токен/i.test(labels);
     }
     function legacyDescriptor(entry) {
         var data = entry.data, param = data.param || {}, field = data.field || {};
@@ -161,6 +182,7 @@
         if (['trigger', 'select', 'input', 'title'].indexOf(type) < 0 ||
             typeof field.name !== 'string' || !field.name ||
             (type !== 'title' && (typeof param.name !== 'string' || !param.name))) return null;
+        if (type !== 'title' && (legacyConflictingKeys[param.name] || isCredentialInput(param, field))) return null;
         var options = [];
         if (type === 'select') {
             if (!param.values || typeof param.values !== 'object') return null;
@@ -194,6 +216,14 @@
             if (typeof Lampa === 'undefined' || !Lampa.SettingsApi || !Lampa.Storage || !Lampa.Lang) return false;
             var api = Lampa.SettingsApi;
             if (api.__ilampaSettingsBound) return true;
+            if (typeof api.allParams === 'function') {
+                var baseline = api.allParams() || {};
+                Object.keys(baseline).forEach(function (component) {
+                    if (Array.isArray(baseline[component])) {
+                        baseline[component].forEach(function (data) { rememberLegacyKey(data, ''); });
+                    }
+                });
+            }
             ['addComponent', 'addParam', 'removeComponent', 'removeParams'].forEach(function (method) {
                 var original = api[method];
                 if (typeof original !== 'function') return;
@@ -203,9 +233,19 @@
                     if (method === 'addComponent' && owner && data && typeof data.component === 'string') {
                         legacyComponents[owner + '\n' + data.component] = typeof data.name === 'string' ? data.name : data.component;
                         publishLegacy(owner);
-                    } else if (method === 'addParam' && owner && data && typeof data.component === 'string') {
-                        legacySettings.push({ owner: owner, id: String(++legacySequence), data: data });
-                        publishLegacy(owner);
+                    } else if (method === 'addParam' && data && typeof data.component === 'string') {
+                        var key = rememberLegacyKey(data, owner);
+                        var owners = Object.create(null);
+                        if (owner) {
+                            legacySettings.push({ owner: owner, id: String(++legacySequence), data: data });
+                            owners[owner] = true;
+                        }
+                        if (key && legacyConflictingKeys[key]) {
+                            legacySettings.forEach(function (entry) {
+                                if (entry.data.param && entry.data.param.name === key) owners[entry.owner] = true;
+                            });
+                        }
+                        Object.keys(owners).forEach(publishLegacy);
                     } else if ((method === 'removeComponent' || method === 'removeParams') && typeof data === 'string') {
                         var affected = Object.create(null);
                         legacySettings = legacySettings.filter(function (entry) {
@@ -1282,6 +1322,13 @@
                 }
                 // Resolve genuine registered Lampa component (e.g. 'online_mod' or 'online')
                 var compName = params.component;
+                if (params.expectedComponentOwner &&
+                    (typeof compName !== 'string' || componentOwners[compName] !== params.expectedComponentOwner ||
+                     !Lampa.Component || !Lampa.Component.get || !Lampa.Component.get(compName))) {
+                    // Typed native adapters must never switch to a same-named component
+                    // from another script. Ordinary visible Lampa navigation is separate.
+                    return { success: false, error: 'component-owner-mismatch' };
+                }
                 if (!compName || typeof Lampa === 'undefined' || !Lampa.Component || !Lampa.Component.get || !Lampa.Component.get(compName)) {
                     compName = (typeof Lampa !== 'undefined' && Lampa.Component && Lampa.Component.get && Lampa.Component.get('online_mod')) ? 'online_mod' : 'online';
                 }
@@ -1379,6 +1426,11 @@
                     var isPlatform = typeof name === 'string' && (name.indexOf('cub_') === 0 || name.indexOf('shots_') === 0 || name === 'main' || name === 'settings' || name === 'head' || name === 'menu');
                     // Generalized async attribution: strictly use active execution context, never falling back to last loaded file
                     var pluginUrl = isPlatform ? null : (typeof window.__ilampaExecutingPluginURL === 'string' ? window.__ilampaExecutingPluginURL : null);
+                    var currentOwner = typeof name === 'string' && componentOwners[name];
+                    if (window.__ilampaNativeManaged === true && currentOwner && currentOwner !== pluginUrl) {
+                        self.log('warn', 'Component registration skipped: name already owned in this Lampa session');
+                        return;
+                    }
                     // Do not advertise a capability if the upstream registration throws.
                     var result = origAdd.apply(this, arguments);
                     if (typeof name === 'string') componentOwners[name] = pluginUrl;

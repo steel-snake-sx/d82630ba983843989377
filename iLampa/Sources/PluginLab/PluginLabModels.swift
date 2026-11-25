@@ -132,7 +132,7 @@ enum PluginLabOrigin: String, Codable, CaseIterable, Equatable, Hashable {
 /// Lifecycle stage for active plugin testing.
 enum PluginLabTestStage: String, Codable, CaseIterable, Equatable, Hashable {
     case pending = "pending"
-    case downloading = "downloading"
+    case downloading = "downloading" // Historical on-disk stage key, now reads bundled fixtures.
     case staticAnalysis = "static_analysis"
     case runtimeInit = "runtime_init"
     case activating = "activating"
@@ -142,11 +142,15 @@ enum PluginLabTestStage: String, Codable, CaseIterable, Equatable, Hashable {
     case cleanup = "cleanup"
     case completed = "completed"
     case failed = "failed"
+    case skipped = "skipped"
+
+    var isTested: Bool { self == .completed || self == .failed }
+    var isProcessed: Bool { isTested || self == .skipped }
 
     var displayName: String {
         switch self {
         case .pending: return "В очереди"
-        case .downloading: return "Загрузка кода..."
+        case .downloading: return "Чтение тестового скрипта..."
         case .staticAnalysis: return "Статический анализ..."
         case .runtimeInit: return "Подготовка рантайма..."
         case .activating: return "Активация плагина..."
@@ -156,6 +160,7 @@ enum PluginLabTestStage: String, Codable, CaseIterable, Equatable, Hashable {
         case .cleanup: return "Очистка рантайма..."
         case .completed: return "Завершено"
         case .failed: return "Прервано с ошибкой"
+        case .skipped: return "Не запускался"
         }
     }
 }

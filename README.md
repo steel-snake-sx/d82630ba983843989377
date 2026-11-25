@@ -16,3 +16,5 @@ Baseline: [`1db3e17`, Actions run 43005888306](https://github.com/steel-snake-sx
 
 Before calling a build stable, verify the SHA/build installed on the device and check a live Online Mod series from a later episode (including next episode with the same voice, cancelling auto-next, and the final episode). Also check trusted plugin activation/reopen and AVKit seeking/dismissal on physical hardware. Simulator fixtures do not certify any third-party service, provider uptime, signing, or installation.
 
+See the [plugin capability matrix](tests/compatibility/MATRIX.md) for the covered contracts and the remaining per-category gaps.
+

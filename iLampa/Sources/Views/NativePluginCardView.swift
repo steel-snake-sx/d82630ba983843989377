@@ -11,7 +11,7 @@ struct NativePluginCard: View {
     @State private var preparationTask: Task<Void, Never>?
 
     private var isSoma: Bool {
-        plugin.urlString.lowercased().contains("soma")
+        PluginAdapterIdentity.isSomaFM(plugin.urlString)
     }
 
     var body: some View {

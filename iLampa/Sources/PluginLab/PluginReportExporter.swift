@@ -20,7 +20,7 @@ final class PluginReportExporter {
         let effectiveDuration = max(0, (environment.finishedAt ?? environment.startedAt).timeIntervalSince(environment.startedAt))
         // Compute summary metrics
         let totalDiscovered = inventory.count
-        let totalTested = inventory.filter { $0.stage == .completed || $0.stage == .failed }.count
+        let totalTested = inventory.filter { $0.stage.isTested }.count
         let passCount = inventory.filter { $0.status == .pass }.count
         let partialCount = inventory.filter { $0.status == .partial }.count
         let failCount = inventory.filter { $0.status == .fail }.count

@@ -36,18 +36,11 @@ enum PluginCollisionPolicy {
         let enabled = plugins.filter(\.isEnabled)
 
         // 1. Online Mod exclusive conflict resolution respecting user preference
-        let onlinePlugins = enabled.filter {
-            let u = $0.urlString.lowercased()
-            return u.contains("online_mod") || u.contains("online.js")
-        }
-        if onlinePlugins.count > 1 {
-            let pref = OnlineModPreferenceManager.currentPreference
-            let bundledPlugin = onlinePlugins.first { $0.urlString.hasPrefix("bundled://") }
-            let remotePlugin = onlinePlugins.first { !$0.urlString.hasPrefix("bundled://") }
-
-            if let bundledPlugin, let remotePlugin {
-                let winner = (pref == .remote) ? remotePlugin : bundledPlugin
-                let loser = (pref == .remote) ? bundledPlugin : remotePlugin
+        let onlinePlugins = enabled.filter { PluginAdapterIdentity.isOnlineMod($0.urlString) }
+        let bundled = onlinePlugins.first { $0.urlString == PluginAdapterIdentity.bundledOnlineModURL }
+        let remote = onlinePlugins.first { $0.urlString != PluginAdapterIdentity.bundledOnlineModURL }
+        if let winner = (OnlineModPreferenceManager.currentPreference == .remote ? remote : bundled) ?? onlinePlugins.first {
+            for loser in onlinePlugins where loser.id != winner.id {
                 reports.append(PluginCollisionReport(
                     winner: winner,
                     loser: loser,
@@ -57,18 +50,13 @@ enum PluginCollisionPolicy {
         }
 
         // 2. SomaFM conflict resolution
-        let somaPlugins = enabled.filter {
-            let u = $0.urlString.lowercased()
-            return u.contains("soma")
-        }
-        if somaPlugins.count > 1 {
-            let bundled = somaPlugins.first { $0.urlString.hasPrefix("bundled://") }
-            let remote = somaPlugins.first { !$0.urlString.hasPrefix("bundled://") }
-            if let bundled, let remote {
+        let somaPlugins = enabled.filter { PluginAdapterIdentity.isSomaFM($0.urlString) }
+        if let bundled = somaPlugins.first(where: { $0.urlString == PluginAdapterIdentity.bundledSomaURL }) {
+            for remote in somaPlugins where remote.id != bundled.id {
                 reports.append(PluginCollisionReport(
                     winner: bundled,
                     loser: remote,
-                    reason: .remoteReplicatesBundled(bundledUrl: "bundled://plugins/soma.js")
+                    reason: .remoteReplicatesBundled(bundledUrl: PluginAdapterIdentity.bundledSomaURL)
                 ))
             }
         }

@@ -42,8 +42,8 @@ struct NativePluginDetailView: View {
         let snapshot = PluginRuntimeSnapshot(installed: manager.installedPlugins,
                                              runningPluginURLs: runtime.runningPlugins,
                                              capabilities: registry.registeredSources)
-        let isSoma = plugin.urlString.lowercased().contains("soma")
-        let isOnlineMod = plugin.urlString.lowercased().contains("online_mod") || plugin.urlString.lowercased().contains("online.js")
+        let isSoma = PluginAdapterIdentity.isSomaFM(plugin.urlString)
+        let isOnlineMod = PluginAdapterIdentity.isOnlineMod(plugin.urlString)
 
         return Form {
             if isSoma {

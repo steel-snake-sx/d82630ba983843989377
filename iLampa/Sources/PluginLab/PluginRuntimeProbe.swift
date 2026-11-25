@@ -78,13 +78,14 @@ private final class PluginLabJavaScriptGate {
     }
 }
 
-/// Hosts and probes plugins in an isolated WebKit / JavaScriptCore runtime.
+/// Hosts bundled probes in a separate, non-persistent WebKit runtime.
 @MainActor
 final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var webView: WKWebView?
     private var isCoreReady = false
     private var readyContinuation: CheckedContinuation<Void, Error>?
     private var loadTimeoutTask: Task<Void, Never>?
+    private var readinessTask: Task<Void, Never>?
     private var collectedEvents: [PluginLabTimelineEvent] = []
 
     func drainCollectedEvents() -> [PluginLabTimelineEvent] {
@@ -95,6 +96,8 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
     private func finishLoading(_ error: Error? = nil) {
         loadTimeoutTask?.cancel()
         loadTimeoutTask = nil
+        readinessTask?.cancel()
+        readinessTask = nil
         guard let continuation = readyContinuation else { return }
         readyContinuation = nil
         if let error {
@@ -113,6 +116,7 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
     // MARK: - WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard webView?.configuration.userContentController === userContentController, message.frameInfo.isMainFrame else { return }
         if message.name == "pluginLabMessage", let dict = message.body as? [String: Any] {
             let level = dict["level"] as? String ?? "INFO"
             let category = dict["category"] as? String ?? "[Probe]"
@@ -136,10 +140,13 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Poll for window.appready or timeout
-        Task {
+        guard self.webView === webView, readyContinuation != nil, readinessTask == nil else { return }
+        readinessTask = Task {
             var waited = 0.0
-            while waited < 5.0 {
-                if let ready = try? await evaluateBounded("window.appready === true", webView: webView) as? Bool, ready {
+            while waited < 5.0 && !Task.isCancelled {
+                let ready = (try? await evaluateBounded("window.appready === true", webView: webView)) as? Bool
+                guard self.webView === webView, !Task.isCancelled else { return }
+                if ready == true {
                     isCoreReady = true
                     finishLoading()
                     return
@@ -147,6 +154,7 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 waited += 0.2
             }
+            guard self.webView === webView, !Task.isCancelled else { return }
             finishLoading(NSError(domain: "PluginLab", code: 408, userInfo: [
                 NSLocalizedDescriptionKey: "Lampa core не установил appready за 5 секунд"
             ]))
@@ -154,6 +162,12 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard self.webView === webView else { return }
+        finishLoading(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard self.webView === webView else { return }
         finishLoading(error)
     }
 
@@ -161,6 +175,7 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
 
     /// Prepares an isolated WebKit environment loaded with Lampa core, bridge, and diagnostic probe.
     func prepareRuntime() async throws {
+        try Task.checkCancellation()
         teardown()
         collectedEvents.removeAll()
 
@@ -172,7 +187,6 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let userController = WKUserContentController()
-        userController.add(self, name: "pluginLabMessage")
 
         // Load probe script
         var probeCode = ""
@@ -210,6 +224,7 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
             userController.addUserScript(WKUserScript(source: probeCode, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         }
 
+        userController.add(self, name: "pluginLabMessage")
         config.userContentController = userController
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: config)
@@ -233,13 +248,17 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
                 NSLocalizedDescriptionKey: "Lampa www/index.html missing; a stub would invalidate results"
             ])
         }
+        try Task.checkCancellation()
+        guard webView === wv, isCoreReady else { throw CancellationError() }
     }
 
     /// WebKit API callbacks can stall after WebContent process failure.
     /// The timeout resumes native control without falsely reporting success.
     private func evaluateBounded(_ source: String, webView: WKWebView) async throws -> Any {
+        try Task.checkCancellation()
+        guard self.webView === webView else { throw CancellationError() }
         let gate = PluginLabJavaScriptGate()
-        return try await withCheckedThrowingContinuation { continuation in
+        let value: Any = try await withCheckedThrowingContinuation { continuation in
             gate.continuation = continuation
             webView.evaluateJavaScript(source) { result, error in
                 Task { @MainActor in
@@ -258,6 +277,9 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
                 ])))
             }
         }
+        try Task.checkCancellation()
+        guard self.webView === webView else { throw CancellationError() }
+        return value
     }
 
     // MARK: - Plugin Evaluation & Report Retrieval
@@ -319,13 +341,14 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
         // Allow microtasks and DOM mutations to propagate. Then actually
         // instantiate registered components in this isolated WebKit document,
         // inspect their detached UI, but never trigger a click or play().
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 300_000_000)
         do {
             _ = try await evaluateBounded(
                 "window.__pluginLab.probeRegisteredComponentUI();",
                 webView: wv
             )
         } catch {
+            if Task.isCancelled || webView !== wv { throw CancellationError() }
             // WebKit probe timeout is a diagnostic limitation, not evidence
             // that the third-party plugin itself failed.
             collectedEvents.append(PluginLabTimelineEvent(
@@ -410,9 +433,11 @@ final class PluginRuntimeProbe: NSObject, WKScriptMessageHandler, WKNavigationDe
         finishLoading(NSError(domain: "PluginLab", code: -999, userInfo: [
             NSLocalizedDescriptionKey: "Runtime navigation cancelled"
         ]))
-        webView?.stopLoading()
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "pluginLabMessage")
+        let previous = webView
         webView = nil
+        previous?.navigationDelegate = nil
+        previous?.configuration.userContentController.removeScriptMessageHandler(forName: "pluginLabMessage")
+        previous?.stopLoading()
         isCoreReady = false
         readyContinuation = nil
     }

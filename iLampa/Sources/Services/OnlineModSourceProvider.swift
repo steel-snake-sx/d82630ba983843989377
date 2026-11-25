@@ -62,12 +62,21 @@ final class OnlineModSourceProvider: SourceProviderProtocol {
     }
 
     var isConfigured: Bool {
-        return PluginManager.shared.installedPlugins.contains { plugin in
-            (plugin.urlString == "bundled://plugins/online_mod.js" ||
-             plugin.urlString.contains("online_mod") ||
-             plugin.urlString.contains("online.js")) &&
-            plugin.isEligibleForAutomaticRuntime
+        configuredPlugin != nil
+    }
+
+    private var configuredPlugin: LampaPluginRecord? {
+        PluginManager.shared.installedPlugins.first {
+            PluginAdapterIdentity.isOnlineMod($0.urlString) && $0.isEligibleForAutomaticRuntime
         }
+    }
+
+    private func activeComponent(for plugin: LampaPluginRecord, in host: LampaHeadlessHost) -> String? {
+        guard host.runningPlugins.contains(plugin.urlString) else { return nil }
+        let components = PluginCapabilityRegistry.shared.registeredSources.filter {
+            $0.pluginUrl == plugin.urlString && $0.isEnabled
+        }
+        return ["online_mod", "online"].first { name in components.contains { $0.name == name } }
     }
 
     /// Current capability state assessed from plugin manager and runtime state.
@@ -110,21 +119,18 @@ final class OnlineModSourceProvider: SourceProviderProtocol {
             return []
         }
 
-        guard let plugin = PluginManager.shared.installedPlugins.first(where: {
-            ($0.urlString == "bundled://plugins/online_mod.js" ||
-             $0.urlString.contains("online_mod") ||
-             $0.urlString.contains("online.js")) && $0.isEligibleForAutomaticRuntime
-        }) else { return [] }
+        guard let plugin = configuredPlugin else { return [] }
 
         // The Core ready flag precedes optional JavaScript plugin restoration.
         // Do not start discovery until the enabled Online Mod was loaded into WebKit.
         var pluginWait = 0
-        while !host.runningPlugins.contains(plugin.urlString) && pluginWait < 120 {
+        while activeComponent(for: plugin, in: host) == nil && pluginWait < 120 {
             try await Task.sleep(nanoseconds: 100_000_000)
             try Task.checkCancellation()
+            guard configuredPlugin?.id == plugin.id else { throw CancellationError() }
             pluginWait += 1
         }
-        guard host.runningPlugins.contains(plugin.urlString) else {
+        guard let component = activeComponent(for: plugin, in: host) else {
             operationalStatus = .initialized
             DiagnosticsLogManager.shared.log(
                 category: "[OnlineMod]",
@@ -161,7 +167,7 @@ final class OnlineModSourceProvider: SourceProviderProtocol {
         )
 
         // Dispatch headless search in the hidden WebKit environment
-        host.triggerMovieSearch(context: resolutionContext)
+        host.triggerMovieSearch(context: resolutionContext, component: component, expectedOwner: plugin.urlString)
 
         // Bounded wait for discovered candidates via continuation
         // Network-backed balancers may take several seconds after WebKit core readiness.
@@ -349,23 +355,17 @@ final class OnlineModSourceProvider: SourceProviderProtocol {
     // MARK: - Private
 
     private func assessCapabilityState() -> OnlineModCapabilityState {
-        let pluginManager = PluginManager.shared
-
-        let installedPlugin = pluginManager.installedPlugins.first {
-            ($0.urlString == "bundled://plugins/online_mod.js" ||
-             $0.urlString.contains("online_mod") ||
-             $0.urlString.contains("online.js")) && $0.isEligibleForAutomaticRuntime
-        }
-        guard let plugin = installedPlugin else { return .notInstalled }
+        guard let plugin = configuredPlugin else { return .notInstalled }
         if let error = plugin.errorDescription, !error.isEmpty {
             return .failed(reason: error)
         }
 
-        guard LampaHeadlessHost.shared.isAppReady else {
+        let host = LampaHeadlessHost.shared
+        guard host.isAppReady, activeComponent(for: plugin, in: host) != nil else {
             return .initializing
         }
 
-        let currentBalancer = LampaHeadlessHost.shared.currentOnlineModBalancer ?? "CDNVideoHub"
+        let currentBalancer = host.currentOnlineModBalancer ?? "CDNVideoHub"
         return .headlessBridgeAvailable(currentBalancer: currentBalancer, availableBalancers: Self.supportedBalancers)
     }
 }

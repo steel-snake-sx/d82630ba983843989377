@@ -1,27 +1,28 @@
 import Foundation
 import CryptoKit
 
-/// Executes the complete 18-step diagnostic lifecycle for a single plugin in isolation.
+/// Exercises reviewable bundled fixtures. Public catalog membership or network
+/// access is never consent to download and run a remote script in Plugin Lab.
 @MainActor
 final class PluginTestRunner {
-    private let session: URLSession
-    private let stageTimeoutSeconds: TimeInterval
-
-    init(
-        session: URLSession = .shared,
-        stageTimeoutSeconds: TimeInterval = 10.0
-    ) {
-        self.session = session
-        self.stageTimeoutSeconds = stageTimeoutSeconds
-    }
 
     /// Runs the diagnostic lifecycle for a single plugin, capturing technical evidence and recovering from faults.
     func runDiagnostic(
         item: PluginLabItem,
         runtimeProbe: PluginRuntimeProbe,
         onStageChanged: @escaping (PluginLabTestStage, String) -> Void
-    ) async -> PluginLabItem {
+    ) async -> (item: PluginLabItem, evidence: PluginDiagnosticEvidence?)? {
+        guard !Task.isCancelled else { return nil }
         var updatedItem = item
+        guard let resource = PluginLabDiscovery.bundledFixtureName(for: item.url) else {
+            updatedItem.stage = .skipped
+            updatedItem.status = .untested
+            updatedItem.confidence = .low
+            updatedItem.primaryRootCause = .unverifiedTestLimitation
+            updatedItem.failureSummary = "Лаборатория автоматически запускает только встроенные тестовые скрипты."
+            updatedItem.testedAt = nil
+            return (updatedItem, nil)
+        }
         updatedItem.testedAt = Date()
         var timeline: [PluginLabTimelineEvent] = []
         var nativeErrors: [String] = []
@@ -37,92 +38,37 @@ final class PluginTestRunner {
             timeline.append(evt)
         }
 
-        // MARK: - Step 1-4: Download & Validation
-        onStageChanged(.downloading, "Загрузка кода плагина...")
+        // MARK: - Step 1-4: Fixture & validation
+        onStageChanged(.downloading, "Чтение встроенного скрипта...")
         updatedItem.stage = .downloading
         logEvent("INFO", "[Lifecycle]", "Starting diagnostic lifecycle for \(item.name) (\(item.url))")
 
         let downloadStart = Date()
-        var scriptContent: String?
-        var downloadErrorStr: String?
-
-        do {
-            if item.url.hasPrefix("bundled://") {
-                let filename = item.url.replacingOccurrences(of: "bundled://plugins/", with: "")
-                    .replacingOccurrences(of: "bundled://", with: "")
-                let basename = filename.replacingOccurrences(of: ".js", with: "")
-                if let path = Bundle.main.path(forResource: basename, ofType: "js", inDirectory: "plugins"),
-                   let code = try? String(contentsOfFile: path, encoding: .utf8) {
-                    scriptContent = code
-                } else if let path = Bundle.main.path(forResource: basename, ofType: "js"),
-                          let code = try? String(contentsOfFile: path, encoding: .utf8) {
-                    scriptContent = code
-                } else {
-                    throw NSError(domain: "PluginLab", code: 404, userInfo: [NSLocalizedDescriptionKey: "Встроенный файл \(filename) не найден в ресурсах"])
-                }
-            } else if let url = URL(string: item.url) {
-                var request = URLRequest(url: url)
-                request.timeoutInterval = stageTimeoutSeconds
-                request.setValue("iLampa-PluginLab/2.0", forHTTPHeaderField: "User-Agent")
-
-                let (data, response) = try await session.data(for: request)
-                if let httpResp = response as? HTTPURLResponse, httpResp.statusCode != 200 {
-                    throw NSError(domain: "HTTP", code: httpResp.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpResp.statusCode)"])
-                }
-
-                guard data.count <= 2_000_000 else {
-                    throw NSError(domain: "PluginLab", code: -1, userInfo: [NSLocalizedDescriptionKey: "Превышен максимальный размер файла (2 МБ)"])
-                }
-
-                guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf8) else {
-                    throw NSError(domain: "PluginLab", code: -2, userInfo: [NSLocalizedDescriptionKey: "Не удалось декодировать UTF-8 текст"])
-                }
-
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<!DOCTYPE") ||
-                   text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<html") {
-                    throw NSError(domain: "PluginLab", code: -3, userInfo: [NSLocalizedDescriptionKey: "Ответ сервера содержит HTML страницу вместо JavaScript"])
-                }
-
-                scriptContent = text
-            }
-        } catch {
-            downloadErrorStr = error.localizedDescription
-            nativeErrors.append("Download error: \(error.localizedDescription)")
-            logEvent("ERROR", "[Download]", "Failed to retrieve script: \(error.localizedDescription)")
-        }
-
-        updatedItem.downloadDurationMs = Date().timeIntervalSince(downloadStart) * 1000.0
-
-        // If download failed, record blocked status immediately and return
-        guard let code = scriptContent else {
-            let analysis = PluginCapabilityAnalyzer.analyze(
-                item: updatedItem,
-                rawReport: PluginProbeRawReport(),
-                uiComponents: [],
-                uiFailures: [.networkFailure],
-                uiSummaries: [downloadErrorStr ?? "Ошибка загрузки"],
-                downloadError: downloadErrorStr
-            )
-            updatedItem.status = analysis.status
-            updatedItem.confidence = analysis.confidence
-            updatedItem.primaryRootCause = analysis.primaryRootCause
-            updatedItem.failureSummary = analysis.failureSummary
+        let path = Bundle.main.path(forResource: resource, ofType: "js", inDirectory: "plugins")
+            ?? Bundle.main.path(forResource: resource, ofType: "js")
+        guard let path, let code = try? String(contentsOfFile: path, encoding: .utf8), !code.isEmpty else {
+            let message = "Встроенный тестовый скрипт отсутствует в сборке."
+            updatedItem.status = .blocked
+            updatedItem.confidence = .high
+            updatedItem.primaryRootCause = .unverifiedTestLimitation
+            updatedItem.failureSummary = message
             updatedItem.stage = .failed
+            logEvent("ERROR", "[Fixture]", message)
 
             let evidence = PluginDiagnosticEvidence(
                 item: updatedItem,
                 timeline: timeline,
                 jsErrors: [],
-                nativeErrors: nativeErrors,
+                nativeErrors: [message],
                 uiComponents: [],
                 apiCoverage: [],
                 bridgeEvents: [],
-                networkErrors: [downloadErrorStr ?? "Сетевая ошибка"],
+                networkErrors: [],
                 screenshotData: nil
             )
-            PluginDiagnosticsRecorder.shared.recordEvidence(evidence)
-            return updatedItem
+            return (updatedItem, evidence)
         }
+        updatedItem.downloadDurationMs = Date().timeIntervalSince(downloadStart) * 1000.0
 
         // Record content metadata & hash
         let sha = SHA256.hash(data: Data(code.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -162,40 +108,25 @@ final class PluginTestRunner {
             logEvent("ERROR", "[RuntimeInit]", "Failed to initialize runtime: \(error.localizedDescription)")
             nativeErrors.append("Runtime init failed: \(error.localizedDescription)")
         }
-
-        onStageChanged(.activating, "Выполнение скрипта плагина...")
-        updatedItem.stage = .activating
+        guard !Task.isCancelled else { return nil }
 
         var rawReport = PluginProbeRawReport()
         var probeBlocked = !runtimeReady
         if runtimeReady {
-        do {
-            rawReport = try await runtimeProbe.evaluatePlugin(script: code, url: item.url)
-            logEvent("INFO", "[Activation]", "Plugin script executed in probe sandbox")
-        } catch {
-            logEvent("ERROR", "[Activation]", "Plugin probe failed: \(error.localizedDescription)")
-            let nsError = error as NSError
-            // A stalled/unavailable diagnostic WebKit runtime does not establish a plugin bug.
-            if nsError.domain == "PluginLab" && [408, 422, 503].contains(nsError.code) {
+            onStageChanged(.activating, "Выполнение скрипта плагина...")
+            updatedItem.stage = .activating
+            do {
+                rawReport = try await runtimeProbe.evaluatePlugin(script: code, url: item.url)
+                logEvent("INFO", "[Activation]", "Fixture evaluated in test WebKit")
+            } catch {
+                logEvent("ERROR", "[Activation]", "Plugin probe failed: \(error.localizedDescription)")
+                // Script exceptions are returned in the report. Native WebKit failures
+                // do not prove that the script itself is broken.
                 probeBlocked = true
                 nativeErrors.append("Probe limitation: \(error.localizedDescription)")
-            } else {
-                rawReport.jsErrors.append(PluginProbeRawReport.JSError(
-                    message: error.localizedDescription,
-                    filename: item.url,
-                    lineno: 0,
-                    colno: 0,
-                    stack: ""
-                ))
             }
         }
-
-        } else {
-            rawReport.jsErrors.append(PluginProbeRawReport.JSError(
-                message: "Lampa runtime unavailable: test blocked", filename: item.url,
-                lineno: nil, colno: nil, stack: nil
-            ))
-        }
+        guard !Task.isCancelled else { return nil }
 
         // MARK: - Step 11-13: UI & Action Probing
         onStageChanged(.probingUI, "Анализ интерфейса и нативных действий...")
@@ -236,8 +167,9 @@ final class PluginTestRunner {
         // Snapshots may contain credentials/account data. Do not export them without redaction.
         let screenshotData: Data? = nil
         let observedNativeEvents = runtimeProbe.drainCollectedEvents()
+        runtimeProbe.teardown()
         timeline.append(contentsOf: observedNativeEvents)
-        logEvent("INFO", "[Cleanup]", "Runtime will be destroyed before the next plugin; no live user settings were modified")
+        logEvent("INFO", "[Cleanup]", "Test WebKit runtime disposed")
 
         // MARK: - Step 18: Verdict Analysis & Evidence Persistence
         let analysis = PluginCapabilityAnalyzer.analyze(
@@ -252,7 +184,7 @@ final class PluginTestRunner {
         updatedItem.status = probeBlocked ? .blocked : analysis.status
         updatedItem.confidence = probeBlocked ? .high : analysis.confidence
         updatedItem.primaryRootCause = probeBlocked ? .unverifiedTestLimitation : analysis.primaryRootCause
-        updatedItem.failureSummary = probeBlocked ? "Plugin execution could not be verified: diagnostic WebKit runtime blocked or timed out" : analysis.failureSummary
+        updatedItem.failureSummary = probeBlocked ? "Не удалось проверить выполнение в диагностическом WebKit." : analysis.failureSummary
         updatedItem.stage = .completed
 
         onStageChanged(.completed, "Готово: \(updatedItem.status.displayName)")
@@ -271,8 +203,6 @@ final class PluginTestRunner {
             networkErrors: [],
             screenshotData: screenshotData
         )
-        PluginDiagnosticsRecorder.shared.recordEvidence(evidence)
-
-        return updatedItem
+        return (updatedItem, evidence)
     }
 }

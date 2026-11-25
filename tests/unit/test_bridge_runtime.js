@@ -1114,6 +1114,37 @@ test('component registration reports only successful upstream calls and preserve
     assert.equal(r.received('lampaComponentRegistered').at(-1).pluginUrl, 'https://plugins.test/a.js');
 });
 
+test('a different plugin cannot replace a registered component or claim its capability', () => {
+    const r = runtime();
+    const components = r.context.Lampa.Component;
+    const first = 'https://plugins.test/catalog.js';
+    const second = 'https://plugins.test/source.js';
+    r.context.__ilampaExecutingPluginURL = first;
+    components.add('shared_fixture_component', { owner: first });
+    r.context.__ilampaExecutingPluginURL = second;
+    components.add('shared_fixture_component', { owner: second });
+    r.context.__ilampaExecutingPluginURL = null;
+    components.add('shared_fixture_component', { owner: null });
+    assert.equal(components.get('shared_fixture_component').owner, first);
+    assert.deepEqual(r.received('lampaComponentRegistered').map(event => event.pluginUrl), [first]);
+    r.context.__ilampaExecutingPluginURL = first;
+    components.add('shared_fixture_component', { owner: 'same plugin update' });
+    assert.equal(components.get('shared_fixture_component').owner, 'same plugin update');
+});
+
+test('typed source lookup is bound to the registered owner and never falls back', () => {
+    const r = runtime(); r.show();
+    const owner = 'bundled://plugins/online_mod.js';
+    r.context.__ilampaExecutingPluginURL = owner;
+    r.context.Lampa.Component.add('online_mod', {});
+    r.context.__ilampaExecutingPluginURL = null;
+    const request = { component: 'online_mod', expectedComponentOwner: owner };
+    assert.equal(r.search({ ...request, expectedComponentOwner: 'https://plugins.test/alternate.js' }).error,
+        'component-owner-mismatch');
+    assert.equal(r.search({ ...request, component: 'unavailable' }).error, 'component-owner-mismatch');
+    assert.equal(r.search(request).success, true);
+});
+
 test('interval component registration retains its scheduling plugin, not the last loaded plugin', () => {
     const r = runtime();
     r.context.__ilampaExecutingPluginURL = 'https://plugins.test/a.js';

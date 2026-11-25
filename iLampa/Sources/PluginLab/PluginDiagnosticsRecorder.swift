@@ -20,8 +20,9 @@ final class PluginDiagnosticsRecorder {
 
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.pluginlab.recorder", attributes: .concurrent)
     private var evidenceStore: [String: PluginDiagnosticEvidence] = [:] // pluginId -> Evidence
-    // Old campaigns used an unscoped probe and cannot be reused as attributed evidence.
-    private let checkpointFileName = "plugin_lab_checkpoint_2_1.json"
+    // Earlier campaigns could download and run catalog scripts. Retain their files,
+    // but never present those checkpoints as results of the bundled-only runner.
+    private let checkpointFileName = "plugin_lab_checkpoint_2_2.json"
 
     private var storageDirectory: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -35,7 +36,7 @@ final class PluginDiagnosticsRecorder {
     private init() {}
 
     private var evidenceDirectory: URL {
-        let dir = storageDirectory.appendingPathComponent("evidence_2_1", isDirectory: true)
+        let dir = storageDirectory.appendingPathComponent("evidence_2_2", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

@@ -5,6 +5,18 @@ import Foundation
 @MainActor
 final class PluginLabDiscovery {
     static let shared = PluginLabDiscovery()
+    private static let bundledFiles = [
+        ("e.js", "e.js (Меню выхода и навигации)"),
+        ("soma.js", "SomaFM (Радио & Музыка)"),
+        ("online_mod.js", "Онлайн-мод (встроенный)"),
+        ("diagnostic_plugin.js", "Диагностический плагин"),
+        ("sample_source_plugin.js", "Тестовый источник")
+    ]
+
+    static func bundledFixtureName(for url: String) -> String? {
+        bundledFiles.first { "bundled://plugins/\($0.0)" == url }
+            .map { String($0.0.dropLast(3)) }
+    }
 
     private init() {}
 
@@ -99,15 +111,7 @@ final class PluginLabDiscovery {
         }
 
         // 4. Bundled plugin files in app resources
-        let bundledFiles = [
-            ("e.js", "e.js (Меню выхода и навигации)"),
-            ("soma.js", "SomaFM (Радио & Музыка)"),
-            ("online_mod.js", "Онлайн-мод (встроенный)"),
-            ("diagnostic_plugin.js", "Диагностический плагин"),
-            ("sample_source_plugin.js", "Тестовый источник")
-        ]
-
-        for (filename, displayName) in bundledFiles {
+        for (filename, displayName) in Self.bundledFiles {
             let bundledURL = "bundled://plugins/\(filename)"
             let normURL = Self.normalizeURL(bundledURL)
             if inventory[normURL] == nil {
