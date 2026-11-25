@@ -104,4 +104,41 @@ final class ProviderTests: XCTestCase {
         let meta = try JSONDecoder().decode(StremioMetadata.self, from: data)
         XCTAssertEqual(meta.trailerURL, "https://www.youtube.com/watch?v=abcdefghijk")
     }
+
+    func testAnimeCatalogsJoinByDeclaredMALIDButKeepMovieSeparate() throws {
+        let catalog = Data("""
+        {"data":{"animes":[
+         {"id":"10","malId":"34572","name":"Black Clover","russian":"Чёрный клевер","kind":"tv","episodes":170,
+          "videos":[{"kind":"op","url":"https://video.example/opening"},{"kind":"pv","url":"https://video.example/promo"}]},
+         {"id":"11","malId":"48585","name":"Black Clover","kind":"movie"}]}}
+        """.utf8)
+        let releases = Data("""
+        [{"id":42,"name":{"main":"Black Clover"},"poster":{"src":"/images/poster.jpg"},"mal":{"id":34572},
+          "type":{"value":"TV"}},
+         {"id":43,"name":{"main":"Black Clover"},"mal":{"id":34572},"is_blocked_by_geo":true,
+          "type":{"value":"TV"}}]
+        """.utf8)
+        let cards = try LibraryItem.merged(ShikimoriCatalog.decode(catalog) + AniLibriaSource.decodeCatalog(releases))
+        XCTAssertEqual(cards.count, 2)
+        XCTAssertEqual(cards.map(\.id), ["mal:anime:34572", "mal:anime:48585"])
+        XCTAssertEqual(cards.first?.title, "Чёрный клевер")
+        XCTAssertEqual(cards.first?.episodeCount, 170)
+        XCTAssertEqual(cards.first?.trailer, "https://video.example/promo")
+        XCTAssertEqual(cards.first?.poster, "https://anilibria.top/images/poster.jpg")
+        XCTAssertEqual(cards.first?.aniLibriaIDs, [42])
+        XCTAssertNil(cards.last?.aniLibriaIDs)
+    }
+
+    func testAniLibriaNeverUsesWrongReleaseOrNonHTTPSVideo() throws {
+        let episodes = Data("""
+        {"episodes":[
+         {"id":"ep2","ordinal":2,"release_id":42,"hls_720":"https://video.example/two.m3u8?t=fixture"},
+         {"id":"ep1","ordinal":1,"release_id":42,"hls_1080":"http://video.example/insecure.m3u8",
+          "hls_480":"https://video.example/one.m3u8"},
+         {"id":"wrong","ordinal":1,"release_id":43,"hls_1080":"https://video.example/wrong.m3u8"}]}
+        """.utf8)
+        let rows = try AniLibriaSource.decodeEpisodes(episodes, release: 42)
+        XCTAssertEqual(rows.map(\.id), ["ep1", "ep2"])
+        XCTAssertEqual(rows.flatMap(\.links).compactMap(\.quality), ["480p", "720p"])
+    }
 }

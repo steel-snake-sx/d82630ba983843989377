@@ -113,6 +113,8 @@ struct StremioMetadata: Decodable {
     let name: String?
     let description: String?
     let poster: String?
+    let releaseInfo: String?
+    let imdbRating: String?
     let videos: [StremioVideo]?
     let trailers: [Trailer]?
 
@@ -149,7 +151,10 @@ struct StremioSource {
                   let title = meta.name, !title.isEmpty else { return nil }
             return LibraryItem(id: "stremio:\(entry.type):\(meta.id)", title: title,
                                overview: meta.description ?? "", poster: meta.poster.flatMap { httpsURL($0)?.absoluteString },
-                               trailer: meta.trailerURL, stremio: .init(type: entry.type, itemID: meta.id))
+                               trailer: meta.trailerURL, stremio: .init(type: entry.type, itemID: meta.id),
+                               kind: entry.type == "movie" ? .movie : .series,
+                               year: meta.releaseInfo.flatMap { Int($0.prefix(4)) },
+                               rating: meta.imdbRating.flatMap { Double($0) })
         }
     }
 

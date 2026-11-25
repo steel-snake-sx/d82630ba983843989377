@@ -8,7 +8,10 @@ struct NativeLiteApp: App {
 
 private struct LibraryScreen: View {
     @AppStorage("library") private var savedData = Data()
+    @AppStorage("watch-history-v1") private var historyData = Data()
     @AppStorage("feedURLs") private var feedData = Data()
+    @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
+    @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @State private var feedInput = ""
     @State private var addonInput = ""
     @State private var addons = AddonSettings.load()
@@ -17,6 +20,7 @@ private struct LibraryScreen: View {
     @State private var streamInput = ""
     @State private var token = ""
     @State private var query = ""
+    @State private var category: CatalogCategory = .all
     @State private var remote: [LibraryItem] = []
     @State private var messages: [String] = []
     @State private var loading = false
@@ -32,42 +36,109 @@ private struct LibraryScreen: View {
     }()
 
     private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
+    private var history: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }
     private var feeds: [String] { (try? JSONDecoder().decode([String].self, from: feedData)) ?? [] }
-    private var refreshID: RefreshID { RefreshID(query: query, feeds: feeds, addons: addons, reload: reload) }
+    private var refreshID: RefreshID {
+        RefreshID(query: query, feeds: feeds, addons: addons, shikimori: shikimoriEnabled, anilibria: aniLibriaEnabled, reload: reload)
+    }
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
 
     var body: some View {
         TabView {
             NavigationStack {
-                List {
-                    if loading { ProgressView("Загрузка каталога…") }
-                    ForEach(messages.indices, id: \.self) { Text(messages[$0]).font(.footnote) }
-                    if !loading && remote.isEmpty && messages.isEmpty {
-                        ContentUnavailableView("Каталог пуст", systemImage: "film",
-                                               description: Text("Добавь Stremio, JSON-каталог или ключ TMDB во вкладке «Источники». Для Kodik введи название в поиск."))
+                VStack(spacing: 0) {
+                    CategoryChips(category: $category)
+                    ScrollView {
+                        if loading { ProgressView("Загрузка каталога…").padding() }
+                        if !messages.isEmpty {
+                            DisclosureGroup("Не все источники ответили") {
+                                ForEach(messages.indices, id: \.self) { Text(messages[$0]).font(.footnote) }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                        let visible = remote.filter(category.includes)
+                        if !loading && visible.isEmpty {
+                            ContentUnavailableView(query.isEmpty ? "Каталог пуст" : "Ничего не найдено", systemImage: "film",
+                                                   description: Text("Попробуй другую категорию или подключи источники."))
+                        }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 174), spacing: 12)], spacing: 16) {
+                            ForEach(visible) { item in
+                                NavigationLink { detail(item) } label: { PosterTile(item: item) }
+                                    .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                     }
-                    ForEach(remote) { item in
-                        NavigationLink { detail(item) } label: { row(item) }
-                    }
+                    .refreshable { reload = UUID() }
                 }
                 .navigationTitle("Каталог")
-                .searchable(text: $query, prompt: "Фильм или сериал")
-                .refreshable { reload = UUID() }
+                .searchable(text: $query, prompt: "Фильм, сериал или аниме")
             }
             .tabItem { Label("Каталог", systemImage: "film.stack") }
 
             NavigationStack {
-                List(saved) { item in NavigationLink { detail(item) } label: { row(item) } }
-                    .overlay {
-                        if saved.isEmpty { ContentUnavailableView("Пока ничего не сохранено", systemImage: "bookmark") }
+                List {
+                    let inProgress = history.filter(\.canResume)
+                    if !inProgress.isEmpty {
+                        Section("Продолжить просмотр") {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(inProgress.prefix(20)) { record in
+                                        NavigationLink {
+                                            detail(record.item, episode: record.episodeID)
+                                        } label: {
+                                            ContinueTile(record: record)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
                     }
-                    .navigationTitle("Медиатека")
+                    Section("Избранное и закладки") {
+                        if saved.isEmpty {
+                            Text("Добавь карточку в мой список.").foregroundStyle(.secondary)
+                        }
+                        ForEach(saved) { item in
+                            NavigationLink { detail(item) } label: { row(item) }
+                        }
+                        .onDelete { offsets in
+                            var remaining = saved
+                            remaining.remove(atOffsets: offsets)
+                            savedData = (try? JSONEncoder().encode(remaining)) ?? Data()
+                        }
+                    }
+                    if !history.isEmpty {
+                        Section("История просмотров") {
+                            ForEach(history) { record in
+                                NavigationLink {
+                                    detail(record.item, episode: record.episodeID)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(record.item.title)
+                                        Text(record.episodeLabel ?? "Фильм").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .onDelete { offsets in
+                                var remaining = history
+                                remaining.remove(atOffsets: offsets)
+                                historyData = (try? JSONEncoder().encode(remaining)) ?? Data()
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("Моё")
             }
-            .tabItem { Label("Медиатека", systemImage: "bookmark") }
+            .tabItem { Label("Моё", systemImage: "play.square.stack") }
 
             NavigationStack {
                 Form {
                     Section("Каталоги") {
+                        Toggle("Shikimori · каталог аниме", isOn: $shikimoriEnabled)
+                        Toggle("AniLibria · каталог и видео", isOn: $aniLibriaEnabled)
                         ForEach(feeds, id: \.self) { feed in
                             Text(httpsURL(feed)?.host ?? "Каталог")
                         }
@@ -126,7 +197,7 @@ private struct LibraryScreen: View {
                     }
                     Section("Прямое воспроизведение") {
                         address("HTTPS-видео или magnet", text: $streamInput)
-                        Button("Открыть") { play(streamInput) }
+                        Button("Открыть") { play(MediaLink(title: "Видео", url: streamInput), nil) }
                     }
                 }
                 .navigationTitle("Источники")
@@ -135,7 +206,12 @@ private struct LibraryScreen: View {
         }
         .task(id: refreshID) { await loadCatalog() }
         .fullScreenCover(item: $playback) { playback in
-            StreamPlayer(url: playback.url)
+            StreamPlayer(url: playback.url, startAt: playback.position) { seconds, duration in
+                guard let context = playback.context else { return }
+                let next = WatchRecord.record(in: history, item: context.item, episodeID: context.episodeID,
+                                              episodeLabel: context.episodeLabel, seconds: seconds, duration: duration)
+                historyData = (try? JSONEncoder().encode(next)) ?? Data()
+            }
         }
         .alert("Не удалось открыть источник", isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
@@ -155,7 +231,7 @@ private struct LibraryScreen: View {
 
     private func row(_ item: LibraryItem) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            poster(item, width: 54)
+            LitePoster(address: item.poster).frame(width: 48)
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.headline)
                 Text(item.overview).lineLimit(2).foregroundStyle(.secondary)
@@ -163,25 +239,16 @@ private struct LibraryScreen: View {
         }
     }
 
-    private func detail(_ item: LibraryItem) -> some View {
-        MediaDetailScreen(item: item, endpoints: addonEndpoints, session: Self.session,
-                          isSaved: saved.contains { $0.id == item.id }, toggleSaved: {
+    private func detail(_ item: LibraryItem, episode: String? = nil) -> some View {
+        let current = LibraryItem.merged([item] + remote.filter { $0.id == item.id }).first ?? item
+        return MediaDetailScreen(item: current, endpoints: addonEndpoints, session: Self.session,
+                                 isSaved: saved.contains { $0.id == item.id }, initialEpisode: episode,
+                                 aniLibriaEnabled: aniLibriaEnabled, toggleSaved: {
                 let retained = saved.filter { $0.id != item.id }
                 // Persist metadata, not resolved addon playback URLs/tickets.
                 let next = retained.count == saved.count ? retained + [$0] : retained
                 savedData = (try? JSONEncoder().encode(next)) ?? Data()
         }, play: play)
-    }
-
-    private func poster(_ item: LibraryItem, width: CGFloat) -> some View {
-        AsyncImage(url: item.poster.flatMap(httpsURL)) { image in
-            image.resizable().scaledToFill()
-        } placeholder: {
-            Image(systemName: "film").foregroundStyle(.secondary)
-        }
-        .frame(width: width, height: width * 1.5)
-        .background(.quaternary)
-        .clipShape(.rect(cornerRadius: 6))
     }
 
     @MainActor
@@ -193,8 +260,18 @@ private struct LibraryScreen: View {
         var results: [LibraryItem] = []
         var failures: [String] = []
         do {
-            try await Task.sleep(for: .milliseconds(300))
+            if !search.isEmpty { try await Task.sleep(for: .milliseconds(850)) }
         } catch { return }
+        if wanted.shikimori {
+            do { results += try await ShikimoriCatalog(session: Self.session).load(query: search) }
+            catch { failures.append("Shikimori: \(displayError(error))") }
+        }
+        if wanted.anilibria && !Task.isCancelled {
+            do { results += try await AniLibriaSource(session: Self.session).load(query: search) }
+            catch { failures.append("AniLibria: \(displayError(error))") }
+        }
+        guard !Task.isCancelled, wanted == refreshID else { return }
+        remote = LibraryItem.merged(results)
         if !key.isEmpty {
             do { results += try await TMDBCatalog(session: Self.session, token: key).load(query: search) }
             catch { failures.append("TMDB: \(displayError(error))") }
@@ -229,8 +306,7 @@ private struct LibraryScreen: View {
             }
         }
         guard !Task.isCancelled, wanted == refreshID else { return }
-        var seen = Set<String>()
-        remote = results.filter { seen.insert($0.id).inserted }
+        remote = LibraryItem.merged(results)
         messages = failures
         loading = false
     }
@@ -239,8 +315,12 @@ private struct LibraryScreen: View {
         (error as? MediaLocationError)?.localizedDescription ?? "Не удалось загрузить данные."
     }
 
-    private func play(_ input: String) {
-        do { playback = Playback(url: try PlaybackLocation(input).playableURL) }
+    private func play(_ link: MediaLink, _ context: WatchContext?) {
+        let record = context.flatMap { target in history.first { $0.target == target.target && $0.canResume } }
+        do {
+            playback = Playback(url: try PlaybackLocation(link.url).playableURL,
+                                position: record?.seconds ?? 0, context: context)
+        }
         catch { self.error = error.localizedDescription }
     }
 
@@ -262,6 +342,8 @@ private struct LibraryScreen: View {
         let query: String
         let feeds: [String]
         let addons: [String]
+        let shikimori: Bool
+        let anilibria: Bool
         let reload: UUID
     }
 }
@@ -269,14 +351,21 @@ private struct LibraryScreen: View {
 private struct Playback: Identifiable {
     let id = UUID()
     let url: URL
+    let position: Double
+    let context: WatchContext?
 }
 
 private struct StreamPlayer: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var player: AVPlayer?
     @State private var presentationHeight: Int?
     @State private var didFail = false
+    @State private var initialSeekDone = false
+    @State private var lastSaved = Date.distantPast
     let url: URL
+    let startAt: Double
+    let reportProgress: (Double, Double) -> Void
 
     var body: some View {
         NavigationStack {
@@ -298,18 +387,42 @@ private struct StreamPlayer: View {
             player?.play()
         }
         .onDisappear {
+            captureProgress()
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { captureProgress() }
         }
         .task {
             while !Task.isCancelled {
                 let height = player?.currentItem?.presentationSize.height ?? 0
                 presentationHeight = height.isFinite && (1...8640).contains(height) ? Int(height.rounded()) : nil
                 didFail = player?.currentItem?.status == .failed
+                if let player, let item = player.currentItem, item.status == .readyToPlay, !initialSeekDone {
+                    let duration = item.duration.seconds
+                    if startAt > 0, duration.isFinite, startAt < duration * 0.95 {
+                        await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+                    }
+                    guard !Task.isCancelled else { return }
+                    initialSeekDone = true
+                }
+                if Date().timeIntervalSince(lastSaved) >= 5 {
+                    captureProgress()
+                    lastSaved = .now
+                }
                 do { try await Task.sleep(for: .seconds(1)) }
                 catch { return }
             }
         }
+    }
+
+    private func captureProgress() {
+        guard initialSeekDone, let player, let item = player.currentItem, item.status == .readyToPlay else { return }
+        let seconds = player.currentTime().seconds
+        let duration = item.duration.seconds
+        guard seconds.isFinite, duration.isFinite, duration >= 15, seconds >= 3 else { return }
+        reportProgress(seconds, duration)
     }
 }

@@ -61,6 +61,56 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var sources: [MediaLink] = []
     var trailer: String?
     var stremio: StremioReference?
+    var kind: MediaKind?
+    var anime: Bool?
+    var year: Int?
+    var rating: Double?
+    var episodeCount: Int?
+    var aniLibriaIDs: [Int]?
+
+    static func animeID(mal: Int?, fallback: String) -> String {
+        guard let mal, mal > 0 else { return fallback }
+        return "mal:anime:\(mal)"
+    }
+
+    var metadataOnly: Self {
+        var copy = self
+        copy.sources = []
+        return copy
+    }
+
+    /// Catalog IDs are namespaced; never join variants just because their titles match.
+    static func merged(_ items: [Self]) -> [Self] {
+        var result: [Self] = []
+        var index: [String: Int] = [:]
+        for item in items {
+            guard let i = index[item.id] else {
+                index[item.id] = result.count
+                result.append(item)
+                continue
+            }
+            guard result[i].kind == nil || item.kind == nil || result[i].kind == item.kind else { continue }
+            if result[i].overview.isEmpty { result[i].overview = item.overview }
+            result[i].kind = result[i].kind ?? item.kind
+            result[i].anime = result[i].anime ?? item.anime
+            result[i].poster = result[i].poster ?? item.poster
+            result[i].trailer = result[i].trailer ?? item.trailer
+            result[i].year = result[i].year ?? item.year
+            result[i].rating = result[i].rating ?? item.rating
+            result[i].episodeCount = result[i].episodeCount ?? item.episodeCount
+            result[i].stremio = result[i].stremio ?? item.stremio
+            let releases = (result[i].aniLibriaIDs ?? []) + (item.aniLibriaIDs ?? [])
+            var seen = Set<Int>()
+            if !releases.isEmpty { result[i].aniLibriaIDs = releases.filter { seen.insert($0).inserted } }
+            var links = Set(result[i].sources)
+            result[i].sources += item.sources.filter { links.insert($0).inserted }
+        }
+        return result
+    }
+}
+
+enum MediaKind: String, Codable {
+    case movie, series, special
 }
 
 struct MediaLink: Codable, Hashable {
@@ -74,8 +124,13 @@ struct MediaLink: Codable, Hashable {
 
 func boundedHTTPSData(session: URLSession, url: URL, limit: Int = 2 * 1024 * 1024,
                       delegate: URLSessionTaskDelegate? = nil) async throws -> Data {
-    guard httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
-    let (bytes, response) = try await session.bytes(from: url, delegate: delegate)
+    try await boundedHTTPSData(session: session, request: URLRequest(url: url), limit: limit, delegate: delegate)
+}
+
+func boundedHTTPSData(session: URLSession, request: URLRequest, limit: Int = 2 * 1024 * 1024,
+                      delegate: URLSessionTaskDelegate? = nil) async throws -> Data {
+    guard let url = request.url, httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
+    let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let http = response as? HTTPURLResponse, let final = http.url,
           httpsURL(final.absoluteString) != nil else { throw MediaLocationError.invalidURL }
     guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
@@ -108,6 +163,8 @@ struct MediaFeed {
             let poster: String?
             let sources: [MediaLink]?
             let trailer: String?
+            let kind: MediaKind?
+            let year: Int?
         }
         let envelope = try JSONDecoder().decode(Envelope.self, from: data)
         guard envelope.version == 1, envelope.items.count <= 5000 else { throw MediaLocationError.invalidCatalog }
@@ -119,8 +176,9 @@ struct MediaFeed {
             }
             return LibraryItem(id: "\(origin.absoluteString)#\(row.id)", title: row.title,
                                overview: row.overview ?? "", poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
-                                sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil },
-                                trailer: row.trailer.flatMap { httpsURL($0)?.absoluteString })
+                               sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil },
+                               trailer: row.trailer.flatMap { httpsURL($0)?.absoluteString },
+                               kind: row.kind, year: row.year)
         }
     }
 }
@@ -150,6 +208,9 @@ struct TMDBCatalog {
             let name: String?
             let overview: String?
             let poster_path: String?
+            let release_date: String?
+            let first_air_date: String?
+            let vote_average: Double?
         }
         struct Response: Decodable { let results: [Result] }
         return try JSONDecoder().decode(Response.self, from: data).results.compactMap {
@@ -159,7 +220,10 @@ struct TMDBCatalog {
                     ? nil : "https://image.tmdb.org/t/p/w342\(path)"
             }
             return LibraryItem(id: "tmdb:\($0.media_type):\($0.id)", title: title,
-                               overview: $0.overview ?? "", poster: poster)
+                               overview: $0.overview ?? "", poster: poster,
+                               kind: $0.media_type == "movie" ? .movie : .series,
+                               year: ($0.release_date ?? $0.first_air_date).flatMap { Int($0.prefix(4)) },
+                               rating: $0.vote_average)
         }
     }
 }

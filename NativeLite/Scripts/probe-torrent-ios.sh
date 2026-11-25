@@ -1,0 +1,39 @@
+#!/bin/bash
+# Compile and link a device-only libtorrent probe. Does not build or modify the app.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test "$(uname -s)" = Darwin
+source_sha=87b77c039e98200e0e7625ddc5bdc55b44c7f2c1
+boost_sha=46d9d2c06637b219270877c9e16155cbd015b6dc84349af064c088e9b5b12f7b
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+git init -q "$work/libtorrent"
+git -C "$work/libtorrent" remote add origin https://github.com/arvidn/libtorrent.git
+git -C "$work/libtorrent" fetch --depth 1 origin "$source_sha"
+git -C "$work/libtorrent" checkout --detach FETCH_HEAD
+test "$(git -C "$work/libtorrent" rev-parse HEAD)" = "$source_sha"
+git -C "$work/libtorrent" submodule update --init --depth 1 deps/try_signal
+
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --max-time 180 https://archives.boost.io/release/1.88.0/source/boost_1_88_0.tar.bz2 -o "$work/boost.tar.bz2"
+printf '%s  %s\n' "$boost_sha" "$work/boost.tar.bz2" | shasum -a 256 -c
+tar -xjf "$work/boost.tar.bz2" -C "$work" boost_1_88_0/boost
+
+# No host TLS libraries: this pass tests device compilation/linking only.
+# TLS trackers, real peer transfer, storage and AVPlayer are separate gates.
+cmake -S TorrentProbe -B "$work/device" \
+    -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_DEFAULT_CMP0167=OLD \
+    -DLIBTORRENT_SOURCE="$work/libtorrent" -DBUILD_SHARED_LIBS=OFF \
+    -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON -DBOOST_INCLUDEDIR="$work/boost_1_88_0" \
+    -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON -DCMAKE_DISABLE_FIND_PACKAGE_GnuTLS=ON \
+    -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON -Dwebtorrent=OFF -Di2p=OFF -Dlogging=OFF
+cmake --build "$work/device" --target native-lite-torrent-probe --parallel 3
+
+binary="$work/device/native-lite-torrent-probe"
+test "$(lipo -archs "$binary")" = arm64
+xcrun vtool -show-build "$binary" | awk '$1 == "platform" && $2 == "IOS" { found = 1 } END { exit !found }'
+file "$binary"
+printf 'Linked pinned libtorrent %s for iOS arm64 (compile/link only).\n' "$source_sha"

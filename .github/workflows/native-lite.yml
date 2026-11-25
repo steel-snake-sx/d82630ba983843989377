@@ -46,6 +46,9 @@ jobs:
             )
           fi
           xcodebuild test "${args[@]}"
+      - name: Link the isolated libtorrent iOS arm64 probe
+        if: startsWith(github.ref, 'refs/tags/native-lite-tests-p2p-')
+        run: bash Scripts/probe-torrent-ios.sh
       - name: Build and verify the unsigned XS preview IPA
         if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
         run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER"

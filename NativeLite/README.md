@@ -4,8 +4,10 @@ Separate iOS 18 app (`com.steelsnake.ilampa.lite`). No dependency on the old
 Lampa WebKit runtime, plugin managers, bundled JavaScript or the 2.3.0 app
 container. The old target remains unchanged.
 
-The first slice is a native catalog/search, locally saved cards and a player
-for user-supplied HTTPS media. Sources do not execute downloaded code.
+Lite has a native poster grid, category filters, search and a **Моё** tab
+with bookmarks, history and continue watching. Resume uses the exact selected
+episode ID when reopening the card and choosing a source, not a saved CDN
+ticket. Sources do not execute downloaded code.
 
 - Add a compatible HTTPS Stremio `manifest.json` (or `stremio://` form) for
   catalog, metadata, and direct HTTPS streams. Only declared resources are
@@ -19,6 +21,10 @@ for user-supplied HTTPS media. Sources do not execute downloaded code.
 - TMDB is metadata only; the read token lives in memory for the session. JSON
   feeds can attach sources and an optional HTTPS `trailer`. Direct trailer
   video opens in the player; supported webpage links open externally.
+- Shikimori adds anime metadata and available promo videos. AniLibria adds
+  releases, episodes and HTTPS HLS variants when the API provides them; a
+  match joins Shikimori and AniLibria only by the same declared MAL ID. Both
+  connectors can be disabled in **Источники**.
 - Source titles and catalog quality labels are **declared**. The explicit
   HLS check shows the maximum resolution listed by the master playlist;
   AVPlayer uses the master unchanged (preserving adaptation and its rendition
@@ -41,6 +47,10 @@ for user-supplied HTTPS media. Sources do not execute downloaded code.
   [stale libtorrent-ios binary wrapper](https://github.com/chublix/libtorrent-ios)
   as release evidence. First prove arm64 iOS builds, file selection, sequential
   read/seek and cancellation on an authorized fixture on XS, no TorrServer.
+  `bash Scripts/probe-torrent-ios.sh` (macOS with Xcode and CMake) builds
+  only a device link probe; the `native-lite-tests-p2p-*` tag opts into
+  the same probe in CI. It excludes TLS trackers, does not generate an
+  IPA and does not establish that a torrent can play on a phone.
   Bound storage, peer/network use and foreground lifetime; verify licensing and
   distribution constraints before bundling.
 - **Sources:** provide a native boundary for catalog/search and playback

@@ -43,4 +43,20 @@ final class MediaSourcesTests: XCTestCase {
         XCTAssertEqual(cards.first?.poster, "https://image.tmdb.org/t/p/w342/film.jpg")
         XCTAssertTrue(cards.allSatisfy { $0.sources.isEmpty })
     }
+
+    func testWatchHistoryStoresEpisodeProgressWithoutPlaybackURLs() throws {
+        let item = LibraryItem(id: "title", title: "Example",
+                               sources: [MediaLink(title: "Source", url: "https://media.example/file.mp4?token=mock")])
+        let first = WatchRecord.record(in: [], item: item, episodeID: "ep1", episodeLabel: "One",
+                                       seconds: 24, duration: 120)
+        let both = WatchRecord.record(in: first, item: item, episodeID: "ep2", episodeLabel: "Two",
+                                      seconds: 54, duration: 120)
+        let finished = WatchRecord.record(in: both, item: item, episodeID: "ep1", episodeLabel: "One",
+                                          seconds: 120, duration: 120)
+        XCTAssertEqual(finished.map(\.episodeID), ["ep1", "ep2"])
+        XCTAssertEqual(finished.filter(\.canResume).map(\.episodeID), ["ep2"])
+        let data = try JSONEncoder().encode(finished)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("token=mock"))
+        XCTAssertEqual(try JSONDecoder().decode([WatchRecord].self, from: data).last?.seconds, 54)
+    }
 }
