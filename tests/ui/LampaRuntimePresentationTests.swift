@@ -51,7 +51,7 @@ final class LampaRuntimePresentationTests: XCTestCase {
 
         let lampa = app.tabBars.buttons["Lampa"]
         XCTAssertTrue(lampa.waitForExistence(timeout: 15))
-        let source = app.staticTexts["Apple Test Stream (BipBop 1080p)"]
+        let source = app.webViews.firstMatch.buttons["Apple Test Stream (BipBop 1080p)"]
         XCTAssertTrue(source.waitForExistence(timeout: 65),
             "A real plugin component must create source choices in the visible Lampa DOM")
         if !source.isHittable {
@@ -60,8 +60,10 @@ final class LampaRuntimePresentationTests: XCTestCase {
         XCTAssertTrue(source.isHittable, "The plugin stream must be tappable in WebKit")
         source.tap()
         let player = app.buttons["playerSettingsButton"]
-        XCTAssertTrue(player.waitForExistence(timeout: 20),
-            "A real trusted plugin row tap must reach AVPlayer, not stop at Component.add")
+        let didOpen = player.waitForExistence(timeout: 20)
+        let stage = app.staticTexts["pluginUITestStage"]
+        let knownStage = !didOpen && stage.exists ? stage.label : "not available"
+        XCTAssertTrue(didOpen, "A real trusted plugin button must reach the native player. Last stage: \(knownStage)")
     }
 
     func testPluginEpisodeQueueContinuesFromDirectToDeferredStream() {
@@ -70,7 +72,7 @@ final class LampaRuntimePresentationTests: XCTestCase {
         app.launchArguments = ["--uitesting", "--test-real-plugin-selection", "--test-real-plugin-episodes"]
         app.launch()
         XCTContext.runActivity(named: "Open test source via trusted WKWebView tap") { _ in
-            let source = app.staticTexts["Apple Test Stream (BipBop 1080p)"]
+            let source = app.webViews.firstMatch.buttons["Apple Test Stream (BipBop 1080p)"]
             XCTAssertTrue(source.waitForExistence(timeout: 65))
             if !source.isHittable { app.webViews.firstMatch.swipeUp() }
             XCTAssertTrue(source.isHittable)

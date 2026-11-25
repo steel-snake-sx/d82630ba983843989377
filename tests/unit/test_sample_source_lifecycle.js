@@ -21,6 +21,7 @@ function surface() {
 }
 vm.runInNewContext(fs.readFileSync('iLampa/Resources/plugins/sample_source_plugin.js', 'utf8'), {
     console,
+    window: {},
     $: node,
     setTimeout,
     Lampa: {
@@ -37,6 +38,7 @@ const root = component.render();
 assert.equal(component.render(), root, 'Activity must mount the same root');
 const rows = root.children[0].children[0].children;
 assert.equal(rows.length, 3);
+assert.match(rows[0].html, /^<button type="button" class="online selector" aria-label="/);
 assert.match(rows[0].html, /Apple Test Stream \(BipBop 1080p\)/);
 assert.equal(played, undefined, 'Construction must not auto-play');
 rows[0].handlers['click hover:enter']();

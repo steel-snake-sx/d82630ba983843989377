@@ -80,6 +80,11 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
     private var headlessSelectionRequestId: UUID?
 
     var onPlayRequest: ((PlayPayload) -> Void)? = nil
+    #if DEBUG
+    @Published private(set) var pluginUITestStage = "Awaiting fixture row activation"
+    let tracesPluginUITest = ProcessInfo.processInfo.arguments.contains("--uitesting")
+        && ProcessInfo.processInfo.arguments.contains("--test-real-plugin-selection")
+    #endif
     var onPlaylistUpdate: ((String, [PlaylistItem]) -> Void)? = nil
 
     var currentGeneration: Int {
@@ -1085,6 +1090,12 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
         if message.name == "lampaLog", let dict = message.body as? [String: Any] {
             let level = dict["level"] as? String ?? "info"
             let msg = dict["message"] as? String ?? ""
+            #if DEBUG
+            if tracesPluginUITest, msg == "[PluginE2E] fixture row activated",
+               pluginUITestStage == "Awaiting fixture row activation" {
+                pluginUITestStage = "Fixture row callback"
+            }
+            #endif
             let diagLevel: DiagnosticLogEntry.LogLevel = (level == "error") ? .error : ((level == "warn") ? .warning : .info)
             DiagnosticsLogManager.shared.log(category: "[LampaJS]", message: msg, level: diagLevel)
             return
@@ -1123,6 +1134,11 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
                                       createdAt: Date(), season: envelope["season"] as? Int,
                                       episode: envelope["episode"] as? Int, audio: envelope["audio"] as? String),
                                 isVisible: currentAttachmentMode == .attachedVisible)
+            #if DEBUG
+            if tracesPluginUITest, pluginID == "sample_source" {
+                pluginUITestStage = "Selection received (visible: \(currentAttachmentMode == .attachedVisible))"
+            }
+            #endif
             return
         }
 
@@ -1146,6 +1162,9 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
                 var payload = try JSONDecoder().decode(PlayPayload.self, from: jsonData)
                 guard isAppReady,
                       let selection = playbackGate.consumeSelection(payload, generation: lifecycle.generation, isVisible: currentAttachmentMode == .attachedVisible) else {
+                    #if DEBUG
+                    if tracesPluginUITest, payload.pluginId == "sample_source" { pluginUITestStage = "Native gate rejected handoff" }
+                    #endif
                     DiagnosticsLogManager.shared.log(category: "[BridgeHandoff]", message: "Rejected unsolicited, stale or mismatched playback", level: .warning)
                     return
                 }
@@ -1197,6 +1216,11 @@ struct DiscoveredLampaSource: Identifiable, Equatable {
                     // lampaSelection + PlaybackSelectionGate. It must reach the
                     // native player instead of being stored as diagnostic data.
                     self.authorizedPlaybackContext = nil
+                    #if DEBUG
+                    if tracesPluginUITest, payload.pluginId == "sample_source" {
+                        pluginUITestStage = "Handoff accepted (handler: \(onPlayRequest != nil))"
+                    }
+                    #endif
                     self.onPlayRequest?(payload)
                 } else if let authContext = authorizedPlaybackContext,
                    authContext.matches(canonicalId: payload.canonicalId, season: payload.season, episode: payload.episode) {

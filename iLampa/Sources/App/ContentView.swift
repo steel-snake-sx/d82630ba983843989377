@@ -337,7 +337,7 @@ struct ContentView: View {
           if (!window.Lampa || !Lampa.Component.get('sample_source')) return false;
           Lampa.Activity.push({
             url:'', component:'sample_source', title:'iLampa Plugin E2E',
-            source:'tmdb', mediaType:'\(mediaType)', ilampaFixtureEpisodes: \(series),
+            source:'tmdb', mediaType:'\(mediaType)', ilampaFixtureEpisodes: \(series), ilampaUITestFixture: true,
             movie:{ id:550, title:'iLampa Plugin E2E', original_title:'iLampa Plugin E2E',
                     source:'tmdb', media_type:'\(mediaType)' }
           });
@@ -440,10 +440,10 @@ struct ContentView: View {
         playerActionsVisible = true
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
-        // This fixture tests the real episode controls and WebKit callback, not
-        // the separate auto-hide gesture contract. XCUI snapshots alone can
+        // These fixtures test the native handoff and episode controls, not the
+        // separate auto-hide gesture contract. XCUI snapshots alone can
         // consume the full 3-second production window on a CI simulator.
-        if arguments.contains("--uitesting") && arguments.contains("--test-real-plugin-episodes") {
+        if arguments.contains("--uitesting") && arguments.contains("--test-real-plugin-selection") {
             hidePlayerActionsTask = nil
             return
         }
@@ -904,13 +904,21 @@ private struct LampaRuntimeTabView: View {
         }
         .overlay(alignment: .topTrailing) {
             if ProcessInfo.processInfo.arguments.contains("--uitesting") {
-                Text(host.lastLifecycleMessage)
-                    .font(.caption2)
-                    .foregroundStyle(.white)
-                    .padding(4)
-                    .background(Color.black.opacity(0.75))
-                    .accessibilityIdentifier("lampaTabRuntimeState")
-                    .allowsHitTesting(false)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(host.lastLifecycleMessage)
+                        .accessibilityIdentifier("lampaTabRuntimeState")
+                    #if DEBUG
+                    if host.tracesPluginUITest {
+                        Text(host.pluginUITestStage)
+                            .accessibilityIdentifier("pluginUITestStage")
+                    }
+                    #endif
+                }
+                .font(.caption2)
+                .foregroundStyle(.white)
+                .padding(4)
+                .background(Color.black.opacity(0.75))
+                .allowsHitTesting(false)
             }
         }
         .onAppear { host.setAttachmentMode(.attachedVisible) }

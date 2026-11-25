@@ -111,3 +111,11 @@ Open `REPORT.md` under `%LOCALAPPDATA%\iLampa\SimulatorReports`. If the simulato
 never starts, the receiver saves the run status and available failure log.
 The public CI uses test fixtures only, never the owner's phone, credentials,
 logs, or accounts. Do not add a personal-device dump to this workflow.
+
+[Run 45653148055](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45653148055)
+at `6141081` delivered the report to Windows from iPhone 16e / iOS 18.6.
+255 runtime tests and 29 of 30 UI tests passed; the new catalog, mock account
+and theme fixtures passed. The episode queue passed. The movie test sent a tap
+but the failure recording and hierarchy still showed the source screen, not
+AVPlayer. The follow-up targets a semantic source button (not nested text) and
+reports the last bridge stage on failure. Neither run constitutes IPTV support.

@@ -69,15 +69,18 @@
 
             authorizedStreams.forEach(function (item, index) {
                 var domItem = $(
-                    '<div class="online selector" data-index="' + index + '" style="padding: 12px; margin: 6px 0; background: rgba(255,255,255,0.08); border-radius: 8px; cursor: pointer;">' +
-                        '<div class="online__body">' +
-                            '<div class="online__title" style="font-weight: bold; font-size: 15px; color: #fff;">' + item.title + '</div>' +
-                            '<div class="online__quality" style="font-size: 12px; color: #aaa; margin-top: 4px;">S' + item.season + 'E' + item.episode + ' • ' + item.quality + ' • ' + item.voice + '</div>' +
-                        '</div>' +
-                    '</div>'
+                    '<button type="button" class="online selector" aria-label="' + item.title + '" data-index="' + index + '" style="display:block; width:100%; text-align:left; border:0; padding: 12px; margin: 6px 0; background: rgba(255,255,255,0.08); border-radius: 8px; cursor: pointer;">' +
+                        '<span class="online__body" style="display:block">' +
+                            '<span class="online__title" style="display:block; font-weight: bold; font-size: 15px; color: #fff;">' + item.title + '</span>' +
+                            '<span class="online__quality" style="display:block; font-size: 12px; color: #aaa; margin-top: 4px;">S' + item.season + 'E' + item.episode + ' • ' + item.quality + ' • ' + item.voice + '</span>' +
+                        '</span>' +
+                    '</button>'
                 );
 
                 domItem.on('click hover:enter', function () {
+                    if (window.LampaNativeBridge && object.ilampaUITestFixture) {
+                        window.LampaNativeBridge.log('info', '[PluginE2E] fixture row activated');
+                    }
                     var playlist = authorizedStreams.map(function (s) {
                         return {
                             title: s.title,
