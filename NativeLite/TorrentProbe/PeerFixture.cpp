@@ -70,7 +70,9 @@ void exercise(fs::path const &root)
     lt::create_torrent creation({{"sample/00-not-video.txt", prefix_size},
                                  {"sample/01-selected.mp4", video_size},
                                  {"sample/02-other.mov", piece}}, piece, lt::create_torrent::v1_only);
-    creation.set_priv(true);
+    // Network isolation is enforced by loopback binding and disabled discovery.
+    // The private protocol flag is different: upstream disables ut_metadata for
+    // a known private torrent, so a magnet cannot get its metainfo from this seeder.
     lt::error_code error;
     lt::set_piece_hashes(creation, seed_path.string(), error);
     expect(!error, "hash fixture data");
@@ -98,7 +100,7 @@ void exercise(fs::path const &root)
     local.upload_limit = 192 * 1024;
     seeder.set_peer_class(lt::session::local_peer_class_id, local);
     auto const seeded = seeder.add_torrent(std::move(params), error);
-    expect(!error && seeded.is_valid(), "start private loopback seeder");
+    expect(!error && seeded.is_valid(), "start isolated loopback seeder");
     auto port = seeder.listen_port();
     for (int i = 0; port == 0 && i < 60; ++i) {
         std::this_thread::sleep_for(50ms);
@@ -107,7 +109,7 @@ void exercise(fs::path const &root)
     expect(port != 0, "seeder loopback port");
 
     Session client(lite_torrent_magnet(magnet.c_str(), download_path.c_str()), lite_torrent_close);
-    expect(bool(client), "open private fixture magnet");
+    expect(bool(client), "open isolated fixture magnet");
     expect(lite_torrent_fixture_connect(client.get(), port) == 0, "connect to local peer");
     auto const deadline = std::chrono::steady_clock::now() + 25s;
     int files = 0;
