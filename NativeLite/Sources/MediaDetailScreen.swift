@@ -230,8 +230,12 @@ private struct StreamRow: View {
             if link.opensExternally == true, let url = httpsURL(link.url) {
                 Link("\(link.title) · открыть плеер ↗", destination: url)
             } else if case .torrent? = try? PlaybackLocation(link.url) {
+                #if NATIVE_TORRENT
+                Button { play(link) } label: { Label(link.title, systemImage: "arrow.down.circle") }
+                #else
                 Text(link.title).foregroundStyle(.secondary)
                 Text("Торрент-движок ещё не подключён.").font(.caption)
+                #endif
             } else {
                 Button(link.title) { play(link) }
             }

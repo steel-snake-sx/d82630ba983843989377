@@ -3,6 +3,7 @@
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/session.hpp>
 #include <libtorrent/settings_pack.hpp>
+#include <utility>
 
 // A real link against the device slice. Not run by the build probe.
 int main()

@@ -5,5 +5,7 @@ if(NOT APPLE OR NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" OR NOT CMAKE_OSX_ARCHITECTU
 endif()
 
 add_subdirectory("${LIBTORRENT_SOURCE}" libtorrent)
-add_executable(native-lite-torrent-probe main.cpp LocalTorrent.cpp)
-target_link_libraries(native-lite-torrent-probe PRIVATE torrent-rasterbar)
+add_library(lite-torrent-bridge STATIC LocalTorrent.cpp)
+target_link_libraries(lite-torrent-bridge PUBLIC torrent-rasterbar)
+add_executable(native-lite-torrent-probe main.cpp)
+target_link_libraries(native-lite-torrent-probe PRIVATE lite-torrent-bridge)

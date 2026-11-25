@@ -1,8 +1,9 @@
 #!/bin/bash
-# Compile and link a device-only libtorrent probe. Does not build or modify the app.
+# Compile and link the device probe; --with-app also compiles Lite without an IPA.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test "$(uname -s)" = Darwin
+[[ $# == 0 || ( $# == 1 && "$1" == --with-app ) ]] || { echo 'Use --with-app or no arguments' >&2; exit 1; }
 source_sha=87b77c039e98200e0e7625ddc5bdc55b44c7f2c1
 boost_sha=46d9d2c06637b219270877c9e16155cbd015b6dc84349af064c088e9b5b12f7b
 work=$(mktemp -d)
@@ -33,8 +34,21 @@ cmake -S TorrentProbe -B "$work/device" \
     -DCMAKE_DISABLE_FIND_PACKAGE_LibGcrypt=ON -Dwebtorrent=OFF -Di2p=OFF -Dlogging=OFF
 cmake --build "$work/device" --target native-lite-torrent-probe --parallel 3
 
-binary="$work/device/native-lite-torrent-probe"
+binary="$work/device/native-lite-torrent-probe.app/native-lite-torrent-probe"
+if [[ ! -f "$binary" ]]; then binary="$work/device/native-lite-torrent-probe"; fi
 test "$(lipo -archs "$binary")" = arm64
 xcrun vtool -show-build "$binary" | awk '$1 == "platform" && $2 == "IOS" { found = 1 } END { exit !found }'
 file "$binary"
 printf 'Linked pinned libtorrent %s for iOS arm64 (compile/link only).\n' "$source_sha"
+
+if [[ "${1:-}" == --with-app ]]; then
+    xcodegen generate
+    xcrun libtool -static -o "$work/libNativeLiteTorrent.a" \
+        "$work/device/liblite-torrent-bridge.a" "$work/device/libtorrent/libtorrent-rasterbar.a"
+    xcodebuild build -project NativeLite.xcodeproj -scheme NativeLite \
+        -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$work/DerivedData" \
+        ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+        "SWIFT_OBJC_BRIDGING_HEADER=$PWD/TorrentProbe/LocalTorrent.h" \
+        'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) NATIVE_TORRENT' \
+        "OTHER_LDFLAGS=\$(inherited) -lc++ -framework CoreFoundation -framework SystemConfiguration \"$work/libNativeLiteTorrent.a\""
+fi

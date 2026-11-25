@@ -27,6 +27,10 @@ private struct LibraryScreen: View {
     @State private var reload = UUID()
     @State private var playback: Playback?
     @State private var error: String?
+    #if NATIVE_TORRENT
+    @State private var torrentRequest: TorrentRequest?
+    @State private var queuedTorrentPlayback: Playback?
+    #endif
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -205,8 +209,19 @@ private struct LibraryScreen: View {
             .tabItem { Label("Источники", systemImage: "link") }
         }
         .task(id: refreshID) { await loadCatalog() }
+        #if NATIVE_TORRENT
+        .sheet(item: $torrentRequest, onDismiss: {
+            playback = queuedTorrentPlayback
+            queuedTorrentPlayback = nil
+        }) { request in
+            TorrentPicker(url: request.url, preferredIndex: request.index, session: Self.session) { asset, loader in
+                queuedTorrentPlayback = Playback(url: asset.url, position: request.position,
+                                                 context: request.context, asset: asset, stop: loader.close)
+            }
+        }
+        #endif
         .fullScreenCover(item: $playback) { playback in
-            StreamPlayer(url: playback.url, startAt: playback.position) { seconds, duration in
+            StreamPlayer(playback: playback) { seconds, duration in
                 guard let context = playback.context else { return }
                 let next = WatchRecord.record(in: history, item: context.item, episodeID: context.episodeID,
                                               episodeLabel: context.episodeLabel, seconds: seconds, duration: duration)
@@ -318,8 +333,18 @@ private struct LibraryScreen: View {
     private func play(_ link: MediaLink, _ context: WatchContext?) {
         let record = context.flatMap { target in history.first { $0.target == target.target && $0.canResume } }
         do {
-            playback = Playback(url: try PlaybackLocation(link.url).playableURL,
-                                position: record?.seconds ?? 0, context: context)
+            switch try PlaybackLocation(link.url) {
+            case .stream(let url):
+                playback = Playback(url: url, position: record?.seconds ?? 0, context: context)
+            case .torrent(let url):
+                #if NATIVE_TORRENT
+                torrentRequest = TorrentRequest(url: url, index: link.torrentFileIndex,
+                                                position: record?.seconds ?? 0, context: context)
+                #else
+                _ = url
+                throw MediaLocationError.torrentNeedsEngine
+                #endif
+            }
         }
         catch { self.error = error.localizedDescription }
     }
@@ -353,7 +378,19 @@ private struct Playback: Identifiable {
     let url: URL
     let position: Double
     let context: WatchContext?
+    var asset: AVURLAsset? = nil
+    var stop: (() -> Void)? = nil
 }
+
+#if NATIVE_TORRENT
+private struct TorrentRequest: Identifiable {
+    let id = UUID()
+    let url: URL
+    let index: Int?
+    let position: Double
+    let context: WatchContext?
+}
+#endif
 
 private struct StreamPlayer: View {
     @Environment(\.dismiss) private var dismiss
@@ -363,8 +400,7 @@ private struct StreamPlayer: View {
     @State private var didFail = false
     @State private var initialSeekDone = false
     @State private var lastSaved = Date.distantPast
-    let url: URL
-    let startAt: Double
+    let playback: Playback
     let reportProgress: (Double, Double) -> Void
 
     var body: some View {
@@ -383,7 +419,11 @@ private struct StreamPlayer: View {
                 }
         }
         .onAppear {
-            player = AVPlayer(url: url)
+            if let asset = playback.asset {
+                player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+            } else {
+                player = AVPlayer(url: playback.url)
+            }
             player?.play()
         }
         .onDisappear {
@@ -391,9 +431,14 @@ private struct StreamPlayer: View {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
+            playback.stop?()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { captureProgress() }
+            if phase == .background, let stop = playback.stop {
+                stop()
+                dismiss()
+            }
         }
         .task {
             while !Task.isCancelled {
@@ -402,8 +447,8 @@ private struct StreamPlayer: View {
                 didFail = player?.currentItem?.status == .failed
                 if let player, let item = player.currentItem, item.status == .readyToPlay, !initialSeekDone {
                     let duration = item.duration.seconds
-                    if startAt > 0, duration.isFinite, startAt < duration * 0.95 {
-                        await player.seek(to: CMTime(seconds: startAt, preferredTimescale: 600))
+                    if playback.position > 0, duration.isFinite, playback.position < duration * 0.95 {
+                        await player.seek(to: CMTime(seconds: playback.position, preferredTimescale: 600))
                     }
                     guard !Task.isCancelled else { return }
                     initialSeekDone = true

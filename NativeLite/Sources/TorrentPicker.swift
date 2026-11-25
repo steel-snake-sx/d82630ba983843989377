@@ -1,0 +1,96 @@
+#if NATIVE_TORRENT
+import AVFoundation
+import SwiftUI
+
+struct TorrentPicker: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var engine: TorrentResourceLoader?
+    @State private var files: [TorrentResourceLoader.File] = []
+    @State private var selecting: Int32?
+    @State private var problem: String?
+    @State private var handedOff = false
+
+    let url: URL
+    let preferredIndex: Int?
+    let session: URLSession
+    let start: (AVURLAsset, TorrentResourceLoader) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let problem {
+                    Text(problem).foregroundStyle(.secondary)
+                } else if files.isEmpty {
+                    ProgressView("Получаю список файлов от пиров…")
+                }
+                ForEach(files) { file in
+                    Button {
+                        selecting = file.id
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(file.name)
+                            Text(file.bytes.formatted(.byteCount(style: .file)))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(selecting != nil || problem != nil)
+                }
+            }
+            .navigationTitle("Файлы раздачи")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Отмена", action: { dismiss() }) }
+            }
+        }
+        .task {
+            do {
+                let loader = try await TorrentResourceLoader.open(url, session: session)
+                guard !Task.isCancelled else { loader.close(); return }
+                engine = loader
+                let choices = try await loader.files()
+                try Task.checkCancellation()
+                // A Stremio fileIdx is a real file index, including files the
+                // player cannot open. Never silently play another episode.
+                if let preferredIndex {
+                    guard let choice = choices.first(where: { Int($0.id) == preferredIndex }) else {
+                        throw TorrentResourceLoader.Failure.unsupported
+                    }
+                    files = [choice]
+                    selecting = choice.id
+                } else {
+                    guard !choices.isEmpty else { throw TorrentResourceLoader.Failure.unsupported }
+                    files = choices
+                }
+            } catch {
+                engine?.close()
+                if !Task.isCancelled { problem = torrentMessage(error) }
+            }
+        }
+        .task(id: selecting) {
+            guard let id = selecting, let file = files.first(where: { $0.id == id }), let engine else { return }
+            do {
+                let asset = try await engine.makeAsset(for: file)
+                try Task.checkCancellation()
+                handedOff = true
+                start(asset, engine)
+                dismiss()
+            } catch {
+                engine.close()
+                if !Task.isCancelled { problem = torrentMessage(error) }
+            }
+        }
+        .onDisappear { if !handedOff { engine?.close() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background, !handedOff {
+                engine?.close()
+                dismiss()
+            }
+        }
+    }
+
+    private func torrentMessage(_ error: Error) -> String {
+        (error as? TorrentResourceLoader.Failure)?.localizedDescription ?? "Не удалось открыть раздачу."
+    }
+}
+#endif

@@ -59,4 +59,17 @@ final class MediaSourcesTests: XCTestCase {
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("token=mock"))
         XCTAssertEqual(try JSONDecoder().decode([WatchRecord].self, from: data).last?.seconds, 54)
     }
+
+    func testTorrentResourceRangeUsesCurrentOffsetAndClampsEOF() throws {
+        let range = try XCTUnwrap(TorrentByteRange(requestedOffset: 40, currentOffset: 49, requestedLength: 20,
+                                                   toEnd: false, fileSize: 55))
+        XCTAssertEqual(range.lower, 49)
+        XCTAssertEqual(range.upper, 55)
+        XCTAssertEqual(range.count, 6)
+        XCTAssertNil(TorrentByteRange(requestedOffset: Int64.max - 1, currentOffset: 0, requestedLength: 3,
+                                      toEnd: false, fileSize: .max))
+        XCTAssertNil(TorrentByteRange(requestedOffset: 5, currentOffset: 9, requestedLength: 1, toEnd: false, fileSize: 20))
+        XCTAssertEqual(TorrentByteRange(requestedOffset: 20, currentOffset: 0, requestedLength: 0,
+                                        toEnd: true, fileSize: 20)?.count, 0)
+    }
 }
