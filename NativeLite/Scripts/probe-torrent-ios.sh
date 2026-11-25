@@ -1,11 +1,14 @@
 #!/bin/bash
-# Compile the device probe, or run a private peer fixture on the host Mac.
+# Compile the device probe and optionally prepare app inputs, or run a private host fixture.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-test "$(uname -s)" = Darwin
 mode=${1:-}
-[[ $# == 0 || ( $# == 1 && ( "$mode" == --with-app || "$mode" == --peer-fixture ) ) ]] \
-    || { echo 'Use --with-app, --peer-fixture, or no arguments' >&2; exit 1; }
+case "$#:$mode" in
+    0:|1:--with-app|1:--peer-fixture) ;;
+    2:--prepare-app) [[ -n "$2" ]] || { echo 'Expected an output directory' >&2; exit 1; } ;;
+    *) echo 'Use --with-app, --peer-fixture, --prepare-app DIR, or no arguments' >&2; exit 1 ;;
+esac
+test "$(uname -s)" = Darwin
 source_sha=87b77c039e98200e0e7625ddc5bdc55b44c7f2c1
 boost_sha=46d9d2c06637b219270877c9e16155cbd015b6dc84349af064c088e9b5b12f7b
 work=$(mktemp -d)
@@ -51,10 +54,32 @@ xcrun vtool -show-build "$binary" | awk '$1 == "platform" && $2 == "IOS" { found
 file "$binary"
 printf 'Linked pinned libtorrent %s for iOS arm64 (compile/link only).\n' "$source_sha"
 
-if [[ "$mode" == --with-app ]]; then
-    xcodegen generate
-    xcrun libtool -static -o "$work/libNativeLiteTorrent.a" \
+if [[ "$mode" == --with-app || "$mode" == --prepare-app ]]; then
+    app_inputs="$work"
+    if [[ "$mode" == --prepare-app ]]; then app_inputs="$2"; fi
+    mkdir -p "$app_inputs"
+    xcrun libtool -static -o "$app_inputs/libNativeLiteTorrent.a" \
         "$work/device/liblite-torrent-bridge.a" "$work/device/libtorrent/libtorrent-rasterbar.a"
+fi
+
+if [[ "$mode" == --prepare-app ]]; then
+    notices="$app_inputs/ThirdPartyNotices"
+    mkdir -p "$notices"
+    git -C "$work/libtorrent" show HEAD:COPYING > "$notices/libtorrent-COPYING.txt"
+    git -C "$work/libtorrent" show HEAD:LICENSE > "$notices/libtorrent-LICENSE.txt"
+    git -C "$work/libtorrent" show HEAD:src/ed25519/LICENSE > "$notices/libtorrent-ed25519-LICENSE.txt"
+    git -C "$work/libtorrent" show HEAD:include/libtorrent/aux_/puff.hpp > "$notices/libtorrent-puff.hpp"
+    git -C "$work/libtorrent" show HEAD:include/libtorrent/aux_/route.h > "$notices/libtorrent-apple-route.h"
+    git -C "$work/libtorrent/deps/try_signal" show HEAD:LICENSE > "$notices/try_signal-LICENSE.txt"
+    tar -xOf "$work/boost.tar.bz2" boost_1_88_0/LICENSE_1_0.txt > "$notices/Boost-LICENSE_1_0.txt"
+    # The iOS SDK omits net/route.h, so libtorrent uses the Apple-licensed
+    # header above. Include that source verbatim and its full upstream license.
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --max-time 60 https://raw.githubusercontent.com/apple-oss-distributions/xnu/2c2f96dc2b9a4408a43d3150ae9c105355ca3daa/APPLE_LICENSE \
+        -o "$notices/Apple-APSL-2.0.txt"
+    printf '%s\n' "$source_sha" > "$app_inputs/libtorrent-commit"
+elif [[ "$mode" == --with-app ]]; then
+    xcodegen generate
     xcodebuild build -project NativeLite.xcodeproj -scheme NativeLite \
         -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$work/DerivedData" \
         ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \

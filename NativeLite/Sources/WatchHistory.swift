@@ -10,6 +10,8 @@ struct WatchContext {
     let item: LibraryItem
     let episodeID: String?
     let episodeLabel: String?
+    var previousEpisode: (() -> Void)? = nil
+    var nextEpisode: (() -> Void)? = nil
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 

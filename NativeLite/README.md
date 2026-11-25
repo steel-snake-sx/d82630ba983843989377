@@ -27,6 +27,26 @@ ticket. Sources do not execute downloaded code.
   Cinemeta can search films and series without a TMDB token; it's a metadata
   fallback, not a stream provider or the default home feed. These connectors
   can all be disabled in **Источники**.
+- Prelinger Archives adds public-domain archival films. Lite requires explicit
+  rights metadata and checks the selected H.264 MP4 before offering playback.
+- CDN VideoHub is optional metadata-only browsing and search for approved
+  partners. Its bearer stays in memory; no VideoHub stream is offered.
+- Add a personal Jellyfin, Plex or Emby HTTPS server under
+  **Источники → Личные медиатеки**, using the final server address and a
+  dedicated user-scoped token where supported. Supply a user ID if the
+  server requires it. Search and browse films and series, open the server's
+  exact episode, and try direct MP4/M4V/MOV; no transcoding or server
+  discovery. Use a trusted certificate and do not use a playback redirector.
+  API credentials live in Keychain. Metadata requests don't follow redirects;
+  AVPlayer uses the provider's tokenized direct URL without persisting it.
+  Direct playback still depends on the audio and video codecs and needs
+  verification against a real configured server.
+- A series uses the provider's own season/episode identifiers. The player
+  offers navigation to adjacent episodes and only keeps a source automatically
+  if one matching variant can be identified. Audio and embedded subtitles
+  are shown when AVFoundation reports them. HLS quality limits are adaptive
+  preferences, not fixed resolutions; the current presentation size is
+  shown separately.
 - Source titles and catalog quality labels are **declared**. The explicit
   HLS check shows the maximum resolution listed by the master playlist;
   AVPlayer uses the master unchanged (preserving adaptation and its rendition
@@ -42,25 +62,19 @@ ticket. Sources do not execute downloaded code.
 
 ## Release gates
 
-- **On-device BitTorrent is required, not implemented yet.** Magnet and
-  `.torrent` input is recognized but is not fed to AVPlayer. Investigate
-  [upstream libtorrent](https://github.com/arvidn/libtorrent) source with a
-  pinned dependency/version and a small native adapter. Do not use the
-  [stale libtorrent-ios binary wrapper](https://github.com/chublix/libtorrent-ios)
-  as release evidence. First prove arm64 iOS builds, file selection, sequential
-  read/seek and cancellation on an authorized fixture on XS, no TorrServer.
-  `bash Scripts/probe-torrent-ios.sh` (macOS with Xcode and CMake) builds
-  only a device link probe; the `native-lite-p2p-*` tag opts into
-  the same probe in CI. It excludes TLS trackers, does not generate an
-  IPA and does not establish that a torrent can play on a phone.
-  Bound storage, peer/network use and foreground lifetime; verify licensing and
-  distribution constraints before bundling.
+- **On-device BitTorrent still needs phone verification.** The opt-in build
+  uses pinned [libtorrent](https://github.com/arvidn/libtorrent), exact-file
+  selection and an AVPlayer resource loader. Device linking and isolated peer
+  transfer (including reads before completion) passed on separate runs.
+  Neither proves playback on iPhone. On XS, check video startup, seeking,
+  cancellation and cleanup with an authorized torrent and ordinary peers, no
+  TorrServer. The current probe/build lacks TLS trackers. See
+  [the device probe notes](TorrentProbe/README.md).
 - **Sources:** provide a native boundary for catalog/search and playback
   separately. HTTPS manifests can be added without rebuilding. Sites
   with custom APIs/HTML require explicit adapters and functional evidence; an
-  HTML page is not a stream. HDRezka and specific Compass/Lampa providers are
-  not included. Next candidates for a native port are the existing AniLibria
-  and personal-library (Jellyfin/Plex/Emby) adapters. Check actual endpoints
+  HTML page is not a stream. HDRezka, Filmix and Collaps are not included.
+  Check actual endpoints
   and terms for each integration rather than copy a plugin catalog. Use
   external feeds and streams you are allowed to access. See
   [the source migration inventory](SOURCE-PORTS.md).
@@ -72,8 +86,8 @@ ticket. Sources do not execute downloaded code.
 ## XS preview builds
 
 The unsigned preview is for a real arm64 device with iOS 18 or later. Sign it
-with RyukSign before installing. It installs separately from the old iLampa;
-the preview does not implement on-device torrent playback or HDRezka login.
+with RyukSign before installing. It installs separately from the old iLampa.
+Standard previews leave BitTorrent disabled; HDRezka login is not included.
 
 Regular branch pushes do not start macOS CI for Lite. To request a preview,
 tag a commit on `integration/native-lite` with a fresh name, then push just
@@ -89,6 +103,11 @@ the same commit. Download only the `native-lite-ipa-*` artifact (IPA + SHA-256)
 for signing. For the full simulator suite without an IPA, push a fresh
 `native-lite-tests-*` tag instead. Neither run signs, delivers or installs
 anything.
+
+To build with the torrent engine, use a fresh `native-lite-ipa-torrent-*` tag
+instead, or run `bash Scripts/package-ipa.sh <build> --with-torrent` on a Mac
+with CMake and the same Xcode tooling. Packaging verifies the native symbols and
+license notices, not playback. Do not ship this path as stable before phone QA.
 
 On a Mac with Xcode, XcodeGen and Python 3.11+, there is no need for CI to
 package locally: from `NativeLite`, run `bash Scripts/package-ipa.sh 1` on

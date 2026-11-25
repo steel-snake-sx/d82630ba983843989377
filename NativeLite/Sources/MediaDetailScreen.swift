@@ -8,61 +8,121 @@ struct MediaDetailScreen: View {
     let isSaved: Bool
     let initialEpisode: String?
     let aniLibriaEnabled: Bool
+    let kodikToken: String
+    let personalConnection: PersonalConnection?
     let toggleSaved: (LibraryItem) -> Void
     let play: (MediaLink, WatchContext?) -> Void
 
+    private typealias Episode = EpisodeNavigation.Episode
+    private typealias Track = EpisodeNavigation.Track
+    private typealias Season = EpisodeNavigation.Season
+
     @State private var metadata: StremioMetadata?
-    @State private var episodeID: String?
-    @State private var localEpisodes: [Episode] = []
-    @State private var movieLinks: [MediaLink] = []
+    @State private var navigation = EpisodeNavigation()
+    @State private var selection = EpisodeNavigation.Selection()
+    @State private var movieVariants: [Variant] = []
     @State private var detailsLoaded = false
     @State private var detailWarnings: [String] = []
-    @State private var resolved: [MediaLink] = []
-    @State private var resolvedFor: Lookup?
-    @State private var unavailable: [String] = []
-    @State private var busy = false
+    @State private var resolution: Resolution?
+    @State private var filters = Filters()
+    @State private var continuation: Continuation?
 
-    private struct Episode: Identifiable {
-        let id: String
-        let label: String
-        var stremioID: String?
-        var links: [MediaLink] = []
+    private enum VariantSource: Hashable {
+        case catalog
+        case track(Track)
+        case addon(index: Int, name: String)
+        case publicMedia
+
+        var label: String {
+            switch self {
+            case .catalog: return "Каталог"
+            case .track(let track): return track.label
+            case .addon(_, let name): return name
+            case .publicMedia: return PublicMediaSource.name
+            }
+        }
+    }
+
+    private struct Variant: Hashable, Identifiable {
+        let source: VariantSource
+        let link: MediaLink
+        var id: Self { self }
+        var voice: String? { Self.nonempty(link.voice) }
+        var quality: String? { Self.nonempty(link.quality) ?? StreamQuality.declared(in: link.title) }
+
+        private static func nonempty(_ value: String?) -> String? {
+            value.flatMap {
+                let text = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text
+            }
+        }
+
+        // Do not guess a different dub, transcode or torrent when moving
+        // between episodes. The URL naturally changes; the labels must not.
+        func continues(_ prior: Variant) -> Bool {
+            source == prior.source && link.continuesEpisode(from: prior.link)
+        }
+    }
+
+    private struct Continuation {
+        let target: Episode.ID
+        let prior: Variant
+    }
+
+    private struct Filters {
+        var source: VariantSource?
+        var voice: String?
+        var quality: String?
     }
 
     private struct Lookup: Equatable {
         let loaded: Bool
-        let episodeID: String?
+        let episodeID: Episode.ID?
+        let stremioID: String?
+        let personalID: String?
+        let publicMedia: Bool
+        var needsResolution: Bool { stremioID != nil || personalID != nil || publicMedia }
     }
 
-    private var episodes: [Episode] {
-        var seen = Set<String>()
-        let videos = item.stremio?.type == "series" ? metadata?.videos ?? [] : []
-        return videos.prefix(1500).compactMap { video -> Episode? in
-            guard !video.id.isEmpty, seen.insert(video.id).inserted else { return nil }
-            let number = [video.season.map { "С\($0)" }, video.episode.map { "Э\($0)" }].compactMap { $0 }.joined()
-            let label = [number, video.title ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-            return Episode(id: "stremio:\(video.id)", label: label.isEmpty ? "Серия" : label, stremioID: video.id)
-        } + localEpisodes
+    private struct Resolution {
+        let request: Lookup
+        let variants: [Variant]
+        let warnings: [String]
     }
 
-    private var selected: Episode? { episodes.first { $0.id == episodeID } }
-    private var lookup: Lookup { Lookup(loaded: detailsLoaded, episodeID: episodeID) }
+    private var requiresEpisode: Bool {
+        !navigation.tracks.isEmpty || item.kodik?.episodes.isEmpty == false || item.stremio?.type == "series"
+            || (item.personal != nil && item.kind == .series)
+    }
+
+    private var matchingPersonalConnection: PersonalConnection? {
+        guard let personalConnection, let reference = item.personal,
+              reference.provider == personalConnection.provider,
+              reference.connectionID == personalConnection.id else { return nil }
+        return personalConnection
+    }
+
+    private var lookup: Lookup {
+        let stremioID: String? = item.stremio.flatMap { reference in
+            guard !endpoints.isEmpty else { return nil }
+            if !requiresEpisode { return reference.itemID }
+            return reference.type == "series" ? selection.episode?.value(in: .stremio) : nil
+        }
+        let personalID: String? = matchingPersonalConnection.flatMap { connection in
+            if !requiresEpisode { return item.personal?.itemID }
+            guard item.kind == .series else { return nil }
+            return selection.episode?.value(in: .personal(provider: connection.provider, connection: connection.id))
+        }
+        return Lookup(loaded: detailsLoaded, episodeID: selection.episode, stremioID: stremioID, personalID: personalID,
+                      publicMedia: !requiresEpisode && PublicMediaSource.handles(item.id))
+    }
 
     var body: some View {
         let request = lookup
         List {
             header
-            if !episodes.isEmpty {
-                Section("Сезоны и эпизоды") {
-                    Picker("Серия", selection: $episodeID) {
-                        Text("Выбери серию").tag(nil as String?)
-                        ForEach(episodes) { episode in
-                            Text(episode.label).tag(Optional(episode.id))
-                        }
-                    }
-                }
-            }
-            streams
+            episodeSelector
+            streams(for: request)
             let summary = metadata?.description ?? item.overview
             if !summary.isEmpty {
                 Section("Описание") {
@@ -77,9 +137,89 @@ struct MediaDetailScreen: View {
         .task(id: request) { await refresh(request) }
     }
 
+    @ViewBuilder private var episodeSelector: some View {
+        if !navigation.tracks.isEmpty {
+            Section("Сезоны и эпизоды") {
+                if navigation.tracks.count > 1 {
+                    Picker("Источник серий", selection: Binding(get: { selection.track }, set: {
+                        select(navigation.selection(for: $0))
+                    })) {
+                        Text("Выбери источник").tag(nil as Track?)
+                        ForEach(navigation.tracks, id: \.self) { track in
+                            Text(track.label).tag(Optional(track))
+                        }
+                    }
+                }
+                if let track = selection.track {
+                    let seasons = navigation.seasons(for: track)
+                    if seasons.count > 1 {
+                        Picker("Сезон", selection: Binding(get: { selection.season }, set: {
+                            select(.init(track: track, season: $0))
+                        })) {
+                            Text("Выбери сезон").tag(nil as Season.ID?)
+                            ForEach(seasons) { season in
+                                Text(season.label).tag(Optional(season.id))
+                            }
+                        }
+                    } else if let key = seasons.first?.id.key {
+                        LabeledContent("Сезон", value: key)
+                    }
+                    if let season = seasons.first(where: { $0.id == selection.season }) {
+                        Picker("Серия", selection: Binding(get: { selection.episode }, set: selectEpisode)) {
+                            Text("Выбери серию").tag(nil as Episode.ID?)
+                            ForEach(season.choices) { choice in
+                                Text(choice.label).tag(Optional(choice.id))
+                            }
+                        }
+                        .pickerStyle(.navigationLink)
+                    }
+                }
+                if let id = selection.episode {
+                    let neighbors = navigation.neighbors(of: id)
+                    HStack {
+                        Button { selectEpisode(neighbors.previous) } label: {
+                            Label("Предыдущая", systemImage: "chevron.backward")
+                        }
+                        .accessibilityLabel("Предыдущая серия")
+                        .disabled(neighbors.previous == nil)
+                        Spacer()
+                        Button { selectEpisode(neighbors.next) } label: {
+                            Label("Следующая", systemImage: "chevron.forward")
+                        }
+                        .accessibilityLabel("Следующая серия")
+                        .disabled(neighbors.next == nil)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+    }
+
+    private func select(_ target: EpisodeNavigation.Selection) {
+        guard selection != target else { return }
+        filters = Filters()
+        resolution = nil
+        continuation = nil
+        selection = target
+    }
+
+    private func selectEpisode(_ id: Episode.ID?) {
+        if let id {
+            guard let target = navigation.selection(for: id) else { return }
+            select(target)
+        } else {
+            select(.init(track: selection.track, season: selection.season))
+        }
+    }
+
     private var header: some View {
-        HStack(alignment: .top, spacing: 16) {
-            LitePoster(address: metadata?.poster ?? item.poster).frame(width: 96)
+        let poster = matchingPersonalConnection.flatMap { connection in
+            item.personal.map { reference in
+                PersonalArtwork(source: PersonalLibrarySource(session: session, connection: connection), itemID: reference.itemID)
+            }
+        }
+        return HStack(alignment: .top, spacing: 16) {
+            LitePoster(address: metadata?.poster ?? item.poster, artwork: poster).frame(width: 96)
             VStack(alignment: .leading, spacing: 8) {
                 Text(item.title).font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
@@ -118,28 +258,115 @@ struct MediaDetailScreen: View {
         }
     }
 
-    private var streams: some View {
-        let episode = selected
-        let needsEpisode = !episodes.isEmpty || item.stremio?.type == "series"
-        let currentStreams = resolvedFor == lookup ? resolved : []
-        let links = needsEpisode ? (episode?.links ?? []) + currentStreams : item.sources + movieLinks + currentStreams
+    private func streams(for request: Lookup) -> some View {
+        let episode = request.episodeID.flatMap(navigation.episode)
+        let current = resolution?.request == request ? resolution : nil
+        let busy = !request.loaded || (request.needsResolution && current == nil)
+        let local: [Variant] = requiresEpisode
+            ? episode.map { entry in entry.links.map { Variant(source: .track(entry.id.track), link: $0) } } ?? []
+            : catalogVariants + movieVariants
+        var seen = Set<Variant>()
+        let variants = (local + (current?.variants ?? [])).filter { seen.insert($0).inserted }
+        let visible = variants.filter {
+            (filters.source == nil || $0.source == filters.source)
+                && (filters.voice == nil || $0.voice == filters.voice)
+                && (filters.quality == nil || $0.quality == filters.quality)
+        }
         return Section("Смотреть") {
-            if busy || !detailsLoaded { ProgressView("Поиск вариантов просмотра…") }
-            if links.isEmpty && !busy && detailsLoaded {
-                Text(!episodes.isEmpty && episode == nil
+            if busy { ProgressView("Поиск вариантов просмотра…") }
+            if variants.isEmpty && !busy {
+                Text(!navigation.tracks.isEmpty && episode == nil
                      ? "Выбери серию, чтобы увидеть источники." : "Нет доступных вариантов просмотра.")
-                    .foregroundStyle(.secondary)
+                     .foregroundStyle(.secondary)
             }
-            ForEach(Array(links.enumerated()), id: \.offset) { entry in
-                StreamRow(link: entry.element, session: session) { link in
-                    play(link, WatchContext(item: item, episodeID: episode?.id, episodeLabel: episode?.label))
+            variantFilters(for: variants)
+            if !variants.isEmpty && visible.isEmpty {
+                Text("Нет вариантов для выбранных фильтров.").foregroundStyle(.secondary)
+                Button("Сбросить фильтры") { filters = Filters() }
+            }
+            ForEach(visible) { variant in
+                StreamRow(link: variant.link, session: session) { link in
+                    play(link, playbackContext(for: episode, variant: variant))
                 }
-                .id(entry.element)
             }
-            ForEach(Array((detailWarnings + unavailable).enumerated()), id: \.offset) { entry in
+            ForEach(Array((detailWarnings + (current?.warnings ?? [])).enumerated()), id: \.offset) { entry in
                 Text(entry.element).font(.footnote).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var catalogVariants: [Variant] {
+        guard let kodik = item.kodik else { return item.sources.map { Variant(source: .catalog, link: $0) } }
+        return item.sources.map { Variant(source: .track(.kodik(releaseID: kodik.providerID)), link: external($0)) }
+    }
+
+    @ViewBuilder private func variantFilters(for variants: [Variant]) -> some View {
+        let sources = unique(variants.map(\.source))
+        let voices = unique(variants.compactMap(\.voice))
+        let qualities = unique(variants.compactMap(\.quality))
+        if sources.count > 1 {
+            let duplicateLabels = Dictionary(grouping: sources, by: \.label)
+            Picker("Источник видео", selection: $filters.source) {
+                Text("Все").tag(nil as VariantSource?)
+                ForEach(Array(sources.enumerated()), id: \.element) { index, source in
+                    let label = (duplicateLabels[source.label]?.count ?? 0) > 1 ? "\(source.label) (\(index + 1))" : source.label
+                    Text(label).tag(Optional(source))
+                }
+            }
+        }
+        if Set(variants.map(\.voice)).count > 1 {
+            Picker("Озвучка", selection: $filters.voice) {
+                Text("Все").tag(nil as String?)
+                ForEach(voices, id: \.self) { Text($0).tag(Optional($0)) }
+            }
+        }
+        if Set(variants.map(\.quality)).count > 1 {
+            Picker("Качество", selection: $filters.quality) {
+                Text("Все").tag(nil as String?)
+                ForEach(qualities, id: \.self) { Text($0).tag(Optional($0)) }
+            }
+        }
+    }
+
+    private func unique<T: Hashable>(_ values: [T]) -> [T] {
+        var seen = Set<T>()
+        return values.filter { seen.insert($0).inserted }
+    }
+
+    private func external(_ link: MediaLink) -> MediaLink {
+        var link = link
+        link.opensExternally = true
+        return link
+    }
+
+    private func playbackContext(for episode: Episode?, variant: Variant) -> WatchContext {
+        guard let episode else { return WatchContext(item: item, episodeID: nil, episodeLabel: nil) }
+        let neighbors = navigation.neighbors(of: episode.id)
+        return WatchContext(item: item, episodeID: episode.id.historyID, episodeLabel: episode.historyLabel,
+                            previousEpisode: step(to: neighbors.previous, from: episode.id, variant: variant),
+                            nextEpisode: step(to: neighbors.next, from: episode.id, variant: variant))
+    }
+
+    private func step(to target: Episode.ID?, from current: Episode.ID, variant: Variant) -> (() -> Void)? {
+        guard let target else { return nil }
+        return {
+            guard selection.episode == current else { return }
+            selectEpisode(target)
+            guard selection.episode == target else { return }
+            continuation = Continuation(target: target, prior: variant)
+            let request = lookup
+            if !request.needsResolution { continuePlayback(for: request, resolved: []) }
+        }
+    }
+
+    private func continuePlayback(for request: Lookup, resolved: [Variant]) {
+        guard request == lookup, let pending = continuation, request.episodeID == pending.target,
+              let episode = navigation.episode(pending.target) else { return }
+        continuation = nil
+        let local = episode.links.map { Variant(source: .track(episode.id.track), link: $0) }
+        let matches = Array(Set((local + resolved).filter { $0.continues(pending.prior) }))
+        guard matches.count == 1, let match = matches.first else { return }
+        play(match.link, playbackContext(for: episode, variant: match))
     }
 
     @MainActor private func loadDetails() async {
@@ -159,62 +386,134 @@ struct MediaDetailScreen: View {
                 }
             }
         }
-        var local: [Episode] = []
-        var standalone: [MediaLink] = []
+        let stremioVideos = item.stremio?.type == "series" ? metadata?.videos ?? [] : []
+        var episodes = stremioVideos.prefix(1500).map { video in
+            Episode(id: .init(track: .stremio, value: video.id),
+                    season: video.season.map { String($0) }, number: video.episode.map { String($0) },
+                    title: video.title)
+        }
+        var standalone: [Variant] = []
+        var kodik = item.kodik
+        if let reference = kodik, reference.episodes.isEmpty, item.sources.isEmpty {
+            let token = kodikToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if token.isEmpty {
+                warnings.append("Чтобы загрузить сохранённую карточку Kodik, добавь токен во вкладке «Источники».")
+            } else {
+                do {
+                    let source = KodikSource(session: session, token: token)
+                    if let updated = try await source.item(id: reference.providerID), updated.id == item.id,
+                       let exact = updated.kodik, exact.providerID == reference.providerID {
+                        kodik = exact
+                        let track = Track.kodik(releaseID: exact.providerID)
+                        standalone += updated.sources.map { Variant(source: .track(track), link: external($0)) }
+                    } else {
+                        warnings.append("Kodik: сохранённая карточка недоступна.")
+                    }
+                } catch {
+                    warnings.append("Kodik: не удалось загрузить сохранённую карточку.")
+                }
+            }
+        }
+        if let kodik {
+            let track = Track.kodik(releaseID: kodik.providerID)
+            episodes += kodik.episodes.map { row in
+                Episode(id: .init(track: track, value: row.id), season: row.season, number: row.episode,
+                        title: row.title, links: [external(row.link)])
+            }
+        }
         for release in (aniLibriaEnabled ? item.aniLibriaIDs ?? [] : []).prefix(3) {
             guard !Task.isCancelled else { return }
+            let track = Track.aniLibria(release: release)
             do {
                 let entries = try await AniLibriaSource(session: session).episodes(for: release)
                 if item.kind == .movie, entries.count == 1, let movie = entries.first {
-                    standalone += movie.links
+                    standalone += movie.links.map { Variant(source: .track(track), link: $0) }
                 } else {
-                    local += entries.map {
-                        Episode(id: "anilibria:\(release):\($0.id)", label: "\($0.label) · AniLibria", links: $0.links)
+                    episodes += entries.map { entry in
+                        let ordinal = String(entry.ordinal)
+                        let number = ordinal.hasSuffix(".0") ? String(ordinal.dropLast(2)) : ordinal
+                        return Episode(id: .init(track: track, value: entry.id), season: nil, number: number,
+                                       title: entry.name, links: entry.links)
                     }
                 }
             } catch {
                 warnings.append("AniLibria: список серий недоступен.")
             }
         }
-        guard !Task.isCancelled else { return }
-        localEpisodes = local
-        movieLinks = standalone
-        detailWarnings = warnings
-        if let initialEpisode, episodes.contains(where: { $0.id == initialEpisode }) {
-            episodeID = initialEpisode
+        if let reference = item.personal {
+            if let personalConnection = matchingPersonalConnection {
+                if item.kind == .series {
+                    do {
+                        let source = PersonalLibrarySource(session: session, connection: personalConnection)
+                        let rows = try await source.episodes(for: reference.itemID)
+                        let track = Track.personal(provider: reference.provider, connection: reference.connectionID)
+                        episodes += rows.map { row in
+                            Episode(id: .init(track: track, value: row.id),
+                                    season: row.season.map { String($0) }, number: row.number.map { String($0) },
+                                    title: row.title)
+                        }
+                    } catch {
+                        warnings.append("\(reference.provider.rawValue): список серий недоступен.")
+                    }
+                }
+            } else {
+                warnings.append("Подключи эту медиатеку \(reference.provider.rawValue) во вкладке «Источники».")
+            }
         }
+        guard !Task.isCancelled else { return }
+        let lineup = EpisodeNavigation(episodes)
+        navigation = lineup
+        select(lineup.initialSelection(historyID: initialEpisode))
+        movieVariants = standalone
+        detailWarnings = warnings
         detailsLoaded = true
     }
 
     @MainActor private func refresh(_ request: Lookup) async {
-        guard request.loaded, request == lookup, !Task.isCancelled else { return }
-        resolved = []
-        resolvedFor = nil
-        unavailable = []
-        busy = false
-        let videoID = selected?.stremioID
-        guard let reference = item.stremio, reference.type != "series" || videoID != nil else { return }
-        busy = true
-        var results: [MediaLink] = []
+        guard request.loaded, request.needsResolution, request == lookup, !Task.isCancelled else { return }
+        var results: [Variant] = []
         var problems: [String] = []
-        for endpoint in endpoints {
-            guard !Task.isCancelled else { return }
-            let source = StremioSource(session: session, endpoint: endpoint)
+        if let personalItemID = request.personalID, let personalConnection = matchingPersonalConnection {
             do {
-                let manifest = try await source.manifest()
-                if manifest.provides("stream", item: reference) {
-                    results += try await source.streams(reference, videoID: videoID)
-                }
+                let source = PersonalLibrarySource(session: session, connection: personalConnection)
+                let links = try await source.streams(for: personalItemID, episode: request.episodeID != nil)
+                let track = Track.personal(provider: personalConnection.provider, connection: personalConnection.id)
+                results += links.map { Variant(source: .track(track), link: $0) }
+                if links.isEmpty { problems.append("Нет версии для прямого воспроизведения на iOS.") }
             } catch {
-                problems.append("\(endpoint.manifest.host ?? "Stremio"): источник недоступен.")
+                problems.append("\(personalConnection.provider.rawValue): не удалось получить видео.")
+            }
+        }
+        if let reference = item.stremio, let stremioID = request.stremioID {
+            let streamReference = StremioReference(type: reference.type, itemID: stremioID)
+            for (index, endpoint) in endpoints.enumerated() {
+                guard !Task.isCancelled else { return }
+                let source = StremioSource(session: session, endpoint: endpoint)
+                do {
+                    let manifest = try await source.manifest()
+                    if manifest.provides("stream", item: streamReference) {
+                        let links = try await source.streams(reference, videoID: request.episodeID == nil ? nil : stremioID)
+                        let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let label = name.isEmpty ? endpoint.manifest.host ?? "Stremio" : String(name.prefix(120))
+                        results += links.map { Variant(source: .addon(index: index, name: label), link: $0) }
+                    }
+                } catch {
+                    problems.append("\(endpoint.manifest.host ?? "Stremio"): источник недоступен.")
+                }
+            }
+        }
+        if request.publicMedia {
+            guard !Task.isCancelled else { return }
+            do {
+                let links = try await PublicMediaSource(session: session).streams(for: item.id)
+                results += links.map { Variant(source: .publicMedia, link: $0) }
+            } catch {
+                problems.append("\(PublicMediaSource.name): видео недоступно.")
             }
         }
         guard !Task.isCancelled, request == lookup else { return }
-        var seen = Set<MediaLink>()
-        resolved = results.filter { seen.insert($0).inserted }
-        resolvedFor = request
-        unavailable = problems
-        busy = false
+        resolution = Resolution(request: request, variants: results, warnings: problems)
+        continuePlayback(for: request, resolved: results)
     }
 }
 
@@ -229,8 +528,12 @@ private struct StreamRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if link.opensExternally == true, let url = httpsURL(link.url) {
-                Link("\(link.title) · открыть плеер ↗", destination: url)
+            if link.opensExternally == true {
+                if let url = httpsURL(link.url) {
+                    Link("\(link.title) · открыть плеер ↗", destination: url)
+                } else {
+                    Text("Внешняя ссылка недоступна.").foregroundStyle(.secondary)
+                }
             } else if case .torrent? = try? PlaybackLocation(link.url) {
                 #if NATIVE_TORRENT
                 Button { play(link) } label: { Label(link.title, systemImage: "arrow.down.circle") }

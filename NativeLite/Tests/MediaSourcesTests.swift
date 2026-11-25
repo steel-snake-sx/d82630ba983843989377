@@ -72,4 +72,21 @@ final class MediaSourcesTests: XCTestCase {
         XCTAssertEqual(TorrentByteRange(requestedOffset: 20, currentOffset: 0, requestedLength: 0,
                                         toEnd: true, fileSize: 20)?.count, 0)
     }
+
+    func testContinueEpisodeOnlyKeepsSameNamedDirectVariant() {
+        let previous = MediaLink(title: "Provider", url: "https://media.example/one.m3u8", voice: "Studio", quality: "720p")
+        var candidate = MediaLink(title: "Provider", url: "https://media.example/two.m3u8", voice: "Studio", quality: "720p")
+        XCTAssertTrue(candidate.continuesEpisode(from: previous))
+        candidate.quality = "1080p"
+        XCTAssertFalse(candidate.continuesEpisode(from: previous))
+        candidate.quality = "720p"
+        candidate.voice = "Different Studio"
+        XCTAssertFalse(candidate.continuesEpisode(from: previous))
+        candidate.voice = "Studio"
+        candidate.opensExternally = true
+        XCTAssertFalse(candidate.continuesEpisode(from: previous))
+        let torrent = MediaLink(title: previous.title, url: "magnet:?xt=urn:btih:" + String(repeating: "f", count: 40),
+                                voice: previous.voice, quality: previous.quality)
+        XCTAssertFalse(torrent.continuesEpisode(from: previous))
+    }
 }

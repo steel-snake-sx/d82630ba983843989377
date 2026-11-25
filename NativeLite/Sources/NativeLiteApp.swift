@@ -13,11 +13,19 @@ private struct LibraryScreen: View {
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
+    @AppStorage("prelinger-enabled") private var prelingerEnabled = true
     @State private var feedInput = ""
     @State private var addonInput = ""
     @State private var addons = AddonSettings.load()
     @State private var kodikToken = AddonSettings.load("kodik-token-v1").first ?? ""
     @State private var kodikInput = ""
+    @State private var personalConnections = PersonalConnection.load()
+    @State private var personalProvider: PersonalProvider = .jellyfin
+    @State private var personalAddress = ""
+    @State private var personalToken = ""
+    @State private var personalUser = ""
+    @State private var videoHubInput = ""
+    @State private var videoHubBearer = ""
     @State private var streamInput = ""
     @State private var token = ""
     @State private var query = ""
@@ -27,6 +35,7 @@ private struct LibraryScreen: View {
     @State private var loading = false
     @State private var reload = UUID()
     @State private var playback: Playback?
+    @State private var afterPlayback: (() -> Void)?
     @State private var error: String?
     #if NATIVE_TORRENT
     @State private var torrentRequest: TorrentRequest?
@@ -45,7 +54,7 @@ private struct LibraryScreen: View {
     private var feeds: [String] { (try? JSONDecoder().decode([String].self, from: feedData)) ?? [] }
     private var refreshID: RefreshID {
         RefreshID(query: query, feeds: feeds, addons: addons, shikimori: shikimoriEnabled,
-                  anilibria: aniLibriaEnabled, cinemeta: cinemetaEnabled, reload: reload)
+                  anilibria: aniLibriaEnabled, cinemeta: cinemetaEnabled, prelinger: prelingerEnabled, reload: reload)
     }
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
 
@@ -69,7 +78,7 @@ private struct LibraryScreen: View {
                         }
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100, maximum: 174), spacing: 12)], spacing: 16) {
                             ForEach(visible) { item in
-                                NavigationLink { detail(item) } label: { PosterTile(item: item) }
+                                NavigationLink { detail(item) } label: { PosterTile(item: item, artwork: artwork(for: item)) }
                                     .buttonStyle(.plain)
                             }
                         }
@@ -146,6 +155,7 @@ private struct LibraryScreen: View {
                         Toggle("Shikimori · каталог аниме", isOn: $shikimoriEnabled)
                         Toggle("AniLibria · каталог и видео", isOn: $aniLibriaEnabled)
                         Toggle("Cinemeta · поиск фильмов и сериалов", isOn: $cinemetaEnabled)
+                        Toggle("Prelinger · архивные фильмы", isOn: $prelingerEnabled)
                         ForEach(feeds, id: \.self) { feed in
                             Text(httpsURL(feed)?.host ?? "Каталог")
                         }
@@ -202,6 +212,8 @@ private struct LibraryScreen: View {
                             Button("Отключить Kodik", role: .destructive) { saveKodik("") }
                         }
                     }
+                    personalSettings
+                    videoHubSettings
                     Section("Прямое воспроизведение") {
                         address("HTTPS-видео или magnet", text: $streamInput)
                         Button("Открыть") { play(MediaLink(title: "Видео", url: streamInput), nil) }
@@ -223,8 +235,14 @@ private struct LibraryScreen: View {
             }
         }
         #endif
-        .fullScreenCover(item: $playback) { playback in
-            StreamPlayer(playback: playback) { seconds, duration in
+        .fullScreenCover(item: $playback, onDismiss: {
+            let action = afterPlayback
+            afterPlayback = nil
+            action?()
+        }) { playback in
+            StreamPlayer(playback: playback, session: Self.session, switchEpisode: { action in
+                afterPlayback = action
+            }) { seconds, duration in
                 guard let context = playback.context else { return }
                 let next = WatchRecord.record(in: history, item: context.item, episodeID: context.episodeID,
                                               episodeLabel: context.episodeLabel, seconds: seconds, duration: duration)
@@ -247,14 +265,119 @@ private struct LibraryScreen: View {
             .keyboardType(.URL)
     }
 
+    private var personalSettings: some View {
+        Section("Личные медиатеки") {
+            ForEach(personalConnections, id: \.id) { connection in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(connection.provider.rawValue)
+                        Text(connection.base.host ?? "").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Отключить", role: .destructive) { removePersonal(connection) }
+                        .buttonStyle(.borderless)
+                }
+            }
+            Picker("Сервер", selection: $personalProvider) {
+                ForEach(PersonalProvider.allCases) { provider in
+                    Text(provider.rawValue).tag(provider)
+                }
+            }
+            address("HTTPS-адрес сервера", text: $personalAddress)
+            SecureField(personalProvider == .plex ? "X-Plex-Token" : "API-токен", text: $personalToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if personalProvider != .plex {
+                TextField("ID пользователя (если нужен серверу)", text: $personalUser)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+            Button(personalConnections.contains { $0.provider == personalProvider } ? "Заменить" : "Подключить") {
+                savePersonal()
+            }
+            .disabled(personalAddress.isEmpty || personalToken.isEmpty)
+            Text("Используй свой HTTPS-сервер с доверенным сертификатом. В этой версии — прямое видео без транскодирования.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var videoHubSettings: some View {
+        Section("CDN VideoHub · каталог для партнёров") {
+            SecureField("Партнёрский токен (до перезапуска)", text: $videoHubInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Подключить каталог") {
+                do {
+                    _ = try VideoHubCatalog(partnerBearer: videoHubInput)
+                    videoHubBearer = videoHubInput
+                    videoHubInput = ""
+                    reload = UUID()
+                } catch {
+                    self.error = error.localizedDescription
+                }
+            }
+            .disabled(videoHubInput.isEmpty)
+            if !videoHubBearer.isEmpty {
+                Button("Отключить CDN VideoHub", role: .destructive) {
+                    videoHubBearer = ""
+                    remote.removeAll { $0.id.hasPrefix("cdnvideohub:") }
+                    reload = UUID()
+                }
+            }
+            Text("Только карточки, без видео. Используй токен лишь если CDN VideoHub разрешил доступ для этого приложения.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func savePersonal() {
+        do {
+            var connection = try PersonalConnection(provider: personalProvider, address: personalAddress,
+                                                    token: personalToken, userID: personalUser)
+            if let existing = personalConnections.first(where: {
+                $0.provider == connection.provider && $0.base == connection.base && $0.userID == connection.userID
+            }) {
+                connection = try PersonalConnection(id: existing.id, provider: personalProvider, address: personalAddress,
+                                                    token: personalToken, userID: personalUser)
+            }
+            guard connection.save() else { error = "Не удалось сохранить доступ в связке ключей."; return }
+            personalConnections = PersonalConnection.load()
+            personalAddress = ""
+            personalToken = ""
+            personalUser = ""
+            reload = UUID()
+        } catch {
+            self.error = "Проверь HTTPS-адрес, API-токен и ID пользователя."
+        }
+    }
+
+    private func removePersonal(_ connection: PersonalConnection) {
+        guard AddonSettings.save([], account: PersonalConnection.storeKey(connection.provider)) else {
+            error = "Не удалось удалить доступ из связки ключей."; return
+        }
+        personalConnections = PersonalConnection.load()
+        remote.removeAll { $0.personal?.connectionID == connection.id }
+        reload = UUID()
+    }
+
     private func row(_ item: LibraryItem) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            LitePoster(address: item.poster).frame(width: 48)
+            LitePoster(address: item.poster, artwork: artwork(for: item)).frame(width: 48)
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title).font(.headline)
                 Text(item.overview).lineLimit(2).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func personalConnection(for item: LibraryItem) -> PersonalConnection? {
+        guard let reference = item.personal else { return nil }
+        return personalConnections.first { $0.id == reference.connectionID && $0.provider == reference.provider }
+    }
+
+    private func artwork(for item: LibraryItem) -> PersonalArtwork? {
+        guard let reference = item.personal, let connection = personalConnection(for: item) else { return nil }
+        return PersonalArtwork(source: PersonalLibrarySource(session: Self.session, connection: connection),
+                               itemID: reference.itemID)
     }
 
     private func detail(_ item: LibraryItem, episode: String? = nil) -> some View {
@@ -264,10 +387,12 @@ private struct LibraryScreen: View {
         return MediaDetailScreen(item: current, endpoints: addonEndpoints, fallbackMetadata: metadataFallbacks,
                                  session: Self.session,
                                  isSaved: saved.contains { $0.id == item.id }, initialEpisode: episode,
-                                 aniLibriaEnabled: aniLibriaEnabled, toggleSaved: {
+                                 aniLibriaEnabled: aniLibriaEnabled, kodikToken: kodikToken,
+                                 personalConnection: personalConnection(for: current), toggleSaved: {
                 let retained = saved.filter { $0.id != item.id }
                 // Persist metadata, not resolved addon playback URLs/tickets.
-                let next = retained.count == saved.count ? retained + [$0] : retained
+                 let bookmark = $0.personal == nil && $0.kodik == nil ? $0 : $0.metadataOnly
+                 let next = retained.count == saved.count ? retained + [bookmark] : retained
                 savedData = (try? JSONEncoder().encode(next)) ?? Data()
         }, play: play)
     }
@@ -307,6 +432,30 @@ private struct LibraryScreen: View {
             do { results += try await KodikSource(session: Self.session, token: kodikToken).search(search) }
             catch { failures.append("Kodik: \(displayError(error))") }
         }
+        if !videoHubBearer.isEmpty && !Task.isCancelled {
+            do {
+                let videoHub = try VideoHubCatalog(partnerBearer: videoHubBearer)
+                if search.isEmpty {
+                    let page = try await videoHub.browse()
+                    results += page.items
+                } else {
+                    results += try await videoHub.search(search)
+                }
+            } catch {
+                failures.append("CDN VideoHub: \(displayError(error))")
+            }
+        }
+        if wanted.prelinger && !Task.isCancelled {
+            do { results += try await PublicMediaSource(session: Self.session).catalog(query: search) }
+            catch { failures.append("Prelinger: \(displayError(error))") }
+        }
+        for connection in personalConnections {
+            guard !Task.isCancelled else { return }
+            do { results += try await PersonalLibrarySource(session: Self.session, connection: connection).catalog(query: search) }
+            catch { failures.append("\(connection.provider.rawValue): \(displayError(error))") }
+        }
+        guard !Task.isCancelled, wanted == refreshID else { return }
+        remote = LibraryItem.merged(results)
         for address in wanted.addons {
             guard !Task.isCancelled else { return }
             guard let endpoint = try? StremioEndpoint(address) else { continue }
@@ -382,6 +531,7 @@ private struct LibraryScreen: View {
         let shikimori: Bool
         let anilibria: Bool
         let cinemeta: Bool
+        let prelinger: Bool
         let reload: UUID
     }
 }
@@ -414,6 +564,8 @@ private struct StreamPlayer: View {
     @State private var initialSeekDone = false
     @State private var lastSaved = Date.distantPast
     let playback: Playback
+    let session: URLSession
+    let switchEpisode: (() -> Void) -> Void
     let reportProgress: (Double, Double) -> Void
 
     var body: some View {
@@ -428,6 +580,13 @@ private struct StreamPlayer: View {
                     ToolbarItem(placement: .topBarLeading) { Button("Закрыть") { dismiss() } }
                     ToolbarItem(placement: .principal) {
                         if let presentationHeight { Text("Текущее: \(presentationHeight)p") }
+                    }
+                    if let player {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            PlaybackOptions(player: player, url: playback.url, session: session,
+                                            previous: navigationAction(playback.context?.previousEpisode),
+                                            next: navigationAction(playback.context?.nextEpisode))
+                        }
                     }
                 }
         }
@@ -482,5 +641,14 @@ private struct StreamPlayer: View {
         let duration = item.duration.seconds
         guard seconds.isFinite, duration.isFinite, duration >= 15, seconds >= 3 else { return }
         reportProgress(seconds, duration)
+    }
+
+    private func navigationAction(_ action: (() -> Void)?) -> (() -> Void)? {
+        guard let action else { return nil }
+        return {
+            captureProgress()
+            switchEpisode(action)
+            dismiss()
+        }
     }
 }

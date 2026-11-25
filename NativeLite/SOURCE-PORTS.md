@@ -13,11 +13,11 @@ dispatches into headless WebKit and lists only four backends.
 | HDRezka (`rezka2`) | Title search and a provider-specific login/session flow in JS | First-party HTTPS login on a verified origin, isolated session, logout, and a real title → episode → translation → playback check. No sharing credentials with mirrors or proxies. |
 | Filmix | Title search, separate module | Verify first-party account/API access and stream contract before porting. |
 | Collaps | IMDb/Kinopoisk lookup, conditionally enabled; HLS/DASH modes | Check authorized access by ID and an iOS-compatible stream. DASH is not a direct AVPlayer option. |
-| CDNVideoHub | Kinopoisk ID lookup, not a browsable catalog | Verify an authorized API and direct video; it can fill the source list on a matched card, not populate the library on its own. |
+| CDNVideoHub | Kinopoisk ID lookup in Online Mod | Added opt-in browse and title search from the [first-party partner API](https://public-api.cdnvideohub.com/api/v1/docs/index.html) for approved tokens. It does not document a native video URL. Do not advertise it as playable. |
 | AniLibria.top | Title search with a separate, existing [native adapter](../iLampa/Sources/Services/SourceProviderEngine.swift) | Ported the API to Lite with stable release/episode IDs and HLS candidates; still check a selected episode on device. |
 | Kodik | Search by title and external IDs | Lite already verifies token-based title search and shows translations. Embedded player links are not native streams. |
 | Shikimori | Independent [documented GraphQL API](https://shikimori.io/api/doc/graphql), not Online Mod | Added anime browse/search metadata in Lite. It does not provide the playback episode IDs for any other provider. |
-| Plex / Jellyfin / Emby | Existing separate native adapters, not Online Mod | Reuse first-party API contracts for authorized personal libraries. They don't extend a shared public catalog. |
+| Plex / Jellyfin / Emby | Existing separate native adapters, not Online Mod | Ported the personal-library catalog, search, exact episode lookup and direct Apple-compatible container selection to Lite. Real server and iPhone playback verification still required. They don't extend a shared public catalog. |
 | Compatible Stremio add-ons | Separate data protocol, used by Compass | Already configurable in Lite. Validate catalog and exact episode stream on an authorized add-on; prefer HTTPS media supported by the phone. |
 
 Keep one card with separate provider options when a compatible external ID and
@@ -52,3 +52,5 @@ logins in third-party clients can lead to blocking. The old bridge and
 unofficial Python libraries do not provide a supported auth contract. Do not
 add a password form or send credentials anywhere until a provider-authorized
 path has been confirmed. Keep this gate separate from catalog search.
+Filmix and Collaps have no verified first-party native playback contract in
+this audit; third-party wrappers are not proof of supported authentication.

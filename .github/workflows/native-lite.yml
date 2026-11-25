@@ -60,13 +60,16 @@ jobs:
           else
             bash Scripts/probe-torrent-ios.sh
           fi
-      - name: Build and verify the unsigned XS preview IPA
-        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
+      - name: Build and verify the standard unsigned XS preview IPA
+        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-') && !startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-')
         run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER"
+      - name: Build and verify the opt-in unsigned torrent preview IPA (device link only)
+        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-')
+        run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER" --with-torrent
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
         with:
-          name: native-lite-ipa-${{ github.run_number }}
+          name: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-') && 'native-lite-ipa-torrent' || 'native-lite-ipa' }}-${{ github.run_number }}
           path: |
             NativeLite/build/device/iLampa-Lite-*.ipa
             NativeLite/build/device/iLampa-Lite-*.sha256

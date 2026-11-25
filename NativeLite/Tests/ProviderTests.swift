@@ -61,6 +61,9 @@ final class ProviderTests: XCTestCase {
         #EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=3840x2160
         """
         XCTAssertEqual(StreamQuality.hlsMaximum(from: master), 1080)
+        XCTAssertEqual(StreamQuality.hlsResolutions(from: master), [
+            .init(width: 640, height: 360), .init(width: 1920, height: 1080)
+        ])
         XCTAssertNil(StreamQuality.hlsMaximum(from: "#EXTM3U\n#EXTINF:10,\nseg.ts"))
         XCTAssertNil(StreamQuality.hlsMaximum(from: "#EXTM3U\n#EXT-X-STREAM-INF:CODECS=\"avc1,RESOLUTION=3840x2160,aac\"\nstream.m3u8"))
         XCTAssertNil(StreamQuality.declared(in: "HDTVRip x264"))

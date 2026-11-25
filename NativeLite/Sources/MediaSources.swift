@@ -67,6 +67,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var rating: Double?
     var episodeCount: Int?
     var aniLibriaIDs: [Int]?
+    var personal: PersonalReference?
+    var kodik: KodikReference?
 
     static func animeID(mal: Int?, fallback: String) -> String {
         guard let mal, mal > 0 else { return fallback }
@@ -76,6 +78,9 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var metadataOnly: Self {
         var copy = self
         copy.sources = []
+        if let kodik {
+            copy.kodik = KodikReference(providerID: kodik.providerID, translation: kodik.translation, episodes: [])
+        }
         return copy
     }
 
@@ -99,6 +104,9 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             result[i].rating = result[i].rating ?? item.rating
             result[i].episodeCount = result[i].episodeCount ?? item.episodeCount
             result[i].stremio = result[i].stremio ?? item.stremio
+            if result[i].kodik == nil || (result[i].kodik?.episodes.isEmpty == true && item.kodik?.episodes.isEmpty == false) {
+                result[i].kodik = item.kodik
+            }
             let releases = (result[i].aniLibriaIDs ?? []) + (item.aniLibriaIDs ?? [])
             var seen = Set<Int>()
             if !releases.isEmpty { result[i].aniLibriaIDs = releases.filter { seen.insert($0).inserted } }
@@ -120,6 +128,24 @@ struct MediaLink: Codable, Hashable {
     var quality: String?
     var torrentFileIndex: Int?
     var opensExternally: Bool?
+
+    /// Keep the same named direct variant between episodes, never infer a
+    /// different dub from resolution or pick a torrent automatically.
+    func continuesEpisode(from prior: MediaLink) -> Bool {
+        guard opensExternally != true, prior.opensExternally != true, title == prior.title,
+              normalized(voice) == normalized(prior.voice),
+              (normalized(quality) ?? StreamQuality.declared(in: title))
+                == (normalized(prior.quality) ?? StreamQuality.declared(in: prior.title)),
+              case .stream? = try? PlaybackLocation(url),
+              case .stream? = try? PlaybackLocation(prior.url) else { return false }
+        return true
+    }
+
+    private func normalized(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
 }
 
 func boundedHTTPSData(session: URLSession, url: URL, limit: Int = 2 * 1024 * 1024,

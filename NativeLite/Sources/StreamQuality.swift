@@ -1,6 +1,12 @@
 import Foundation
 
 enum StreamQuality {
+    struct Resolution: Hashable, Identifiable {
+        let width: Int
+        let height: Int
+        var id: Self { self }
+    }
+
     static func declared(in title: String) -> String? {
         let values = title.lowercased()
         let pattern = #"(?<![a-z0-9])(8k|4k|uhd|2160p|4320p|1440p|1080p|1080i|720p|576p|540p|480p|360p)(?![a-z0-9])"#
@@ -13,18 +19,24 @@ enum StreamQuality {
     }
 
     static func hlsMaximum(from text: String) -> Int? {
+        hlsResolutions(from: text).map(\.height).max()
+    }
+
+    static func hlsResolutions(from text: String) -> [Resolution] {
         let rows = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-        guard rows.first == "#EXTM3U" else { return nil }
-        return rows.indices.dropLast().compactMap { i -> Int? in
+        guard rows.first == "#EXTM3U" else { return [] }
+        let resolutions = rows.indices.dropLast().compactMap { i -> Resolution? in
             let row = rows[i]
             guard row.hasPrefix("#EXT-X-STREAM-INF:"),
                   !rows[i + 1].isEmpty, !rows[i + 1].hasPrefix("#"),
                   let resolution = attribute("RESOLUTION", in: row.dropFirst("#EXT-X-STREAM-INF:".count)),
                   resolution.range(of: #"^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$"#, options: .regularExpression) != nil,
+                  let width = Int(resolution.split(separator: "x").first ?? ""),
                   let height = Int(resolution.split(separator: "x").last ?? ""),
-                  (1...8640).contains(height) else { return nil }
-            return height
-        }.max()
+                  (1...15360).contains(width), (1...8640).contains(height) else { return nil }
+            return Resolution(width: width, height: height)
+        }
+        return Set(resolutions).sorted { ($0.height, $0.width) < ($1.height, $1.width) }
     }
 
     private static func attribute(_ key: String, in text: Substring) -> String? {
@@ -44,9 +56,14 @@ enum StreamQuality {
     }
 
     static func advertisedMaximum(session: URLSession, url: URL) async throws -> Int? {
+        let resolutions = try await advertisedResolutions(session: session, url: url)
+        return resolutions.map(\.height).max()
+    }
+
+    static func advertisedResolutions(session: URLSession, url: URL) async throws -> [Resolution] {
         // Only fetch playlists here; never download a video to guess its height.
-        guard url.pathExtension.lowercased() == "m3u8" else { return nil }
+        guard url.pathExtension.lowercased() == "m3u8" else { return [] }
         let data = try await boundedHTTPSData(session: session, url: url, limit: 512 * 1024)
-        return String(data: data, encoding: .utf8).flatMap(hlsMaximum)
+        return String(data: data, encoding: .utf8).map(hlsResolutions) ?? []
     }
 }

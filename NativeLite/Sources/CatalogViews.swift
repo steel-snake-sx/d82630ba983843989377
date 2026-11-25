@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Poster grid, category chips and rating badge from the old native catalog,
 // adapted to Lite's provider-agnostic model.
@@ -48,6 +49,13 @@ struct CategoryChips: View {
 
 struct LitePoster: View {
     let address: String?
+    let artwork: PersonalArtwork?
+    @State private var authenticatedImage: UIImage?
+
+    init(address: String?, artwork: PersonalArtwork? = nil) {
+        self.address = address
+        self.artwork = artwork
+    }
 
     var body: some View {
         RoundedRectangle(cornerRadius: 8)
@@ -55,25 +63,48 @@ struct LitePoster: View {
             .aspectRatio(2 / 3, contentMode: .fit)
             .overlay {
                 GeometryReader { bounds in
-                    AsyncImage(url: address.flatMap(httpsURL)) { image in
-                        image.resizable().scaledToFill()
-                    } placeholder: {
-                        Image(systemName: "film").foregroundStyle(.secondary)
+                    Group {
+                        if let artwork, !artwork.itemID.isEmpty {
+                            if let authenticatedImage {
+                                Image(uiImage: authenticatedImage).resizable().scaledToFill()
+                            } else {
+                                Image(systemName: "film").foregroundStyle(.secondary)
+                            }
+                        } else {
+                            AsyncImage(url: address.flatMap(httpsURL)) { image in
+                                image.resizable().scaledToFill()
+                            } placeholder: {
+                                Image(systemName: "film").foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     .frame(width: bounds.size.width, height: bounds.size.height)
                 }
             }
             .clipShape(.rect(cornerRadius: 8))
             .accessibilityHidden(true)
+            .task(id: artwork?.identity) {
+                authenticatedImage = nil
+                guard let artwork, let data = try? await artwork.source.artwork(for: artwork.itemID),
+                      !Task.isCancelled else { return }
+                authenticatedImage = UIImage(data: data)
+            }
     }
+}
+
+struct PersonalArtwork {
+    let source: PersonalLibrarySource
+    let itemID: String
+    var identity: String { "\(source.connection.id.uuidString):\(itemID)" }
 }
 
 struct PosterTile: View {
     let item: LibraryItem
+    var artwork: PersonalArtwork? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            LitePoster(address: item.poster)
+            LitePoster(address: item.poster, artwork: artwork)
                 .overlay(alignment: .topTrailing) {
                     if let rating = item.rating, rating.isFinite, (0.01...10).contains(rating) {
                         Label(rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
