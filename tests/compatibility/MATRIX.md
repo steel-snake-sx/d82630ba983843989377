@@ -15,13 +15,13 @@ Registry sections are for browsing, not capability declarations.
 | --- | --- | --- |
 | Install/update/disable/remove — all types | `PluginPersistenceTests`, `BatchPluginImporterTests`, and native WebKit lifecycle fixtures check disabled import, exact-code approval, cached bytes, update, restore and removal. A catalog row does not grant execution. | A mutable publisher URL cannot inherit a previous compatibility verdict. |
 | Video sources — Online Mod, Filmix, NetFix, Amedia | `test_bridge_runtime.js`, `SomaFMAndPluginTests`, `EpisodeQueueTests`, and `LampaRuntimePresentationTests` cover exact source ownership, movie/TV identity, trusted selection, and direct/deferred episodes using fixtures. The native Online Mod route requires an exact known implementation and live registration owned by it. | Fixtures are not proof that named balancers or providers currently return usable streams. An arbitrary component is not a native source adapter. |
-| Radio/audio — SomaFM, Radio Record | Node bridge checks explicit Soma station selection, playlist resolution, stale callback rejection and no hidden WebKit playback. Native tests exercise production PLS parsing, a controlled catalog/HTTP failure, last-tap-wins, cancellation on stop, and clock progression for two local tracks in the radio player. Native radio is reserved for known SomaFM identities. | New native scenarios require CI evidence. Controlled audio is not live station playback. No dedicated Radio Record adapter; no live mirror failover, background/audio-route or physical-device verdict. |
-| IPTV / Live TV — TV Skaz, Kulik | Shared WebKit and tested media handoff contracts only. | Must open the selected channel as live, switch channels without retaining stale playback, and handle an unavailable channel. No verified live-channel integration or arbitrary IPTV handoff. |
+| Radio/audio — SomaFM, Radio Record | Node bridge checks explicit Soma station selection, playlist resolution, stale callback rejection and no hidden WebKit playback. iOS 18 sim run `45648901011` passed production PLS parsing, a controlled catalog/HTTP failure, last-tap-wins, cancellation on stop, and clock progression for two local tracks in the radio player. Native radio is reserved for known SomaFM identities. | Controlled audio is not live station playback. No dedicated Radio Record adapter; no live mirror failover, background/audio-route or physical-device verdict. |
+| IPTV / Live TV — TV Skaz, Kulik | A channel-only fixture in JS preflight documents the current boundary: no native handoff without an adapter, and no silent WebKit playback. **This is not IPTV support.** | Must open the selected channel as live, switch channels without retaining stale playback, and handle an unavailable channel. No verified live-channel integration or arbitrary IPTV handoff. |
 | Settings and controls — Head filter, Navigation Bar, subtitle reset | `legacy_settings_bridge.test.js`, queue race checks and `RealWebKitBootstrapTests` cover toggle/select/input, callbacks, revocation, restore, and a hash-pinned Head filter check. Detected credential inputs, ambiguous shared keys, and custom button/DOM widgets stay out of native settings. | Arbitrary `onRender` UI, account forms and DOM-only actions require the original Lampa surface; specific workflows not automatically verified. |
-| Catalogs, menus and navigation — Shikimori catalog, Additional categories, `e.js` | Registry metadata/provenance fixtures and the shared visible Lampa runtime test. The bundled `e.js` Node test checks insertion and invokes its row callback: on iOS it requests leaving the Lampa activity, not closing the app. Component ownership coverage spans catalog and source functions. | `e.js` callback tested with stub platform APIs, not a real tap in WebKit. Third-party catalogs are not verified; the required outcome is opening the selected section, rendering results, and returning to the previous screen. |
+| Catalogs, menus and navigation — Shikimori catalog, Additional categories, `e.js` | Added an approved WKWebView fixture that opens a section, verifies exact result cards, and returns to the prior screen. The bundled `e.js` Node test checks insertion and invokes its row callback: on iOS it requests leaving the Lampa activity, not closing the app. | Fixtures do not verify named third-party catalogs or their endpoints. `e.js` callback tested with stub platform APIs, not a real tap in WebKit. |
 | Metadata/card appearance — CUB rating, Cardify, Filmix comments | `metadata_bridge.test.js`, `PluginNativeCapabilityTests`, and `RealWebKitBootstrapTests` check the explicit structured interface and stale updates. | HTML injected into the Lampa page does not become structured native metadata; specific sites and card mods not certified. |
-| Accounts/sync, server helpers — Shikimori auth, MyShows, Jellyfin plugins | Settings are not auto-imported; detected credentials stay in WebKit; fixtures verify callback ownership and stale operations. Native server adapters are separate from JS menu plugins. | No automated sign-in, persistence across relaunch, read/write/sync, or logout verified. Test environment has no user account credentials; do not claim equivalence to native services. |
-| Themes, keyboard/device-specific features, games, WebSockets/news utilities | Shared visible WebKit is available, not a claim that desktop/TV APIs or arbitrary browser features work. Lab records bounded observations from a fixed set of bundled fixtures and never auto-executes remote catalog entries. | No verified native theme/game/TV-platform adapter. Device-only operations and browser feature coverage remain untested. |
+| Accounts/sync, server helpers — Shikimori auth, MyShows, Jellyfin plugins | Added a mock account UI test for local state, WebKit reload and logout. Detected credentials stay in WebKit. Native server adapters are separate from JS menu plugins. | No actual sign-in, provider session, read/write/sync, remote logout, or physical relaunch verified. No personal credentials in CI. |
+| Themes, keyboard/device-specific features, games, WebSockets/news utilities | Added a WebKit fixture that applies and reverts a theme, verifying computed style rather than presence of a CSS class. Lab never auto-executes remote catalog entries. | Third-party themes, keyboard behavior, games, WebSocket lifecycle and TV-specific APIs require their own checks. |
 
 The Actions preflight runs the shipped bridge contracts, download-only inventory
 tests, catalog and probe regressions. The simulator then runs the full Runtime
@@ -65,3 +65,49 @@ playlists for Groove Salad and Drone Zone each contained four HTTP(S) stream
 URLs; the first endpoint for each returned HTTP 200, `audio/mpeg`, and a bounded
 4 KiB read. This checks availability from that network, not native playback,
 station switching, failover, or playback on a physical iPhone.
+
+[Run 45648901011](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45648901011)
+passed preflight, 252 runtime tests and 30 UI tests at
+`33238e78c517cf4a1faaff401b23717a6cf0cbbd`. In addition to the episode and
+collision tests, the simulator proved both selected local radio tracks
+advanced, switching removed the old AVPlayer item, stopping removed the
+replacement, and late stream resolutions could not undo a selection or stop.
+Downloaded [artifact 15040741400](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45648901011/artifacts/15040741400)
+verified locally: `ILampa-2.3.0-A-ByLampa-3039.ipa`, version `2.3.0`, build
+`3039`, device `arm64`, same embedded commit, IPA SHA-256
+`df0f13a6674afd279e1e712f075fd31c1d99d9994e5536f1e020688b870931cc`.
+No signature or device installation was performed.
+
+## Download-only spot check
+
+Public HTTPS responses checked from the Windows host on 2026-11-25:
+Jellyfin, Navigation Bar, Cardify, Shikimori by WaterFAQ, Radio Record,
+LG webOS, Additional categories, CUB rating, WebSocket Off, plus HTTPS variants
+of the main TV Skaz and Kulik registry links all returned HTTP 200 with
+JavaScript media types. The HTTPS variant of the TV Skaz regional mirror timed
+out during TLS from this network. The three registry IPTV URLs use HTTP;
+probing an HTTPS variant does not change what the registry or app installs.
+This check fetched bounded public bytes only; none of these scripts or their
+dependencies was executed for this spot check. The older Shikimori pilot entry
+at `lampame.github.io/main/shikimori.js` and current WaterFAQ entry are separate.
+
+## Simulator-to-PC feedback loop
+
+The same release-gated iOS 18 job prefers an available 6.1-inch iPhone
+simulator and records the actual model/OS. It does not emulate iPhone XS
+hardware. New catalog, mock-account and theme assertions get their verdict from
+the new run's report, not from `3039`. The detailed report includes durations,
+failures, controlled fixture step markers and the original XCTest attachments.
+
+Once a run is queued, start the receiver on Windows (GitHub CLI already
+authenticated; no LAN listener, port forwarding, or iPhone Wi-Fi pairing):
+
+```powershell
+powershell -NoProfile -File scripts/receive-simulator-report.ps1 -RunId <run-id> -Commit <full-commit>
+```
+
+It automatically downloads the matching run/attempt even when XCTest fails.
+Open `REPORT.md` under `%LOCALAPPDATA%\iLampa\SimulatorReports`. If the simulator
+never starts, the receiver saves the run status and available failure log.
+The public CI uses test fixtures only, never the owner's phone, credentials,
+logs, or accounts. Do not add a personal-device dump to this workflow.

@@ -69,11 +69,13 @@ final class LampaRuntimePresentationTests: XCTestCase {
         continueAfterFailure = false
         app.launchArguments = ["--uitesting", "--test-real-plugin-selection", "--test-real-plugin-episodes"]
         app.launch()
-        let source = app.staticTexts["Apple Test Stream (BipBop 1080p)"]
-        XCTAssertTrue(source.waitForExistence(timeout: 65))
-        if !source.isHittable { app.webViews.firstMatch.swipeUp() }
-        XCTAssertTrue(source.isHittable)
-        source.tap()
+        XCTContext.runActivity(named: "Open test source via trusted WKWebView tap") { _ in
+            let source = app.staticTexts["Apple Test Stream (BipBop 1080p)"]
+            XCTAssertTrue(source.waitForExistence(timeout: 65))
+            if !source.isHittable { app.webViews.firstMatch.swipeUp() }
+            XCTAssertTrue(source.isHittable)
+            source.tap()
+        }
 
         let next = app.buttons["playerNextEpisodeButton"]
         let identity = app.staticTexts["playerEpisodeIdentity"]
@@ -90,13 +92,21 @@ final class LampaRuntimePresentationTests: XCTestCase {
             next.tap()
         }
 
-        assertEpisode(1)
-        tapNext()
-        assertEpisode(2)
-        tapNext()
-        assertEpisode(3)
-        XCTAssertFalse(next.exists, "The final item must not offer an extra episode")
-        XCTAssertFalse(app.alerts["Следующая серия недоступна"].exists)
+        XCTContext.runActivity(named: "Verify native player opened at S1E1") { _ in assertEpisode(1) }
+        XCTContext.runActivity(named: "Next: direct stream S1E2") { _ in
+            tapNext()
+            assertEpisode(2)
+        }
+        XCTContext.runActivity(named: "Next: plugin callback resolves S1E3 and queue ends") { activity in
+            tapNext()
+            assertEpisode(3)
+            XCTAssertFalse(next.exists, "The final item must not offer an extra episode")
+            XCTAssertFalse(app.alerts["Следующая серия недоступна"].exists)
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.name = "Plugin episode queue - final state (fixture)"
+            screenshot.lifetime = .keepAlways
+            activity.add(screenshot)
+        }
     }
 
     func testLampaIsAnInteractiveFirstClassTab() {

@@ -340,6 +340,20 @@ test('movie selection and playback agree even when a provider reuses episode fie
     assert.equal(payload.episode, null);
 });
 
+test('IPTV channel without movie/card identity has no native adapter and cannot silently start hidden playback', () => {
+    const r = runtime();
+    r.show();
+    r.context.Lampa.Activity.push({ component: 'fixture_iptv', title: 'Live channels' });
+    for (const channel of ['news', 'music']) {
+        r.dispatch(element(), () => {
+            assert.equal(r.play({ title: channel, url: `https://tv.fixture.invalid/${channel}.m3u8` }), true,
+                'The bridge must explicitly abort the unhandled WebKit playback');
+        });
+    }
+    assert.equal(r.received('lampaSelection').length, 0, 'No invented movie or episode request');
+    assert.equal(r.received('lampaNative').length, 0, 'Not a native IPTV compatibility pass');
+});
+
 test('generic plugin without a user gesture cannot start playback', () => {
     const r = runtime(); r.show(); r.search();
     r.context.Lampa.Activity.push({ component: 'online_fxapi', source: 'tmdb',
