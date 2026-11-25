@@ -64,14 +64,19 @@ fi
 if (( with_torrent )); then
     # The executable can be stripped. Check the live symbols in its linker
     # map, not just the presence of a flag, library file or dead-stripped code.
-    if ! awk '
+    # Linker symbol/debug names can contain non-UTF-8 bytes. Our checks are
+    # ASCII-only, so do not let the runner locale abort the scan.
+    if ! LC_ALL=C awk '
         /^# Symbols:/ { live = 1; next }
         /^# Dead Stripped Symbols:/ { live = 0 }
         live && $NF == "_lite_torrent_magnet" { magnet = 1 }
         live && $NF == "_lite_torrent_select" { select_file = 1 }
         live && $NF == "_lite_torrent_read" { read_piece = 1 }
         live && $NF ~ /^__ZN10libtorrent/ { engine = 1 }
-        END { exit !(magnet && select_file && read_piece && engine) }
+        END {
+            printf "Live torrent symbols: magnet=%d select=%d read=%d engine=%d\n", magnet, select_file, read_piece, engine
+            exit !(magnet && select_file && read_piece && engine)
+        }
     ' "$work/NativeLite-LinkMap.txt"; then
         echo 'Expected live torrent bridge and libtorrent symbols in the app link map' >&2
         exit 1
