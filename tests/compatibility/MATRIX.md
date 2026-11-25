@@ -36,3 +36,11 @@ first Next button hit test, before dispatch. The fixture reached the initial
 episode in the native player. No IPA job ran; the direct/deferred transition is
 not yet a simulator pass. The follow-up keeps the production auto-hide behavior
 and gives only that UI fixture a persistent toolbar to exercise the real buttons.
+
+[Run 45627971354](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45627971354)
+at `95dced9` passed the direct/deferred episode UI test and the new plugin lab,
+adapter identity and invalid-install response tests. The full gate failed
+because an older collision test used a synthetic URL whose filename previously
+implied adapter identity, then crashed on an empty array. The replacement
+fixture uses a known implementation identity without doing any network I/O;
+its negative counterpart still requires that a lookalike URL not collide.

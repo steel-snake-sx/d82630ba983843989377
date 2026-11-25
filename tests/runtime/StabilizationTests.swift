@@ -214,10 +214,11 @@ final class StabilizationTests: XCTestCase {
             version: "2.0", author: "Community", origin: .communityRemote, lifecycleState: .active
         )
 
+        defer { prefManager.setPreference(.bundled) }
         var reports = PluginCollisionPolicy.resolveCollisions(in: [bundled, remote])
         XCTAssertEqual(reports.count, 1)
-        XCTAssertEqual(reports[0].winner.origin, .bundled)
-        XCTAssertEqual(reports[0].loser.origin, .communityRemote)
+        XCTAssertEqual(reports.first?.winner.origin, .bundled)
+        XCTAssertEqual(reports.first?.loser.origin, .communityRemote)
 
         // Switch to remote
         prefManager.setPreference(.remote)
@@ -225,11 +226,8 @@ final class StabilizationTests: XCTestCase {
 
         reports = PluginCollisionPolicy.resolveCollisions(in: [bundled, remote])
         XCTAssertEqual(reports.count, 1)
-        XCTAssertEqual(reports[0].winner.origin, .communityRemote)
-        XCTAssertEqual(reports[0].loser.origin, .bundled)
-
-        // Clean up
-        prefManager.setPreference(.bundled)
+        XCTAssertEqual(reports.first?.winner.origin, .communityRemote)
+        XCTAssertEqual(reports.first?.loser.origin, .bundled)
     }
 
     // 8. Enable SomaFM, open its native function from the plugin details, switch stations and stop playback.
@@ -418,21 +416,23 @@ final class StabilizationTests: XCTestCase {
     }
 
     // 15. Plugin collision policy marks losing implementation as inactiveAlternate, not failed
-    func testScenario15_PluginCollisionInactiveAlternateLifecycle() {
+    func testScenario15_PluginCollisionInactiveAlternateLifecycle() throws {
         let bundled = LampaPluginRecord(
             url: URL(string: "bundled://plugins/online_mod.js")!,
             name: "Online Mod (Bundled)", origin: .bundled,
             lifecycleState: .active
         )
         let remote = LampaPluginRecord(
-            url: URL(string: "https://example.com/online_mod.js")!,
+            // Identity is part of the policy. Synthetic hosts with the same
+            // basename must instead be tested as independent plugins.
+            url: URL(string: "https://nb557.github.io/plugins/online_mod.js")!,
             name: "Online Mod (Community)", origin: .communityRemote,
             lifecycleState: .active
         )
 
         let reports = PluginCollisionPolicy.resolveCollisions(in: [bundled, remote])
         XCTAssertEqual(reports.count, 1)
-        let report = reports[0]
+        let report = try XCTUnwrap(reports.first)
         XCTAssertEqual(report.reason, .duplicateComponentId(componentId: "online_mod"))
 
         let inactiveState = LampaPluginLifecycleState.inactiveAlternate(reason: report.userMessage)
