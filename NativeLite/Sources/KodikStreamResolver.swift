@@ -201,19 +201,16 @@ struct AnixartSource {
             var score = titleScore * 10
             let titleRu = r.title_ru ?? ""
             let isRecapOrExtra = titleRu.localizedCaseInsensitiveContains("Рекап")
-                || titleRu.localizedCaseInsensitiveContains("Магия")
                 || titleRu.localizedCaseInsensitiveContains("Спешл")
             if isRecapOrExtra { score -= 5 }
             if kind != .movie && titleRu.localizedCaseInsensitiveContains("Фильм") { score -= 4 }
             if (r.episodes_total ?? 0) > 3 && kind != .movie { score += 2.5 }
 
             let detectedSeason = names.compactMap(TitleMatching.extractedSeason).first
-            if targetSeason > 1 {
-                if detectedSeason == targetSeason { score += 5 }
-                else if detectedSeason == nil || detectedSeason == 1 { score -= 2.5 }
-            } else {
-                if detectedSeason == nil || detectedSeason == 1 { score += 2 }
-                else { score -= 3.5 }
+            if kind != .movie, kind != .special {
+                // Each Anixart release has a local episode list; selecting the
+                // wrong release cannot be corrected by the episode number.
+                guard (detectedSeason ?? 1) == targetSeason else { continue }
             }
 
             if best == nil || score > best!.score {
@@ -223,7 +220,8 @@ struct AnixartSource {
         return best?.release
     }
 
-    func resolveStreams(releaseID: Int, episode: Int) async -> [MediaLink] {
+    func resolveStreams(releaseID: Int, episode: Int,
+                        onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }) async -> [MediaLink] {
         struct TypesResp: Decodable { let types: [Dubber]? }
         guard let typesURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)"),
               let typesData = try? await boundedHTTPSData(session: session, url: typesURL),
@@ -252,7 +250,10 @@ struct AnixartSource {
                 }
             }
             var all: [MediaLink] = []
-            for await batch in group { all.append(contentsOf: batch) }
+            for await batch in group {
+                all.append(contentsOf: batch)
+                if !batch.isEmpty, !Task.isCancelled { onLinks(batch) }
+            }
             return all
         }
     }
@@ -270,11 +271,19 @@ struct AnixartSource {
               let episodes = try? JSONDecoder().decode(EpisodesResp.self, from: epsData).episodes,
               !episodes.isEmpty else { return [] }
 
-        let epObj = episodes.first { $0.position == episode }
-            ?? (episode > 0 && episode <= episodes.count ? episodes[episode - 1] : episodes.first)
+        let epObj = Self.episode(in: episodes, number: episode)
         guard let rawURL = epObj?.url, rawURL.contains("kodik"),
               let embedURL = httpsURL(rawURL) else { return [] }
 
         return await KodikStreamResolver.resolve(embedURL: embedURL, voice: dubber.name, session: session)
+    }
+
+    static func episode(in episodes: [EpisodeEntry], number: Int) -> EpisodeEntry? {
+        guard number > 0 else { return episodes.first { $0.position == number } }
+        if episodes.allSatisfy({ $0.position == nil }) {
+            return episodes.indices.contains(number - 1) ? episodes[number - 1] : nil
+        }
+        let zeroBased = episodes.enumerated().allSatisfy { $0.element.position == $0.offset }
+        return episodes.first { $0.position == (zeroBased ? number - 1 : number) }
     }
 }

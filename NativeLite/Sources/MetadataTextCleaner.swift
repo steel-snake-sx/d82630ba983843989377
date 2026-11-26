@@ -40,8 +40,16 @@ enum MetadataTextCleaner {
     }
 
     static func cleanQualityLabel(_ raw: String) -> String {
-        var text = raw.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
-        text = decodeHTMLEntities(text)
+        let tag = #"<(?:!--[\s\S]*?--|/?[a-zA-Z][\w:-]*(?:[^"'<>]|"[^"]*"|'[^']*')*)>"#
+        var text = raw
+        // Labels can contain markup encoded once by the provider and again by
+        // its JSON/HTML adapter. Strip decoded markup before displaying it.
+        for _ in 0..<3 {
+            let next = decodeHTMLEntities(text.replacingOccurrences(of: tag, with: " ", options: .regularExpression))
+            if next == text { break }
+            text = next
+        }
+        text = text.replacingOccurrences(of: tag, with: " ", options: .regularExpression)
         text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }

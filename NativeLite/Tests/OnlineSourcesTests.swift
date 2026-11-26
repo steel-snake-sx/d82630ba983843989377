@@ -125,6 +125,31 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertEqual(parsed[2].isDirector, "1")
     }
 
+    func testRezkaPreservesTranslatorVariantsAndEncodedUltra() throws {
+        let html = """
+        <script>sof.tv.initCDNMoviesEvents(3, 15, 0, 0, 0, {});</script>
+        <div class='b-translator__item' data-translator_id='6' title='Дубляж > версия 1'>
+          <span>Дубляж</span><img title='Украинский'/>
+        </div>
+        <button data-translator_id='6' data-director='1'>Другая версия <img alt='Казахский'></button>
+        """
+        let details = try XCTUnwrap(HDRezkaSource.parsePageHTML(html))
+        XCTAssertEqual(details.translators.map(\.id), ["15", "6", "6"])
+        XCTAssertEqual(details.translators.map(\.name), ["По умолчанию", "Дубляж > версия 1 (Украинский)", "Другая версия (Казахский)"])
+        XCTAssertEqual(details.translators.last?.isDirector, "1")
+        let playlist = #"[720p]https://cdn.example/720.mp4,[1080p &amp;lt;span data-test=&quot;a,b]c&quot;&amp;gt;Ultra&amp;lt;/span&amp;gt;]https://cdn.example/ultra.m3u8"#
+        XCTAssertEqual(HDRezkaSource.parseQualityPlaylist(playlist).map(\.quality), ["1080p Ultra", "720p"])
+    }
+
+    func testAnixartEpisodePositionsNeverSubstituteMissingEpisode() {
+        let oneBased = [AnixartSource.EpisodeEntry(position: 1, url: "first"), .init(position: 3, url: "third")]
+        XCTAssertEqual(AnixartSource.episode(in: oneBased, number: 3)?.url, "third")
+        XCTAssertNil(AnixartSource.episode(in: oneBased, number: 2))
+        let zeroBased = [AnixartSource.EpisodeEntry(position: 0, url: "first"), .init(position: 1, url: "second")]
+        XCTAssertEqual(AnixartSource.episode(in: zeroBased, number: 2)?.url, "second")
+        XCTAssertNil(AnixartSource.episode(in: zeroBased, number: 3))
+    }
+
     func testSequelSeasonInferenceAndRezkaMatch() throws {
         XCTAssertEqual(TitleMatching.extractedSeason(from: "Провожающая в последний путь Фрирен 2"), 2)
         XCTAssertEqual(TitleMatching.extractedSeason(from: "Sousou no Frieren 2nd Season"), 2)

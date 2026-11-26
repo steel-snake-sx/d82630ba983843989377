@@ -75,8 +75,12 @@ enum DisplayQualityFilter {
         return items.filter { item in
             let s = source(item).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let v = (voice(item) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let q = height(from: quality(item)).map(String.init)
-                ?? (quality(item) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let label = (quality(item) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // Same resolution does not make 1080p Ultra, a normal 1080p
+            // encode, or an HDR variant interchangeable.
+            let isPlainResolution = label.range(of: #"^(?:\d{3,4}p?|4k|2k|uhd|qhd|fhd|fullhd|hd|sd)$"#,
+                                                options: .regularExpression) != nil
+            let q = isPlainResolution ? (height(from: label).map(String.init) ?? label) : label
             let canonicalURL = url(item).trimmingCharacters(in: .whitespacesAndNewlines)
             let key = "\(s)|\(v)|\(q)|\(canonicalURL)"
             return seen.insert(key).inserted

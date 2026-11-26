@@ -73,9 +73,9 @@ enum NetworkFailureKind: Equatable, Sendable {
             case NSURLErrorNetworkConnectionLost:
                 return .connectionReset
             case NSURLErrorTimedOut:
-                return .tlsTimeout
+                return .timeout
             case NSURLErrorCannotConnectToHost:
-                return .dnsBlocked
+                return .other("Не удалось подключиться к серверу")
             default:
                 break
             }
@@ -121,6 +121,12 @@ struct SourceDiagnosticProbe: Identifiable, Sendable {
 @MainActor
 final class NetworkManager: ObservableObject {
     static let shared = NetworkManager()
+    nonisolated static let sourceSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 25
+        return URLSession(configuration: configuration)
+    }()
 
     @Published var settings: NetworkSettings {
         didSet {
@@ -181,6 +187,7 @@ final class NetworkManager: ObservableObject {
     func resetRouteMemory() {
         settings.sourcePreferredHosts.removeAll()
         settings.cachedDoHProvider = nil
+        Task { await OnlineSessionCache.shared.clearRouteFailures() }
         DebugDiagnosticsStore.log("Сеть", "Кэш рабочих маршрутов и DoH сброшен.")
     }
 
@@ -302,6 +309,14 @@ final class NetworkManager: ObservableObject {
     }
 
     /// Required playback/download HTTP headers derived cleanly from URL and source context.
+    nonisolated static func mediaRequest(for url: URL, sourceHint: String, timeout: TimeInterval) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        for (name, value) in playbackHeaders(for: url, hint: sourceHint) {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        return request
+    }
+
     nonisolated static func playbackHeaders(for url: URL, hint: String? = nil) -> [String: String] {
         var headers: [String: String] = [
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"

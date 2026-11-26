@@ -663,14 +663,16 @@ struct MediaDetailScreen: View {
             guard !Task.isCancelled else { return }
             let track = Track.aniLibria(release: release)
             do {
-                let entries = try await AniLibriaSource(session: session).episodes(for: release)
+                let lineup = try await AniLibriaSource(session: session).episodeList(for: release)
+                let entries = lineup.episodes
                 if item.kind == .movie, entries.count == 1, let movie = entries.first {
                     standalone += movie.links.map { Variant(source: .track(track), link: $0) }
                 } else {
                     episodes += entries.map { entry in
                         let ordinal = String(entry.ordinal)
                         let number = ordinal.hasSuffix(".0") ? String(ordinal.dropLast(2)) : ordinal
-                        return Episode(id: .init(track: track, value: entry.id), season: nil, number: number,
+                        return Episode(id: .init(track: track, value: entry.id),
+                                       season: String(lineup.season ?? 1), number: number,
                                        title: entry.name, links: entry.links)
                     }
                 }
@@ -708,7 +710,8 @@ struct MediaDetailScreen: View {
         if let tmdbID = item.catalogTMDBID ?? Self.extractTMDBID(from: item.id) {
             let tmdb = TMDBCatalog(session: session, token: tmdbToken)
             let needIMDb = (imdbCandidate == nil)
-            let needSeasons = (item.kind == .series && episodes.isEmpty)
+            let hasGlobalEpisodes = episodes.contains { $0.id.track == .stremio }
+            let needSeasons = (item.kind == .series && !hasGlobalEpisodes && item.personal == nil)
             async let fetchedIMDb: String? = needIMDb ? tmdb.externalIMDbID(tmdbID: tmdbID, isSeries: item.kind == .series) : nil
             async let fetchedSeasons: [(season: Int, episodeCount: Int)] = needSeasons ? tmdb.tvSeasons(tmdbID: tmdbID) : []
             if needIMDb { imdbCandidate = await fetchedIMDb }
@@ -760,9 +763,10 @@ struct MediaDetailScreen: View {
             if let imdb = request.imdbID {
                 let type = item.kind == .series ? "series" : "movie"
                 let ep = request.episodeID.flatMap(navigation.episode)
-                let videoID: String? = ep.map {
-                    let s = $0.season.flatMap(Int.init) ?? 1
-                    let e = $0.number.flatMap(Int.init) ?? 1
+                let videoID: String? = ep.flatMap {
+                    guard let e = $0.number.flatMap(Int.init) else { return nil }
+                    let local = $0.season.flatMap(Int.init) ?? 1
+                    let s = TitleMatching.effectiveSeason(for: item, selectedSeason: local) ?? local
                     return "\(imdb):\(s):\(e)"
                 }
                 if type == "movie" || videoID != nil {

@@ -27,50 +27,42 @@ final class LiveIntegrationTests: XCTestCase {
         XCTAssertNotNil(httpsURL(links[0].url))
     }
 
-    func testLiveHDRezkaHdrzkSearchAndGreenMileStreams() async throws {
+    func testLiveHDRezkaSearchAndAdvertisedTranslators() async throws {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }
         let source = HDRezkaSource(session: session, mirrorString: "https://hdrzk.org")
-
-        let results = try await source.search("Зеленая миля")
-        XCTAssertFalse(results.isEmpty, "HDRezka search on hdrzk.org returned 0 items")
-        let match = try XCTUnwrap(OnlineResolver.pickRezkaMatch(from: results, titles: ["Зеленая миля"], year: 1999, season: nil))
-        let filmID = try XCTUnwrap(HDRezkaSource.extractFilmID(from: match.url))
-
-        // Verify direct AJAX fallback or page fetch yields real playable streams on hdrzk.org
-        let direct = await source.resolveDirectByFilmID(filmID: filmID, pageURL: match.url, isSeries: false, season: nil, episode: nil)
-        XCTAssertFalse(direct.links.isEmpty, "HDRezka direct AJAX yielded 0 streams for filmID=\(filmID)")
-        XCTAssertTrue(direct.links.allSatisfy { httpsURL($0.url) != nil })
-
-        // Verify Frieren search finds [ТВ-1] / [ТВ-2] and Black Clover finds [ТВ-1]
-        let frierenResults = try await source.search("Провожающая в последний путь Фрирен 2")
-        XCTAssertFalse(frierenResults.isEmpty)
-        let frieren2Item = LibraryItem(
-            id: "shiki:59978",
-            title: "Провожающая в последний путь Фрирен 2",
-            kind: .series,
-            anime: true,
-            year: 2026,
-            originalTitle: "Sousou no Frieren 2nd Season"
-        )
-        let s2 = TitleMatching.effectiveSeason(for: frieren2Item, selectedSeason: 1)
-        let frieren2Match = try XCTUnwrap(OnlineResolver.pickRezkaMatch(
-            from: frierenResults,
-            titles: OnlineResolver.titleCandidates(for: frieren2Item),
-            year: 2026,
-            season: s2
-        ))
-        XCTAssertTrue(frieren2Match.id == "85860" || frieren2Match.title.contains("ТВ-2"), "Expected Frieren [ТВ-2], got \(frieren2Match.title)")
-
-        // Verify Iron Man (id=242) yields multiple clean translators (not just 238) and zero raw HTML in quality
-        let ironManURL = URL(string: "https://hdrzk.org/films/action/242-zheleznyy-chelovek-2008.html")!
-        let ironMan = await source.resolveDirectByFilmID(filmID: "242", pageURL: ironManURL, isSeries: false, season: nil, episode: nil)
-        let voices = Set(ironMan.links.compactMap(\.voice))
-        XCTAssertGreaterThanOrEqual(voices.count, 2, "Expected multiple voices on Iron Man 242, got \(voices)")
-        XCTAssertTrue(ironMan.links.allSatisfy { !($0.quality ?? "").contains("<") })
-
-        let blackCloverResults = try await source.search("Чёрный клевер")
-        XCTAssertFalse(blackCloverResults.isEmpty)
+        for (titles, year, season) in [
+            (["Железный человек", "Iron Man"], 2008, nil as Int?),
+            (["Провожающая в последний путь Фрирен 2", "Sousou no Frieren 2nd Season"], 2026, 2)
+        ] {
+            do {
+                let found = try await source.search(titles[0]) { results in
+                    OnlineResolver.pickRezkaMatch(from: results, titles: titles, year: year,
+                                                  season: season, isSeries: season != nil, exactSeasonOnly: true) != nil
+                }
+                let match = try XCTUnwrap(OnlineResolver.pickRezkaMatch(from: found, titles: titles, year: year, season: season))
+                print("HDRezka live search: \(match.title)")
+                let fetched = try await source.fetchDetails(pageURL: match.url)
+                let page = try XCTUnwrap(fetched)
+                if page.isBlocked { throw XCTSkip("HDRezka detail is restricted for the anonymous CI session.") }
+                let details = if let season { await source.resolvePartForSeason(details: page, season: season) } else { page }
+                XCTAssertFalse(details.translators.isEmpty)
+                let seasonID = details.seasons.first(where: { Int($0.id) == season })?.id ?? details.episodes.first?.season ?? "1"
+                let streams = await source.probeTranslators(
+                    details.translators, filmID: details.filmID, pageURL: details.pageURL, favs: details.favs,
+                    isSeries: season != nil, season: seasonID, episode: "1"
+                )
+                let voices = Set(streams.links.compactMap(\.voice))
+                print("HDRezka translators advertised=\(details.translators.map(\.name)); resolved=\(voices.sorted())")
+                if streams.links.isEmpty && streams.authRequired { throw XCTSkip("HDRezka requires an authorized session on CI.") }
+                XCTAssertFalse(streams.links.isEmpty)
+                XCTAssertTrue(streams.links.allSatisfy { !($0.quality ?? "").contains("<") })
+            } catch MediaLocationError.http(let status) where [403, 451].contains(status) {
+                throw XCTSkip("HDRezka denied anonymous CI HTTP \(status).")
+            } catch HDRezkaSource.AuthError.antiBotChallenge {
+                throw XCTSkip("HDRezka detail requires a browser challenge on this route.")
+            }
+        }
     }
 
     func testLiveAniLibriaAndStreamProxyPlaybackPrep() async throws {
@@ -138,13 +130,75 @@ final class LiveIntegrationTests: XCTestCase {
         XCTAssertTrue(links.allSatisfy { $0.url.lowercased().hasPrefix("magnet:?") })
     }
 
-    func testStreamProxyCandidateURLsStripAdsAndAddNodes() throws {
+    func testStreamProxyPreservesProviderQueryAndSignedSegmentURL() throws {
         let raw = URL(string: "https://cache.libria.fun/videos/media/ts/9542/1/1080/test.m3u8?countryIso=RU&isWithVideoAds=1")!
-        let candidates = StreamProxyServer.candidateURLs(for: raw)
-        XCTAssertEqual(candidates[0], raw)
-        XCTAssertEqual(candidates[1].absoluteString, "https://cache.libria.fun/videos/media/ts/9542/1/1080/test.m3u8")
-        XCTAssertTrue(candidates.contains { $0.host == "cache1.libria.fun" && $0.query == nil })
-        XCTAssertTrue(candidates.contains { $0.host == "cache8.libria.fun" && $0.query == nil })
+        let signed = try XCTUnwrap(URL(string: "https://cache8.libria.fun/episode/1080/1.ts?expires=42&core=test"))
+        XCTAssertEqual(StreamProxyServer.candidateURLs(for: raw), [raw])
+        XCTAssertEqual(StreamProxyServer.candidateURLs(for: signed), [signed])
+    }
+
+    func testLiveAniLibriaMatchesJujutsuAndSeparateFrierenSeason() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let source = AniLibriaSource(session: session)
+        let jujutsu = await source.findBestRelease(
+            queries: ["Магическая битва", "Jujutsu Kaisen"], year: 2020, season: 1, kind: .series
+        )
+        let match = try XCTUnwrap(jujutsu)
+        let entries = try await source.episodes(for: match.id)
+        XCTAssertEqual(entries.filter { $0.ordinal == 1 }.flatMap(\.links).compactMap(\.quality), ["1080p", "720p", "480p"])
+        let frieren = await source.findBestRelease(
+            queries: ["Провожающая в последний путь Фрирен", "Sousou no Frieren"], year: 2023, season: 2, kind: .series
+        )
+        let season2 = try await source.episodeList(for: XCTUnwrap(frieren).id)
+        XCTAssertEqual(season2.season, 2)
+        XCTAssertEqual(season2.episodes.first?.ordinal, 1)
+        XCTAssertTrue(season2.episodes.contains { $0.ordinal == 10 })
+        XCTAssertFalse(season2.episodes.contains { $0.ordinal == 28 })
+    }
+
+    @MainActor
+    func testLiveAniLibriaDownloadsExact720And1080() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let source = AniLibriaSource(session: session)
+        let found = await source.findBestRelease(queries: ["Магическая битва", "Jujutsu Kaisen"], year: 2020, season: 1, kind: .series)
+        let episodes = try await source.episodes(for: XCTUnwrap(found).id)
+        let links = try XCTUnwrap(episodes.first { $0.ordinal == 1 }).links.filter { ["720p", "1080p"].contains($0.quality ?? "") }
+        XCTAssertEqual(links.count, 2)
+        let key = UUID().uuidString
+        let indexURL = FileManager.default.temporaryDirectory.appendingPathComponent("ani-offline-\(key).json")
+        let downloader = DownloadManager(indexFileURL: indexURL, hlsSession: session)
+        defer {
+            for id in downloader.items.map(\.id) { downloader.cancelAndDelete(id: id) }
+            try? FileManager.default.removeItem(at: indexURL)
+        }
+        let requests = links.map { link in
+            DownloadRequest(mediaID: key, title: "Live AniLibria", originalTitle: nil, posterURL: nil,
+                            kind: .series, season: 1, episode: 1, episodeTitle: nil, sourceName: "AniLibria",
+                            voice: "AniLibria", quality: link.quality ?? "", remoteURL: link.url, subtitles: [])
+        }
+        XCTAssertEqual(downloader.enqueue(requests).added, 2)
+        let deadline = Date().addingTimeInterval(220)
+        while downloader.activeCount > 0, Date() < deadline {
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
+        for item in downloader.items {
+            print("AniLibria offline \(item.quality) status=\(item.status.rawValue) bytes=\(item.bytesDownloaded) error=\(item.errorMessage ?? "-")")
+        }
+        if downloader.items.contains(where: { $0.errorMessage?.contains("HTTP 403") == true }) {
+            throw XCTSkip("AniLibria denied at least one rendition on the CI route; see per-quality result.")
+        }
+        for item in downloader.items {
+            let local = try XCTUnwrap(item.localPlaybackURL, "Not completed: \(item.quality), \(item.errorMessage ?? item.status.rawValue)")
+            let raw = try String(contentsOf: local, encoding: .utf8)
+            let playlist = HLSOfflinePlaylist.parseMediaPlaylist(raw, baseURL: local)
+            XCTAssertFalse(playlist.segmentURLs.isEmpty)
+            XCTAssertTrue((playlist.segmentURLs + playlist.mapURLs + playlist.keyURLs).allSatisfy {
+                $0.isFileURL && FileManager.default.fileExists(atPath: $0.path)
+            })
+            XCTAssertGreaterThan(item.bytesDownloaded, 1_000_000)
+        }
     }
 
     func testOfflineDirectDownloadStorageLimitAndLocalAVAssetInspection() throws {

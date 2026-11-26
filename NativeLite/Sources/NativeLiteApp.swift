@@ -76,12 +76,7 @@ private struct LibraryScreen: View {
     @State private var importingTorrent = false
     #endif
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 25
-        return URLSession(configuration: config)
-    }()
+    private static let session = NetworkManager.sourceSession
 
     private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
     private var history: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }

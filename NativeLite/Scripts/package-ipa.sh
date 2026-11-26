@@ -36,6 +36,12 @@ archive=(
     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
 )
 verify=(--commit "$commit" --build "$build")
+app_name="iLampa-Lite"
+if [[ "${ILAMPA_SOURCE_FIXES_PREVIEW:-0}" == 1 ]]; then
+    app_name="iLampa-Source-Fixes"
+    archive+=("INFOPLIST_KEY_CFBundleDisplayName=iLampa Source Fixes")
+    verify+=(--display-name "iLampa Source Fixes")
+fi
 variant=
 if (( with_torrent )); then
     variant=-torrent
@@ -48,7 +54,7 @@ if (( with_torrent )); then
     )
     verify+=(--with-torrent)
 fi
-name="iLampa-Lite-${build}-${commit:0:7}${variant}-unsigned.ipa"
+name="${app_name}-${build}-${commit:0:7}${variant}-unsigned.ipa"
 xcodegen generate
 xcodebuild "${archive[@]}"
 

@@ -138,7 +138,16 @@ struct AniLibriaSource {
     private static let fallbackRoots = ["https://anilibria.top", "https://aniliberty.top"]
 
     struct SearchRelease: Decodable, Sendable {
-        struct Name: Decodable, Sendable { let main: String?; let english: String? }
+        struct Name: Decodable, Sendable {
+            let main: String?
+            let english: String?
+            let alternative: String?
+            init(main: String?, english: String?, alternative: String? = nil) {
+                self.main = main
+                self.english = english
+                self.alternative = alternative
+            }
+        }
         struct Kind: Decodable, Sendable { let value: String? }
         let id: Int
         let year: Int?
@@ -153,7 +162,7 @@ struct AniLibriaSource {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = text.isEmpty ? "anime/releases/latest" : "app/search/releases"
         var lastError: Error = MediaLocationError.invalidCatalog
-        for base in Self.fallbackRoots {
+        for base in await orderedRoots() {
             var parts = URLComponents(string: "\(base)/api/v1/\(path)")!
             parts.queryItems = text.isEmpty ? [.init(name: "limit", value: "20")]
                 : [.init(name: "query", value: String(text.prefix(120)))]
@@ -162,7 +171,7 @@ struct AniLibriaSource {
                 let data = try await boundedHTTPSData(session: session, url: parts.url!)
                 let items = try Self.decodeCatalog(data, root: base)
                 if let host = URL(string: base)?.host {
-                    await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "AniLibria") }
+                    await rememberAPIHost(host)
                 }
                 return items
             } catch {
@@ -176,7 +185,8 @@ struct AniLibriaSource {
     func searchReleases(query: String) async -> [SearchRelease] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
-        for base in Self.fallbackRoots {
+        for base in await orderedRoots() {
+            if Task.isCancelled { return [] }
             guard let host = URL(string: base)?.host,
                   await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
             var parts = URLComponents(string: "\(base)/api/v1/app/search/releases")!
@@ -185,12 +195,16 @@ struct AniLibriaSource {
             guard let url = parts.url else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
             req.httpShouldHandleCookies = false
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
             do {
                 let data = try await boundedHTTPSData(session: session, request: req)
                 let releases = try JSONDecoder().decode([SearchRelease].self, from: data)
                 let allowed = releases.filter { $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true }
                 DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(host) query='\(text)' -> \(allowed.count) releases")
-                if !allowed.isEmpty { return allowed }
+                await rememberAPIHost(host)
+                // Both domains expose the same catalog. A valid empty result
+                // is a title miss, not a reason to repeat it on a mirror.
+                return allowed
             } catch {
                 await OnlineSessionCache.shared.recordFailure(host: host, error: error)
                 DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(host) query='\(text)' err=\(NetworkFailureKind.classify(error).shortLabel)")
@@ -200,7 +214,10 @@ struct AniLibriaSource {
     }
 
     func findBestRelease(queries: [String], year: Int?, season: Int?, kind: MediaKind?) async -> SearchRelease? {
-        for raw in queries.prefix(3) {
+        var seen = Set<String>()
+        let searchQueries = (kind == .movie ? queries : queries + queries.map(TitleMatching.withoutSeasonSuffix))
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+        for raw in searchQueries.prefix(4) {
             let candidates = await searchReleases(query: raw)
             guard !candidates.isEmpty else { continue }
             if let best = Self.pickBestRelease(from: candidates, queries: queries, year: year, season: season, kind: kind) {
@@ -215,37 +232,21 @@ struct AniLibriaSource {
         let targetSeason = season ?? 1
         var best: (score: Double, release: SearchRelease)?
         for r in releases {
-            let names = [r.name.main, r.name.english].compactMap { $0 }
-            let titleScore = names.map { TitleMatching.similarityScore(candidate: $0, queries: queries) }.max() ?? 0
+            let primaryNames = [r.name.main, r.name.english].compactMap { $0 }
+            let aliases = r.name.alternative?.split(separator: ",").map(String.init) ?? []
+            let titleScore = (primaryNames + aliases).map { TitleMatching.similarityScore(candidate: $0, queries: queries) }.max() ?? 0
             // Require substantial word overlap so "Чёрный призыватель" never matches "Чёрный клевер".
             guard titleScore >= 0.72 else { continue }
 
             var score = titleScore * 10
             let releaseKind = animeKind(r.type?.value)
-            if kind == .movie {
-                if releaseKind == .movie { score += 3 }
-            } else if releaseKind == .series {
-                score += 3
-            } else if releaseKind == .special {
-                score -= 2
-            }
+            if let kind, let releaseKind, kind != releaseKind { continue }
+            if kind == releaseKind { score += 3 }
 
-            let titleSeason = names.compactMap(TitleMatching.extractedSeason).first
-            if targetSeason > 1 {
-                if titleSeason == targetSeason {
-                    score += 5
-                } else if titleSeason == nil || titleSeason == 1 {
-                    score -= 3
-                }
-            } else {
-                if titleSeason == nil || titleSeason == 1 {
-                    score += 2
-                } else {
-                    score -= 4
-                }
-            }
-
-            if targetSeason == 1, let year, let ry = r.year, abs(year - ry) <= 1 {
+            let titleSeason = primaryNames.compactMap(TitleMatching.extractedSeason).first
+            if kind != .movie, kind != .special, (titleSeason ?? 1) != targetSeason { continue }
+            if targetSeason == 1, let year, let ry = r.year {
+                guard abs(year - ry) <= 1 else { continue }
                 score += 1.5
             }
             if best == nil || score > best!.score {
@@ -256,19 +257,26 @@ struct AniLibriaSource {
     }
 
     func episodes(for release: Int) async throws -> [Episode] {
+        try await episodeList(for: release).episodes
+    }
+
+    func episodeList(for release: Int) async throws -> EpisodeList {
         guard release > 0 else { throw MediaLocationError.invalidCatalog }
         var lastError: Error = MediaLocationError.invalidCatalog
-        for base in Self.fallbackRoots {
-            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=episodes,is_blocked_by_geo,is_blocked_by_copyrights"),
+        for base in await orderedRoots() {
+            try Task.checkCancellation()
+            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=name,episodes,is_blocked_by_geo,is_blocked_by_copyrights"),
                   let host = url.host,
                   await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
             req.httpShouldHandleCookies = false
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
             do {
                 let data = try await boundedHTTPSData(session: session, request: req)
-                let eps = try Self.decodeEpisodes(data, release: release)
-                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(host) release=\(release) -> \(eps.count) eps")
-                return eps
+                let list = try Self.decodeEpisodeList(data, release: release)
+                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(host) release=\(release) -> \(list.episodes.count) eps")
+                await rememberAPIHost(host)
+                return list
             } catch {
                 lastError = error
                 await OnlineSessionCache.shared.recordFailure(host: host, error: error)
@@ -276,6 +284,18 @@ struct AniLibriaSource {
             }
         }
         throw lastError
+    }
+
+    private func orderedRoots() async -> [String] {
+        guard let host = await NetworkManager.shared.preferredHost(for: "AniLibria API") else { return Self.fallbackRoots }
+        let preferred = "https://\(host)"
+        guard Self.fallbackRoots.contains(preferred) else { return Self.fallbackRoots }
+        return [preferred] + Self.fallbackRoots.filter { $0 != preferred }
+    }
+
+    private func rememberAPIHost(_ host: String) async {
+        await OnlineSessionCache.shared.recordSuccess(host: host)
+        await NetworkManager.shared.rememberWorkingHost(host, for: "AniLibria API")
     }
 
     static func decodeCatalog(_ data: Data, root: String = AniLibriaSource.root) throws -> [LibraryItem] {
@@ -337,19 +357,34 @@ struct AniLibriaSource {
         }
     }
 
+    struct EpisodeList: Sendable {
+        let season: Int?
+        let episodes: [Episode]
+    }
+
     static func decodeEpisodes(_ data: Data, release: Int) throws -> [Episode] {
+        try decodeEpisodeList(data, release: release).episodes
+    }
+
+    static func decodeEpisodeList(_ data: Data, release: Int) throws -> EpisodeList {
         struct Details: Decodable {
+            let name: SearchRelease.Name?
             let episodes: [Episode]?
             let is_blocked_by_geo: Bool?
             let is_blocked_by_copyrights: Bool?
         }
         let details = try JSONDecoder().decode(Details.self, from: data)
-        guard details.is_blocked_by_copyrights != true, details.is_blocked_by_geo != true else { return [] }
+        guard details.is_blocked_by_copyrights != true, details.is_blocked_by_geo != true else {
+            return EpisodeList(season: nil, episodes: [])
+        }
         var seen = Set<String>()
-        return (details.episodes ?? []).prefix(1000).filter {
+        let episodes = (details.episodes ?? []).prefix(1000).filter {
             $0.release_id == release && $0.ordinal.isFinite && $0.ordinal >= 0 && !$0.id.isEmpty
                 && seen.insert($0.id).inserted
         }.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
+        let season = [details.name?.main, details.name?.english].compactMap { $0 }
+            .compactMap(TitleMatching.extractedSeason).first
+        return EpisodeList(season: season, episodes: episodes)
     }
 }
 

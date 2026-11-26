@@ -186,26 +186,29 @@ struct HDRezkaSource {
 
     // MARK: - Search & Page Parsing
 
-    func search(_ query: String) async throws -> [SearchResult] {
+    func search(_ query: String, accepting: ([SearchResult]) -> Bool = { !$0.isEmpty }) async throws -> [SearchResult] {
         let variants = Array(Self.queryVariants(for: query).prefix(4))
         var combined: [SearchResult] = []
         var seenURLs = Set<URL>()
 
         // 1. Live AJAX search first across clean query variants (fast ~150ms JSON/HTML snippet).
         for q in variants {
+            try Task.checkCancellation()
             let ajaxResults = await ajaxSearch(q)
             if !ajaxResults.isEmpty {
                 DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") query='\(q)' -> \(ajaxResults.count) items")
                 for r in ajaxResults where seenURLs.insert(r.url).inserted {
                     combined.append(r)
                 }
-                return combined
+                if accepting(combined) { return combined }
             }
         }
 
-        // 2. HTML search only if AJAX search yielded no results.
+        // 2. Suggestions may contain the wrong release, while full search
+        // still has the exact result. Do not stop on merely nonempty answers.
         var lastError: Error?
         for q in variants.prefix(2) {
+            try Task.checkCancellation()
             var parts = URLComponents(url: mirror.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)!
             parts.queryItems = [
                 .init(name: "do", value: "search"),
@@ -220,19 +223,19 @@ struct HDRezkaSource {
                     for r in parsed where seenURLs.insert(r.url).inserted {
                         combined.append(r)
                     }
-                    if !combined.isEmpty { return combined }
+                    if accepting(combined) { return combined }
                 } catch {
                     lastError = error
                     DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' error=\(NetworkFailureKind.classify(error).shortLabel)")
                 }
             }
         }
-        if let lastError { throw lastError }
-        return []
+        if combined.isEmpty, let lastError { throw lastError }
+        return combined
     }
 
     private func ajaxSearch(_ query: String) async -> [SearchResult] {
-        let url = mirror.appendingPathComponent("engine/ajax/search.php/")
+        let url = mirror.appendingPathComponent("engine/ajax/search.php")
         var parts = URLComponents()
         parts.queryItems = [.init(name: "q", value: query)]
         do {
@@ -304,7 +307,8 @@ struct HDRezkaSource {
         favs: String,
         isSeries: Bool,
         season: String,
-        episode: String
+        episode: String,
+        onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }
     ) async -> (links: [MediaLink], authRequired: Bool) {
         guard !translators.isEmpty else { return ([], false) }
         var collected: [MediaLink] = []
@@ -314,7 +318,7 @@ struct HDRezkaSource {
         await withTaskGroup(of: ([MediaLink], Bool).self) { group in
             var nextIndex = 0
             func enqueueNext() {
-                guard nextIndex < translators.count else { return }
+                guard !Task.isCancelled, nextIndex < translators.count else { return }
                 let tr = translators[nextIndex]
                 nextIndex += 1
                 group.addTask {
@@ -351,6 +355,7 @@ struct HDRezkaSource {
             for _ in 0..<min(maxConcurrent, translators.count) { enqueueNext() }
             for await (links, needsAuth) in group {
                 collected.append(contentsOf: links)
+                if !links.isEmpty, !Task.isCancelled { onLinks(links) }
                 if needsAuth { authRequired = true }
                 enqueueNext()
             }
@@ -364,14 +369,11 @@ struct HDRezkaSource {
 
     func resolvePartForSeason(details: PageDetails, season: Int) async -> PageDetails {
         guard !details.otherParts.isEmpty else { return details }
-        let existingSeasons = Set(details.seasons.compactMap { Int($0.id) })
+        let existingSeasons = Set(details.seasons.compactMap { Int($0.id) } + details.episodes.compactMap { Int($0.season) })
         if existingSeasons.contains(season) { return details }
 
-        let pattern = "(?:\\[(?:ТВ|TV)-?\(season)\\]|\\b\(season)\\s*(?:сезон|season)\\b)"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return details }
         for part in details.otherParts {
-            let range = NSRange(part.title.startIndex..., in: part.title)
-            if regex.firstMatch(in: part.title, range: range) != nil,
+            if TitleMatching.extractedSeason(from: part.title) == season,
                let sub = try? await fetchDetails(pageURL: part.url) {
                 return sub
             }
@@ -472,8 +474,8 @@ struct HDRezkaSource {
 
     // MARK: - Networking
 
-    private func applyAppHeadersIfNeeded(_ req: inout URLRequest, forceAppHeaders: Bool = false) {
-        if forceAppHeaders || mirror.host?.localizedCaseInsensitiveContains("hdrzk") == true {
+    private func applyAppHeadersIfNeeded(_ req: inout URLRequest) {
+        if mirror.host?.localizedCaseInsensitiveContains("hdrzk") == true {
             req.setValue("1", forHTTPHeaderField: "X-Hdrezka-Android-App")
             req.setValue(Self.androidAppVersion, forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
         }
@@ -491,13 +493,7 @@ struct HDRezkaSource {
         }
         applyAppHeadersIfNeeded(&req)
 
-        let data: Data
-        do {
-            data = try await boundedHTTPSData(session: session, request: req, limit: 3 * 1024 * 1024)
-        } catch MediaLocationError.http(403) {
-            applyAppHeadersIfNeeded(&req, forceAppHeaders: true)
-            data = try await boundedHTTPSData(session: session, request: req, limit: 3 * 1024 * 1024)
-        }
+        let data = try await boundedHTTPSData(session: session, request: req, limit: 3 * 1024 * 1024)
         let html = String(data: data, encoding: .utf8) ?? ""
         if html.contains("/.within.website/") || html.contains("Проверяем, что вы не бот") {
             throw AuthError.antiBotChallenge
@@ -555,11 +551,8 @@ struct HDRezkaSource {
         let words = withoutSeason.split(whereSeparator: \.isWhitespace)
             .map { String($0).trimmingCharacters(in: .punctuationCharacters) }
             .filter { $0.count >= 5 }
-        if words.count >= 3, let trailing = words.last {
-            // Useful when word order differs across databases (e.g. "... путь Фрирен" -> "Фрирен").
+        if words.count >= 2, let trailing = words.last {
             add(trailing)
-        } else if words.count >= 4, let longest = words.max(by: { $0.count < $1.count }) {
-            add(longest)
         }
         return out
     }
@@ -580,15 +573,21 @@ struct HDRezkaSource {
 
     static func parseQualityPlaylist(_ decoded: String) -> [(quality: String, url: String)] {
         guard !decoded.isEmpty else { return [] }
-        let segments = decoded.components(separatedBy: ",")
         var results: [(quality: String, url: String)] = []
-        for seg in segments {
-            let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { continue }
-            let rawLabel = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+        // Brackets and commas can occur inside HTML attributes in a label.
+        let pattern = #"(?:^|,)\s*\[([\s\S]{1,2048}?)\]\s*(https?://|//)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let matches = regex.matches(in: decoded, range: NSRange(decoded.startIndex..., in: decoded))
+        for (index, match) in matches.enumerated() {
+            guard let labelRange = Range(match.range(at: 1), in: decoded),
+                  let urlStart = Range(match.range(at: 2), in: decoded)?.lowerBound else { continue }
+            let rawLabel = String(decoded[labelRange])
             let label = MetadataTextCleaner.cleanQualityLabel(rawLabel)
             guard !label.isEmpty else { continue }
-            let urlsPart = String(trimmed[trimmed.index(after: close)...])
+            let end = index + 1 < matches.count
+                ? Range(matches[index + 1].range, in: decoded)?.lowerBound ?? decoded.endIndex
+                : decoded.endIndex
+            let urlsPart = String(decoded[urlStart..<end])
             let candidates = urlsPart.components(separatedBy: " or ").map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -665,15 +664,15 @@ struct HDRezkaSource {
 
     static func parseAjaxSearchHTML(_ html: String, mirror: URL) -> [SearchResult] {
         let single = html.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-        let pattern = #"<li>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</li>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let pattern = #"<li\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*(['"])(.*?)\1[^>]*>(.*?)</li\s*>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
         return regex.matches(in: single, range: NSRange(single.startIndex..., in: single)).prefix(20).enumerated().compactMap { idx, m in
-            guard let hrefR = Range(m.range(at: 1), in: single),
-                  let bodyR = Range(m.range(at: 2), in: single),
+            guard let hrefR = Range(m.range(at: 2), in: single),
+                  let bodyR = Range(m.range(at: 3), in: single),
                   let rawURL = URL(string: String(single[hrefR]), relativeTo: mirror)?.absoluteURL,
                   httpsURL(rawURL.absoluteString) != nil else { return nil }
             let body = String(single[bodyR])
-            let title = stripTags(firstCapture(#"<span class="enty"[^>]*>(.*?)</span>"#, in: body) ?? "")
+            let title = stripTags(firstCapture(#"<span\b[^>]*\bclass\s*=\s*['"][^'"]*\benty\b[^'"]*['"][^>]*>(.*?)</span>"#, in: body) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
             let stripped = stripTags(body)
@@ -693,23 +692,30 @@ struct HDRezkaSource {
         let single = html.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
         var filmID = ""
         var isSeries = false
-        var defVoice = Translator(id: "0", name: "Оригинал", isCamrip: "0", isAds: "0", isDirector: "0")
+        let voiceName = firstCapture(#"<h2[^>]*>\s*В переводе\s*</h2>\s*:?\s*</td>\s*<td[^>]*>(.*?)</td>"#, in: single)
+            .map(stripTags).flatMap(CatalogIdentity.nonblank) ?? "По умолчанию"
+        var defVoice: Translator?
+        var defaultEpisode: EpisodeItem?
 
         if let m = captures(#"initCDNSeriesEvents\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?"#, in: single) {
             isSeries = true
             filmID = m[1]
-            defVoice = Translator(id: m[2], name: "По умолчанию", isCamrip: "0", isAds: "0", isDirector: "0")
+            defVoice = Translator(id: m[2], name: voiceName, isCamrip: "0", isAds: "0", isDirector: "0")
+            if let numbers = captures(#"initCDNSeriesEvents\(\s*['"]?\d+['"]?\s*,\s*['"]?\d+['"]?\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?"#, in: single) {
+                defaultEpisode = EpisodeItem(season: numbers[1], episode: numbers[2], title: "")
+            }
         } else if let m = captures(#"initCDNMoviesEvents\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?"#, in: single) {
             filmID = m[1]
-            defVoice = Translator(id: m[2], name: "По умолчанию", isCamrip: m[3], isAds: m[4], isDirector: m[5])
+            defVoice = Translator(id: m[2], name: voiceName, isCamrip: m[3], isAds: m[4], isDirector: m[5])
         } else if let m = captures(#"initCDNMoviesEvents\(\s*['"]?(\d+)['"]?\s*,\s*['"]?(\d+)['"]?"#, in: single) {
             filmID = m[1]
-            defVoice = Translator(id: m[2], name: "По умолчанию", isCamrip: "0", isAds: "0", isDirector: "0")
+            defVoice = Translator(id: m[2], name: voiceName, isCamrip: "0", isAds: "0", isDirector: "0")
         }
 
         var translators = parseTranslators(in: single)
         let seasons = parseSeasons(in: single)
-        let episodes = parseEpisodes(in: single)
+        var episodes = parseEpisodes(in: single)
+        if episodes.isEmpty, let defaultEpisode { episodes = [defaultEpisode] }
         if !seasons.isEmpty || !episodes.isEmpty { isSeries = true }
 
         if filmID.isEmpty, !translators.isEmpty,
@@ -718,12 +724,15 @@ struct HDRezkaSource {
             filmID = fallbackID
         }
         guard !filmID.isEmpty else { return nil }
-        if translators.isEmpty { translators = [defVoice] }
+        if let defVoice, !translators.contains(where: { $0.id == defVoice.id }) {
+            translators.insert(defVoice, at: 0)
+        }
 
         let favs = firstCapture(#"id="ctrl_favs"[^>]*value="([^"]*)""#, in: single)
             ?? firstCapture(#"value="([^"]*)"[^>]*id="ctrl_favs""#, in: single)
             ?? ""
-        let blocked = single.contains("b-player__restricted__block_message")
+        let blocked = single.range(of: #"<[a-z][^>]*\bclass\s*=\s*['"][^'"]*\bb-player__restricted__block_message\b[^'"]*['"]"#,
+                                   options: [.regularExpression, .caseInsensitive]) != nil
         let otherParts = parseOtherParts(in: single, mirror: mirror)
 
         return PageDetails(pageURL: pageURL ?? mirror, filmID: filmID, isSeries: isSeries, favs: favs,
@@ -733,32 +742,50 @@ struct HDRezkaSource {
 
     static func parseTranslators(in html: String) -> [Translator] {
         // Match <li>, <a>, <div>, or <span> translator items across both classic and mobile/premium templates.
-        let pattern = #"<(li|a|div|span)\b([^>]*\bdata-translator_id\s*=\s*['"]?\d+['"]?[^>]*)>([\s\S]*?)</\1>"#
+        let pattern = #"<(li|a|div|span|button|option)\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
-        var seen = Set<String>()
+        var seen = Set<Translator>()
         var translators: [Translator] = []
-        for m in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+        let matches = regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).filter { m in
+            Range(m.range(at: 2), in: html).map { html[$0].localizedCaseInsensitiveContains("data-translator_id") } ?? false
+        }
+        for (index, m) in matches.enumerated() {
             guard let attrR = Range(m.range(at: 2), in: html),
-                  let bodyR = Range(m.range(at: 3), in: html) else { continue }
+                  let tagR = Range(m.range(at: 1), in: html),
+                  let start = Range(m.range, in: html)?.upperBound else { continue }
             let attrs = String(html[attrR])
-            let body = String(html[bodyR])
-            guard let id = firstCapture(#"data-translator_id\s*=\s*['"]?(\d+)['"]?"#, in: attrs) else { continue }
-            let attrTitle = firstCapture(#"title\s*=\s*['"]([^'"]+)['"]"#, in: attrs)
+            guard let id = attribute("data-translator_id", in: attrs), !id.isEmpty,
+                  id.utf8.allSatisfy({ (48...57).contains($0) }) else { continue }
+            let end = index + 1 < matches.count
+                ? Range(matches[index + 1].range, in: html)?.lowerBound ?? html.endIndex : html.endIndex
+            let bodyRange = start..<end
+            let close = html.range(of: "</\(html[tagR])>", options: .caseInsensitive, range: bodyRange)
+            let body = close.map { String(html[start..<$0.lowerBound]) } ?? ""
+            let attrTitle = attribute("title", in: attrs)
                 .map { MetadataTextCleaner.cleanQualityLabel($0) }
             let bodyText = MetadataTextCleaner.cleanQualityLabel(body)
-            let imgAlt = firstCapture(#"<img\b[^>]*\balt\s*=\s*['"]([^'"]+)['"]"#, in: body)
-                .map { MetadataTextCleaner.cleanQualityLabel($0) }
-            let rawName = [attrTitle, bodyText, imgAlt]
+            let images = (try? NSRegularExpression(pattern: #"<img\b((?:[^"'<>]|"[^"]*"|'[^']*')*)>"#, options: .caseInsensitive))?
+                .matches(in: body, range: NSRange(body.startIndex..., in: body)) ?? []
+            let languages = images.compactMap { match -> String? in
+                guard let r = Range(match.range(at: 1), in: body) else { return nil }
+                let attrs = String(body[r])
+                return (attribute("title", in: attrs) ?? attribute("alt", in: attrs))
+                    .map(MetadataTextCleaner.cleanQualityLabel).flatMap(CatalogIdentity.nonblank)
+            }
+            guard var name = [attrTitle, bodyText, languages.first]
                 .compactMap { $0 }
-                .first { !$0.isEmpty } ?? ""
-            guard !rawName.isEmpty, seen.insert(id).inserted else { continue }
-            translators.append(Translator(
+                .first(where: { !$0.isEmpty }) else { continue }
+            for language in languages where !name.localizedCaseInsensitiveContains(language) {
+                name += " (\(language))"
+            }
+            let translator = Translator(
                 id: id,
-                name: rawName,
-                isCamrip: firstCapture(#"data-camrip\s*=\s*['"]?([^'"\s>]*)['"]?"#, in: attrs) ?? "0",
-                isAds: firstCapture(#"data-ads\s*=\s*['"]?([^'"\s>]*)['"]?"#, in: attrs) ?? "0",
-                isDirector: firstCapture(#"data-director\s*=\s*['"]?([^'"\s>]*)['"]?"#, in: attrs) ?? "0"
-            ))
+                name: name,
+                isCamrip: attribute("data-camrip", in: attrs) ?? "0",
+                isAds: attribute("data-ads", in: attrs) ?? "0",
+                isDirector: attribute("data-director", in: attrs) ?? "0"
+            )
+            if seen.insert(translator).inserted { translators.append(translator) }
         }
         return translators
     }
@@ -792,17 +819,23 @@ struct HDRezkaSource {
     }
 
     private static func parseOtherParts(in html: String, mirror: URL) -> [(title: String, url: URL)] {
-        let pattern = #"<div\b([^>]*\bb-post__partcontent_item\b[^>]*)>(.*?)</div>"#
+        let pattern = #"<(?:div|a|li)\b([^>]*\bb-post__partcontent_item\b[^>]*)>(.*?)(?=<\s*(?:div|a|li)\b[^>]*\bb-post__partcontent_item\b|</(?:div|li|a)>)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
             guard let attrR = Range(m.range(at: 1), in: html),
                   let tR = Range(m.range(at: 2), in: html),
-                  let urlStr = firstCapture(#"data-url="([^"]+)""#, in: String(html[attrR])),
+                  let urlStr = attribute("data-url", in: String(html[attrR])) ?? attribute("href", in: String(html[attrR])),
                   let raw = URL(string: urlStr, relativeTo: mirror)?.absoluteURL,
                   httpsURL(raw.absoluteString) != nil else { return nil }
             let title = stripTags(String(html[tR])).trimmingCharacters(in: .whitespacesAndNewlines)
             return (title, rewriteToMirror(raw, mirror: mirror))
         }
+    }
+
+    private static func attribute(_ name: String, in attributes: String) -> String? {
+        let pattern = #"(?i)(?:^|\s)"# + NSRegularExpression.escapedPattern(for: name)
+            + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
+        return captures(pattern, in: attributes)?.dropFirst().first
     }
 
     private static func firstCapture(_ pattern: String, in text: String) -> String? {

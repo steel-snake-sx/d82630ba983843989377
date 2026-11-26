@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 /// Lightweight local HTTP/1.1 loopback proxy on `127.0.0.1` for online HLS streams
-/// that need persistent `Referer`/`Origin` headers, query-param cleanup, or automatic
+/// that need persistent `Referer`/`Origin` headers or automatic
 /// direct-node fallback (such as AniLibria `cache.libria.fun` -> `cache1..8.libria.fun`),
 /// eliminating `avformat can't open input` in KSPlayer/AVPlayer.
 final class StreamProxyServer: @unchecked Sendable {
@@ -87,26 +87,18 @@ final class StreamProxyServer: @unchecked Sendable {
         return false
     }
 
-    /// Rewrites an AniLibria / generic `.m3u8` URL into ordered candidate URLs
-    /// (stripping transient ad query parameters and offering direct `cache1..8` nodes).
+    /// Only a legacy, unsigned AniLibria playlist can use a known alternative
+    /// origin on a transport failure. Do not strip parameters or rewrite the
+    /// host of a signed URL, segment, encryption key, or initialization map.
     static func candidateURLs(for original: URL) -> [URL] {
         var candidates: [URL] = [original]
-        if var comps = URLComponents(url: original, resolvingAgainstBaseURL: false), comps.query != nil {
-            comps.query = nil
-            if let clean = comps.url, !candidates.contains(clean) {
-                candidates.append(clean)
-            }
-        }
-        if let host = original.host?.lowercased(), host == "cache.libria.fun" {
+        if original.query == nil, original.pathExtension.lowercased() == "m3u8",
+           original.host?.lowercased() == "cache.libria.fun" {
             for node in 1...8 {
                 if var comps = URLComponents(url: original, resolvingAgainstBaseURL: false) {
                     comps.host = "cache\(node).libria.fun"
                     if let nodeURL = comps.url, !candidates.contains(nodeURL) {
                         candidates.append(nodeURL)
-                    }
-                    comps.query = nil
-                    if let cleanNode = comps.url, !candidates.contains(cleanNode) {
-                        candidates.append(cleanNode)
                     }
                 }
             }
@@ -217,11 +209,9 @@ final class StreamProxyServer: @unchecked Sendable {
         let candidates = Self.candidateURLs(for: url)
         var lastError: Error = MediaLocationError.invalidCatalog
         for candidate in candidates {
-            var req = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            try Task.checkCancellation()
+            var req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 10)
             req.httpMethod = method == "HEAD" ? "GET" : method
-            for (k, v) in NetworkManager.playbackHeaders(for: candidate, hint: sourceHint) {
-                req.setValue(v, forHTTPHeaderField: k)
-            }
             if let rangeHeader { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
 
             do {
@@ -238,6 +228,7 @@ final class StreamProxyServer: @unchecked Sendable {
                     return (data, final, ctype, http.statusCode)
                 }
                 lastError = MediaLocationError.http(http.statusCode)
+                if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 451 { break }
             } catch {
                 lastError = error
             }

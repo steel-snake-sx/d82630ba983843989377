@@ -174,14 +174,7 @@ enum HLSOfflinePlaylist {
     static func pickMasterVariant(_ variants: [Variant], preferredQuality: String) -> Variant? {
         guard !variants.isEmpty else { return nil }
         if let targetHeight = DisplayQualityFilter.height(from: preferredQuality) {
-            if let exact = variants.filter({ $0.height == targetHeight }).max(by: { $0.bandwidth < $1.bandwidth }) {
-                return exact
-            }
-            if let lower = variants.filter({ ($0.height ?? 0) <= targetHeight }).max(by: {
-                ($0.height ?? 0, $0.bandwidth) < ($1.height ?? 0, $1.bandwidth)
-            }) {
-                return lower
-            }
+            return variants.filter { $0.height == targetHeight }.max(by: { $0.bandwidth < $1.bandwidth })
         }
         return variants.max(by: { $0.bandwidth < $1.bandwidth })
     }
@@ -275,18 +268,13 @@ final class DownloadManager: NSObject, ObservableObject {
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
-    private lazy var hlsSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 120
-        return URLSession(configuration: config)
-    }()
+    private let hlsSession: URLSession
 
     private let useBackgroundSession: Bool
 
-    init(indexFileURL: URL? = nil, useBackgroundSession: Bool = false) {
+    init(indexFileURL: URL? = nil, useBackgroundSession: Bool = false, hlsSession: URLSession? = nil) {
         self.useBackgroundSession = useBackgroundSession
+        self.hlsSession = hlsSession ?? NetworkManager.sourceSession
         let support = StoragePaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.indexFileURL = indexFileURL ?? support.appendingPathComponent("downloads-index-v1.json")
@@ -512,12 +500,51 @@ final class DownloadManager: NSObject, ObservableObject {
         do {
             try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
-            let (masterText, resolvedMasterURL) = try await fetchTextWithFallback(url: masterURL, sourceHint: item.sourceName)
+            do {
+                try await saveHLS(item: item, masterURL: masterURL, folderURL: folderURL, folderRel: folderRel)
+            } catch let error as HLSHTTPFailure where error.status == 403 && error.stage != "плейлист"
+                && item.sourceName.localizedCaseInsensitiveContains("AniLibria") {
+                // A queued/paused transfer can outlive the CDN's playlist
+                // references. Re-read the same rendition once; never edit
+                // signatures or retry with a smaller resolution.
+                try await saveHLS(item: item, masterURL: masterURL, folderURL: folderURL, folderRel: folderRel)
+            }
+        } catch is CancellationError {
+            // Paused or cancelled cleanly; retain partial segments for pause/resume.
+        } catch {
+            guard !Task.isCancelled else { return }
+            DebugDiagnosticsStore.log("Загрузки", "HLS \(item.quality) id=\(itemID.uuidString.prefix(8)) err=\(error.localizedDescription)")
+            markFailed(id: itemID, message: error.localizedDescription)
+        }
+    }
+
+    private struct HLSHTTPFailure: LocalizedError {
+        let status: Int
+        let stage: String
+        let host: String
+        var errorDescription: String? { "\(stage) · \(host): HTTP \(status)." }
+    }
+
+    private enum HLSQualityError: LocalizedError {
+        case unavailable(String)
+        var errorDescription: String? {
+            switch self {
+            case .unavailable(let quality): return "В плейлисте нет выбранного качества \(quality)."
+            }
+        }
+    }
+
+    private func saveHLS(item: DownloadItem, masterURL: URL, folderURL: URL, folderRel: String) async throws {
+            let itemID = item.id
+            let (masterText, resolvedMasterURL) = try await fetchTextWithFallback(url: masterURL, sourceHint: item.sourceName, stage: "плейлист")
             let variants = HLSOfflinePlaylist.parseMasterVariants(masterText, baseURL: resolvedMasterURL)
             let mediaURL: URL
             let mediaText: String
-            if let chosen = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality) {
-                let fetched = try await fetchTextWithFallback(url: chosen.url, sourceHint: item.sourceName)
+            if masterText.contains("#EXT-X-STREAM-INF:") {
+                guard let chosen = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality) else {
+                    throw HLSQualityError.unavailable(item.quality)
+                }
+                let fetched = try await fetchTextWithFallback(url: chosen.url, sourceHint: item.sourceName, stage: "плейлист качества")
                 mediaText = fetched.0
                 mediaURL = fetched.1
             } else {
@@ -526,7 +553,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
 
             let parsed = HLSOfflinePlaylist.parseMediaPlaylist(mediaText, baseURL: mediaURL)
-            guard !parsed.segmentURLs.isEmpty else {
+            guard !parsed.segmentURLs.isEmpty, mediaText.contains("#EXT-X-ENDLIST") else {
                 throw URLError(.cannotParseResponse)
             }
 
@@ -537,7 +564,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 try Task.checkCancellation()
                 let name = "key_\(i).bin"
                 let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, sourceHint: item.sourceName)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, sourceHint: item.sourceName, stage: "ключ")
                 replacements[keyURL] = name
             }
 
@@ -545,7 +572,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 try Task.checkCancellation()
                 let name = "init_\(i).mp4"
                 let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, sourceHint: item.sourceName)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, sourceHint: item.sourceName, stage: "инициализация")
                 replacements[mapURL] = name
             }
 
@@ -558,7 +585,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 let ext = segURL.pathExtension.isEmpty ? "ts" : segURL.pathExtension
                 let segName = String(format: "seg_%05d.%@", index, ext)
                 let segDest = folderURL.appendingPathComponent(segName)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, sourceHint: item.sourceName)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, sourceHint: item.sourceName, stage: "сегмент \(index + 1)")
                 replacements[segURL] = segName
 
                 let progress = Double(index + 1) / Double(totalCount)
@@ -578,65 +605,56 @@ final class DownloadManager: NSObject, ObservableObject {
             let localPlaylistURL = StoragePaths.downloadsDirectory.appendingPathComponent(localPlaylistRel)
             try Data(localPlaylist.utf8).write(to: localPlaylistURL, options: .atomic)
 
+            try Task.checkCancellation()
             markCompleted(id: itemID, relativePath: localPlaylistRel, finalBytes: StorageManager.directorySize(at: folderURL))
-        } catch is CancellationError {
-            // Paused or cancelled cleanly; retain partial segments for pause/resume.
-        } catch {
-            DebugDiagnosticsStore.log("Загрузки", "HLS ошибка id=\(itemID.uuidString.prefix(8)) err=\(error.localizedDescription)")
-            markFailed(id: itemID, message: error.localizedDescription)
-        }
     }
 
-    private func fetchTextWithFallback(url: URL, sourceHint: String) async throws -> (String, URL) {
-        let candidates = StreamProxyServer.candidateURLs(for: url)
-        var lastError: Error = URLError(.badURL)
-        for candidate in candidates {
-            var req = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            for (k, v) in NetworkManager.playbackHeaders(for: candidate, hint: sourceHint) {
-                req.setValue(v, forHTTPHeaderField: k)
-            }
-            do {
-                let (data, response) = try await hlsSession.data(for: req)
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    lastError = MediaLocationError.http(http.statusCode)
-                    continue
-                }
-                if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return (text, response.url ?? candidate)
-                }
-            } catch {
-                lastError = error
-            }
+    private func fetchTextWithFallback(url: URL, sourceHint: String, stage: String) async throws -> (String, URL) {
+        let (data, finalURL) = try await fetchHLSResource(url: url, sourceHint: sourceHint, stage: stage)
+        guard let text = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))),
+              text.components(separatedBy: .newlines).first == "#EXTM3U" else {
+            throw URLError(.cannotParseResponse)
         }
-        throw lastError
+        return (text, finalURL)
     }
 
-    private func downloadSegmentIfNeeded(from url: URL, to destination: URL, sourceHint: String) async throws -> Int64 {
+    private func downloadSegmentIfNeeded(from url: URL, to destination: URL, sourceHint: String, stage: String) async throws -> Int64 {
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path),
            let attrs = try? fm.attributesOfItem(atPath: destination.path),
            let existingSize = attrs[.size] as? Int64, existingSize > 0 {
             return existingSize
         }
-        let candidates = StreamProxyServer.candidateURLs(for: url)
+        let (data, _) = try await fetchHLSResource(url: url, sourceHint: sourceHint, stage: stage)
+        try Task.checkCancellation()
+        try data.write(to: destination, options: .atomic)
+        return Int64(data.count)
+    }
+
+    private func fetchHLSResource(url: URL, sourceHint: String, stage: String) async throws -> (Data, URL) {
+        guard httpsURL(url.absoluteString) != nil else { throw URLError(.badURL) }
         var lastError: Error = URLError(.cannotLoadFromNetwork)
-        for candidate in candidates {
-            var req = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-            for (k, v) in NetworkManager.playbackHeaders(for: candidate, hint: sourceHint) {
-                req.setValue(v, forHTTPHeaderField: k)
-            }
+        for candidate in StreamProxyServer.candidateURLs(for: url) {
+            try Task.checkCancellation()
+            let req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 20)
             do {
                 let (data, response) = try await hlsSession.data(for: req)
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    lastError = MediaLocationError.http(http.statusCode)
+                guard let http = response as? HTTPURLResponse, let final = http.url,
+                      httpsURL(final.absoluteString) != nil else { throw URLError(.badServerResponse) }
+                if !(200...299).contains(http.statusCode) {
+                    let error = HLSHTTPFailure(status: http.statusCode, stage: stage, host: final.host ?? "")
+                    if [401, 403, 451].contains(http.statusCode) { throw error }
+                    lastError = error
                     continue
                 }
                 guard !data.isEmpty else {
                     lastError = URLError(.zeroByteResource)
                     continue
                 }
-                try data.write(to: destination, options: .atomic)
-                return Int64(data.count)
+                return (data, final)
+            } catch let error as HLSHTTPFailure {
+                throw error
             } catch {
                 lastError = error
             }

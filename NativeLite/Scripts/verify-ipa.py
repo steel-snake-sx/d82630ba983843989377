@@ -13,6 +13,7 @@ parser.add_argument("--build", required=True)
 parser.add_argument("--sha256", help="optional SHA-256 from the build run")
 parser.add_argument("--with-torrent", action="store_true",
                     help="require native torrent link evidence and bundled notices")
+parser.add_argument("--display-name", default="iLampa Lite")
 args = parser.parse_args()
 
 root = "Payload/NativeLite.app/"
@@ -47,7 +48,7 @@ with ZipFile(args.ipa) as ipa:
     info = plistlib.loads(ipa.read(root + "Info.plist"))
     expected = {
         "CFBundleIdentifier": "com.steelsnake.ilampa.lite",
-        "CFBundleDisplayName": "iLampa Lite",
+        "CFBundleDisplayName": args.display_name,
         "CFBundleExecutable": "NativeLite",
         "CFBundleVersion": args.build,
         "MinimumOSVersion": "18.0",

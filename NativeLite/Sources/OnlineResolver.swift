@@ -20,7 +20,7 @@ enum TitleMatching {
         let numericPatterns = [
             #"\[(?:тв|tv)[-\s]*(\d+)\]"#,
             #"\b(\d+)(?:st|nd|rd|th)?\s*(?:сезон|season)\b"#,
-            #"\b(?:season|сезон|часть|part)[-\s]*(\d+)\b"#,
+            #"\b(?:season|сезон)[-\s]*(\d+)\b"#,
             #"(?:^|\s)(?:тв|tv)[-\s]*(\d+)\b"#,
             #"\s(\d+)$"#
         ]
@@ -48,6 +48,13 @@ enum TitleMatching {
 
     static func inferredTitleSeason(for item: LibraryItem) -> Int? {
         extractedSeason(from: item.title) ?? item.originalTitle.flatMap(extractedSeason)
+    }
+
+    static func withoutSeasonSuffix(_ title: String) -> String {
+        title.replacingOccurrences(
+            of: #"(?i)\s+(?:\[(?:тв|tv)[-\s]*\d+\]|\d+(?:st|nd|rd|th)?\s+(?:сезон|season)|(?:season|сезон|тв|tv)[-\s]*\d+|\d+|ii|iii|iv|v)$"#,
+            with: "", options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Resolves standalone sequel cards (e.g. Shikimori "Фрирен 2" with UI season=1)
@@ -93,8 +100,8 @@ actor OnlineSessionCache {
     struct HDRezkaCachedMatch: Sendable {
         let mirror: String
         let match: HDRezkaSource.SearchResult
-        let details: HDRezkaSource.PageDetails?
-        let filmID: String?
+        let details: HDRezkaSource.PageDetails
+        let matchSeason: Int?
     }
 
     private let cacheTTL: TimeInterval = 300
@@ -129,6 +136,10 @@ actor OnlineSessionCache {
 
     func recordSuccess(host: String) {
         failedHosts.removeValue(forKey: host.lowercased())
+    }
+
+    func clearRouteFailures() {
+        failedHosts.removeAll()
     }
 
     func clearAll() {
@@ -259,9 +270,9 @@ struct OnlineResolver {
                             await resolveHDRezkaWithFallback(
                                 item: item,
                                 titles: titleCandidates,
-                                uiSeason: season,
                                 effectiveSeason: effectiveSeason,
-                                episode: episode
+                                episode: episode,
+                                onLinks: { continuation.yield(("HDRezka", $0, nil)) }
                             )
                         }
                     }
@@ -274,7 +285,8 @@ struct OnlineResolver {
                     }
 
                     // 5. AniLibria
-                    if config.aniLibriaEnabled, isAnime, !titleCandidates.isEmpty {
+                    if config.aniLibriaEnabled, (isAnime || (item.kind == .series && item.genres?.isEmpty != false)),
+                       !titleCandidates.isEmpty {
                         let targetEp = episode ?? 1
                         group.addTask {
                             await resolveAniLibria(item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp)
@@ -285,7 +297,10 @@ struct OnlineResolver {
                     if config.anixartKodikEnabled, isAnime, !titleCandidates.isEmpty {
                         let targetEp = episode ?? 1
                         group.addTask {
-                            await resolveAnixartKodik(item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp)
+                            await resolveAnixartKodik(
+                                item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp,
+                                onLinks: { continuation.yield(("Kodik", $0, nil)) }
+                            )
                         }
                     }
 
@@ -458,34 +473,35 @@ struct OnlineResolver {
     private func resolveAniLibria(item: LibraryItem, titles: [String], season: Int?, episode: Int) async -> (String, [MediaLink], String?) {
         let al = AniLibriaSource(session: session)
         let cacheKey = "\(item.id)|\(season ?? 0)"
-        var cachedEpisodes = await OnlineSessionCache.shared.getAniLibria(key: cacheKey)
-
-        if cachedEpisodes == nil {
-            var releaseIDs: [Int] = []
-            if let matched = await al.findBestRelease(queries: titles, year: item.year, season: season, kind: item.kind) {
-                releaseIDs.append(matched.id)
-            } else if let direct = item.aniLibriaIDs, !direct.isEmpty {
-                releaseIDs.append(contentsOf: direct.prefix(2))
-            }
-            for rid in releaseIDs {
-                if let eps = try? await al.episodes(for: rid), !eps.isEmpty {
-                    cachedEpisodes = eps
-                    await OnlineSessionCache.shared.setAniLibria(eps, key: cacheKey)
-                    break
-                }
-            }
+        func links(in episodes: [AniLibriaSource.Episode]) -> [MediaLink] {
+            (episodes.first { $0.ordinal == Double(episode) }
+                ?? (episodes.count == 1 && item.kind == .movie ? episodes.first : nil))?.links ?? []
         }
-
-        guard let episodes = cachedEpisodes else { return ("AniLibria", [], nil) }
-        if let ep = episodes.first(where: { abs($0.ordinal - Double(episode)) < 0.01 })
-            ?? episodes.first(where: { Int($0.ordinal.rounded()) == episode })
-            ?? (episodes.count == 1 && item.kind == .movie ? episodes.first : nil) {
-            return ("AniLibria", ep.links, nil)
+        if let cached = await OnlineSessionCache.shared.getAniLibria(key: cacheKey), !links(in: cached).isEmpty {
+            return ("AniLibria", links(in: cached), nil)
+        }
+        // A single catalog-linked release is already an exact identity for
+        // that card's own season, not for every season of a merged TV series.
+        let direct = item.aniLibriaIDs ?? []
+        let ownSeason = TitleMatching.inferredTitleSeason(for: item) ?? 1
+        let directID = direct.count == 1 && ownSeason == (season ?? 1) ? direct.first : nil
+        if let directID, let eps = try? await al.episodes(for: directID), !links(in: eps).isEmpty {
+            await OnlineSessionCache.shared.setAniLibria(eps, key: cacheKey)
+            return ("AniLibria", links(in: eps), nil)
+        }
+        if let matched = await al.findBestRelease(queries: titles, year: item.year, season: season, kind: item.kind),
+           matched.id != directID, let eps = try? await al.episodes(for: matched.id) {
+            let found = links(in: eps)
+            if !found.isEmpty {
+                await OnlineSessionCache.shared.setAniLibria(eps, key: cacheKey)
+                return ("AniLibria", found, nil)
+            }
         }
         return ("AniLibria", [], nil)
     }
 
-    private func resolveAnixartKodik(item: LibraryItem, titles: [String], season: Int?, episode: Int) async -> (String, [MediaLink], String?) {
+    private func resolveAnixartKodik(item: LibraryItem, titles: [String], season: Int?, episode: Int,
+                                    onLinks: @escaping @Sendable ([MediaLink]) -> Void) async -> (String, [MediaLink], String?) {
         let anixart = AnixartSource(session: session)
         let cacheKey = "\(item.id)|\(season ?? 0)"
         let releaseID: Int
@@ -497,8 +513,8 @@ struct OnlineResolver {
         } else {
             return ("Kodik", [], nil)
         }
-        let links = await anixart.resolveStreams(releaseID: releaseID, episode: episode)
-        return ("Kodik", links, nil)
+        _ = await anixart.resolveStreams(releaseID: releaseID, episode: episode, onLinks: onLinks)
+        return ("Kodik", [], nil)
     }
 
     private func resolveKodikAPI(token: String, titles: [String], uiSeason: Int?, effectiveSeason: Int?, episode: Int?) async -> (String, [MediaLink], String?) {
@@ -567,124 +583,83 @@ struct OnlineResolver {
     private func resolveHDRezkaWithFallback(
         item: LibraryItem,
         titles: [String],
-        uiSeason: Int?,
         effectiveSeason: Int?,
-        episode: Int?
+        episode: Int?,
+        onLinks: @escaping @Sendable ([MediaLink]) -> Void
     ) async -> (String, [MediaLink], String?) {
         let targetSeason = effectiveSeason ?? 1
-        let isLikelySeries = item.kind == .series || effectiveSeason != nil || uiSeason != nil
+        let isLikelySeries = item.kind == .series || effectiveSeason != nil
         let cacheKey = "\(item.id)|s\(targetSeason)|m\(config.hdRezkaMirror)|auth\(!config.hdRezkaCookies.isEmpty)"
-
-        if let cached = await OnlineSessionCache.shared.getHDRezka(key: cacheKey) {
-            let source = HDRezkaSource(session: session, mirrorString: cached.mirror, cookieHeader: config.hdRezkaCookies)
-            if let details = cached.details {
-                let links = await resolveHDRezkaEpisodeOrMovie(
-                    source: source,
-                    details: details,
-                    targetSeason: targetSeason,
-                    uiSeason: uiSeason,
-                    episode: episode
-                )
-                if !links.isEmpty { return ("HDRezka", links, nil) }
-            } else if let filmID = cached.filmID {
-                let direct = await source.resolveDirectByFilmID(
-                    filmID: filmID,
-                    pageURL: cached.match.url,
-                    isSeries: isLikelySeries,
-                    season: targetSeason,
-                    episode: episode,
-                    alternateSeason: uiSeason
-                )
-                if !direct.links.isEmpty { return ("HDRezka", direct.links, nil) }
-            }
+        let configuredMirror = HDRezkaSource(session: session, mirrorString: config.hdRezkaMirror).mirror
+        func sourceForMirror(_ mirror: String) -> HDRezkaSource {
+            let anonymous = HDRezkaSource(session: session, mirrorString: mirror)
+            let cookie = anonymous.mirror.host == configuredMirror.host && anonymous.mirror.port == configuredMirror.port
+                ? config.hdRezkaCookies : ""
+            return HDRezkaSource(session: session, mirrorString: mirror, cookieHeader: cookie)
         }
 
-        let configuredTrimmed = config.hdRezkaMirror.trimmingCharacters(in: .whitespacesAndNewlines)
-        var mirrorCandidates: [String] = []
+        if let cached = await OnlineSessionCache.shared.getHDRezka(key: cacheKey) {
+            let result = await resolveHDRezkaEpisodeOrMovie(
+                source: sourceForMirror(cached.mirror), details: cached.details,
+                matchSeason: cached.matchSeason,
+                targetSeason: targetSeason, episode: episode, onLinks: onLinks
+            )
+            if !result.links.isEmpty { return ("HDRezka", [], Self.rezkaAuthWarning(result.authRequired)) }
+        }
+
+        var mirrorCandidates = [configuredMirror.absoluteString]
         if let preferred = await MainActor.run(body: { NetworkManager.shared.preferredHost(for: "HDRezka") }) {
             mirrorCandidates.append("https://\(preferred)")
         }
-        if !configuredTrimmed.isEmpty && !configuredTrimmed.localizedCaseInsensitiveContains("rezka.ag") {
-            mirrorCandidates.append(configuredTrimmed)
-        }
-        mirrorCandidates.append("https://hdrzk.org")
-        if !configuredTrimmed.isEmpty {
-            mirrorCandidates.append(configuredTrimmed)
-        }
-        mirrorCandidates.append("https://rezka.ag")
+        mirrorCandidates += HDRezkaSource.fallbackMirrors.map(\.absoluteString)
 
         var seenMirrors = Set<String>()
         let orderedMirrors = mirrorCandidates.filter { seenMirrors.insert($0.lowercased()).inserted }
 
         var lastWarning: String?
         for mirrorStr in orderedMirrors {
-            let source = HDRezkaSource(session: session, mirrorString: mirrorStr, cookieHeader: config.hdRezkaCookies)
+            guard !Task.isCancelled else { break }
+            let source = sourceForMirror(mirrorStr)
             if let host = source.mirror.host, await OnlineSessionCache.shared.shouldSkip(host: host) {
                 continue
             }
             do {
-                guard let match = try await findRezkaMatch(source: source, titles: titles, year: item.year, season: effectiveSeason) else {
+                guard let match = try await findRezkaMatch(
+                    source: source, titles: titles, year: item.year, season: effectiveSeason, isSeries: isLikelySeries
+                ) else {
                     continue
                 }
-                let matchSeries = isLikelySeries || TitleMatching.extractedSeason(from: match.title) != nil
-
-                do {
-                    if let initialDetails = try await source.fetchDetails(pageURL: match.url) {
-                        let details = await source.resolvePartForSeason(details: initialDetails, season: targetSeason)
-                        if details.isBlocked {
-                            lastWarning = "HDRezka: контент недоступен для текущего региона или требует авторизации."
-                            continue
-                        }
-                        let links = await resolveHDRezkaEpisodeOrMovie(
-                            source: source,
-                            details: details,
-                            targetSeason: targetSeason,
-                            uiSeason: uiSeason,
-                            episode: episode
-                        )
-                        if !links.isEmpty {
-                            await OnlineSessionCache.shared.setHDRezka(
-                                .init(mirror: mirrorStr, match: match, details: details, filmID: details.filmID),
-                                key: cacheKey
-                            )
-                            if let host = source.mirror.host {
-                                await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
-                            }
-                            return ("HDRezka", links, nil)
-                        }
-                    }
-                } catch {
-                    DebugDiagnosticsStore.log("HDRezka", "stage=pageError domain=\(source.mirror.host ?? "") err=\(NetworkFailureKind.classify(error).shortLabel) -> пробуем direct AJAX")
+                guard let initial = try await source.fetchDetails(pageURL: match.url) else { continue }
+                guard !initial.isBlocked else {
+                    lastWarning = "HDRezka: страница недоступна для текущего региона или аккаунта."
+                    continue
                 }
-
-                // Direct AJAX fallback by filmID when detail HTML is blocked by 403/Anubis
-                if let filmID = HDRezkaSource.extractFilmID(from: match.url) ?? (match.id.allSatisfy(\.isNumber) ? match.id : nil) {
-                    let direct = await source.resolveDirectByFilmID(
-                        filmID: filmID,
-                        pageURL: match.url,
-                        isSeries: matchSeries,
-                        season: targetSeason,
-                        episode: episode,
-                        alternateSeason: uiSeason
+                let details = isLikelySeries ? await source.resolvePartForSeason(details: initial, season: targetSeason) : initial
+                guard !details.isBlocked, details.isSeries == isLikelySeries else { continue }
+                let matchSeason = details.pageURL == initial.pageURL
+                    ? TitleMatching.extractedSeason(from: match.title) : targetSeason
+                let result = await resolveHDRezkaEpisodeOrMovie(
+                    source: source, details: details, matchSeason: matchSeason,
+                    targetSeason: targetSeason, episode: episode, onLinks: onLinks
+                )
+                lastWarning = Self.rezkaAuthWarning(result.authRequired) ?? lastWarning
+                if !result.links.isEmpty {
+                    await OnlineSessionCache.shared.setHDRezka(
+                        .init(mirror: mirrorStr, match: match, details: details, matchSeason: matchSeason), key: cacheKey
                     )
-                    if !direct.links.isEmpty {
-                        await OnlineSessionCache.shared.setHDRezka(
-                            .init(mirror: mirrorStr, match: match, details: nil, filmID: filmID),
-                            key: cacheKey
-                        )
-                        if let host = source.mirror.host {
-                            await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
-                        }
-                        return ("HDRezka", direct.links, nil)
+                    if let host = source.mirror.host {
+                        await OnlineSessionCache.shared.recordSuccess(host: host)
+                        await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
                     }
-                    if direct.authRequired && config.hdRezkaCookies.isEmpty {
-                        lastWarning = "HDRezka: для сериалов на этом зеркале требуется вход в аккаунт (Настройки → Источники → HDRezka)."
-                    }
+                    return ("HDRezka", [], Self.rezkaAuthWarning(result.authRequired))
                 }
             } catch let err as HDRezkaSource.AuthError {
                 lastWarning = err.localizedDescription
                 DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") AuthError=\(err.localizedDescription)")
             } catch {
+                if case MediaLocationError.http(let status) = error {
+                    lastWarning = "HDRezka: \(source.mirror.host ?? "зеркало") ответило HTTP \(status)."
+                }
                 if let host = source.mirror.host {
                     await OnlineSessionCache.shared.recordFailure(host: host, error: error)
                 }
@@ -697,79 +672,79 @@ struct OnlineResolver {
     private func resolveHDRezkaEpisodeOrMovie(
         source: HDRezkaSource,
         details: HDRezkaSource.PageDetails,
+        matchSeason: Int?,
         targetSeason: Int,
-        uiSeason: Int?,
-        episode: Int?
-    ) async -> [MediaLink] {
-        let translators = Array(details.translators.prefix(24))
-        guard details.isSeries else {
-            return await source.probeTranslators(
-                translators,
-                filmID: details.filmID,
-                pageURL: details.pageURL,
-                favs: details.favs,
-                isSeries: false,
-                season: "1",
-                episode: "1"
-            ).links
-        }
-
-        let targetStr = String(targetSeason)
-        let uiStr = uiSeason.map(String.init)
-        let chosenSeasonID: String = {
-            if details.seasons.contains(where: { $0.id == targetStr }) { return targetStr }
-            if let uiStr, details.seasons.contains(where: { $0.id == uiStr }) { return uiStr }
-            if let only = details.seasons.first?.id, details.seasons.count == 1 { return only }
-            return targetStr
-        }()
-        let epStr = String(episode ?? 1)
-        let primary = await source.probeTranslators(
-            translators,
-            filmID: details.filmID,
-            pageURL: details.pageURL,
-            favs: details.favs,
-            isSeries: true,
-            season: chosenSeasonID,
-            episode: epStr
-        ).links
-        if !primary.isEmpty { return primary }
-        if let uiStr, uiStr != chosenSeasonID {
-            return await source.probeTranslators(
-                translators,
-                filmID: details.filmID,
-                pageURL: details.pageURL,
-                favs: details.favs,
-                isSeries: true,
-                season: uiStr,
-                episode: epStr
-            ).links
-        }
-        return []
+        episode: Int?,
+        onLinks: @escaping @Sendable ([MediaLink]) -> Void
+    ) async -> (links: [MediaLink], authRequired: Bool) {
+        let known = Set(details.seasons.map(\.id) + details.episodes.map(\.season))
+        var seasonID = String(targetSeason)
+        // Only a page identified as this particular season can use a local
+        // season number. Never borrow episode 1 from an unrelated season.
+        if details.isSeries, !known.contains(seasonID), matchSeason == targetSeason, known.count == 1,
+           let local = known.first { seasonID = local }
+        return await source.probeTranslators(
+            details.translators, filmID: details.filmID, pageURL: details.pageURL, favs: details.favs,
+            isSeries: details.isSeries, season: seasonID, episode: String(episode ?? 1), onLinks: onLinks
+        )
     }
 
-    private func findRezkaMatch(source: HDRezkaSource, titles: [String], year: Int?, season: Int?) async throws -> HDRezkaSource.SearchResult? {
+    private static func rezkaAuthWarning(_ required: Bool) -> String? {
+        required ? "HDRezka: часть вариантов недоступна для текущей сессии." : nil
+    }
+
+    private func findRezkaMatch(source: HDRezkaSource, titles: [String], year: Int?, season: Int?, isSeries: Bool) async throws -> HDRezkaSource.SearchResult? {
+        var combined: [HDRezkaSource.SearchResult] = []
+        var seen = Set<URL>()
+        var lastError: Error?
         for q in titles.prefix(3) {
-            let results = try await source.search(q)
-            guard !results.isEmpty else { continue }
-            if let best = Self.pickRezkaMatch(from: results, titles: titles, year: year, season: season) {
-                return best
+            try Task.checkCancellation()
+            do {
+                let found = try await source.search(q) { results in
+                    Self.pickRezkaMatch(from: results, titles: titles, year: year, season: season, isSeries: isSeries,
+                                       exactSeasonOnly: true) != nil
+                }
+                if let exact = Self.pickRezkaMatch(from: found, titles: titles, year: year, season: season, isSeries: isSeries,
+                                                  exactSeasonOnly: true) { return exact }
+                combined.append(contentsOf: found.filter { seen.insert($0.url).inserted })
+            } catch {
+                lastError = error
+                if case MediaLocationError.http(403) = error { break }
+                if case HDRezkaSource.AuthError.antiBotChallenge = error { break }
+                if (error as? URLError)?.code == .timedOut { break }
             }
         }
+        if let best = Self.pickRezkaMatch(from: combined, titles: titles, year: year, season: season, isSeries: isSeries) {
+            return best
+        }
+        if combined.isEmpty, let lastError { throw lastError }
         return nil
     }
 
-    static func pickRezkaMatch(from results: [HDRezkaSource.SearchResult], titles: [String], year: Int?, season: Int?) -> HDRezkaSource.SearchResult? {
+    static func pickRezkaMatch(from results: [HDRezkaSource.SearchResult], titles: [String], year: Int?, season: Int?,
+                               isSeries: Bool? = nil, exactSeasonOnly: Bool = false) -> HDRezkaSource.SearchResult? {
         let targetSeason = season ?? 1
         var best: (score: Double, result: HDRezkaSource.SearchResult)?
         for r in results {
+            let category = r.url.pathComponents.dropFirst().first
+            if (isSeries == true && category == "films") || (isSeries == false && category == "series") { continue }
             let primaryScore = TitleMatching.similarityScore(candidate: r.title, queries: titles)
             let origScore = r.originalTitle.map { TitleMatching.similarityScore(candidate: $0, queries: titles) } ?? 0
             let titleScore = max(primaryScore, origScore)
-            guard titleScore >= 0.45 || results.count == 1 else { continue }
+            guard titleScore >= 0.65 else { continue }
 
             var score = titleScore * 10
             let detectedSeason = TitleMatching.extractedSeason(from: r.title)
                 ?? r.originalTitle.flatMap(TitleMatching.extractedSeason)
+            if isSeries == false || season == nil {
+                if let year, let ry = r.year, abs(year - ry) > 1 { continue }
+            } else if exactSeasonOnly {
+                if targetSeason > 1, detectedSeason != targetSeason { continue }
+                if targetSeason == 1, (detectedSeason ?? 1) != 1 { continue }
+                if targetSeason == 1, let year, let ry = r.year, abs(year - ry) > 1 { continue }
+            } else if let detectedSeason, detectedSeason != targetSeason, detectedSeason != 1 {
+                continue
+            }
             if targetSeason > 1 {
                 if detectedSeason == targetSeason { score += 5 }
                 else if detectedSeason == 1 { score -= 1 }
@@ -784,7 +759,7 @@ struct OnlineResolver {
                 best = (score, r)
             }
         }
-        return best?.result ?? results.first
+        return best?.result
     }
 
     static func titleCandidates(for item: LibraryItem) -> [String] {
@@ -798,11 +773,10 @@ struct OnlineResolver {
         }
         add(item.title)
         add(item.originalTitle)
-        for base in [item.title, item.originalTitle].compactMap({ $0 }) {
-            let stripped = base
-                .replacingOccurrences(of: #"(?i)\s+(?:\d+(?:st|nd|rd|th)?\s+season|season\s+\d+|\d+\s+сезон|\d+)$"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            add(stripped)
+        if item.kind != .movie {
+            for base in [item.title, item.originalTitle].compactMap({ $0 }) {
+                add(TitleMatching.withoutSeasonSuffix(base))
+            }
         }
         return candidates
     }
