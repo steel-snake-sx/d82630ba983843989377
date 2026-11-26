@@ -2,6 +2,32 @@ import AVFoundation
 import KSPlayer
 import SwiftUI
 
+#if DEBUG
+/// Uses the application's linked FFmpeg player, without linking a second
+/// KSPlayer package product into the hosted test bundle.
+@MainActor
+enum OfflinePlaybackProbe {
+    static func firstFrame(at url: URL) async throws -> StreamQuality.Resolution? {
+        let options = KSOptions()
+        options.hardwareDecode = false
+        options.formatContextOptions["protocol_whitelist"] = "file,crypto,data"
+        let player = KSMEPlayer(url: url, options: options)
+        player.isMuted = true
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        player.play()
+        let deadline = Date().addingTimeInterval(12)
+        while Date() < deadline {
+            if let frame = await player.thumbnailImageAtCurrentTime() {
+                return StreamQuality.Resolution(width: frame.width, height: frame.height)
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return nil
+    }
+}
+#endif
+
 struct PlaybackAlternative: Identifiable, Hashable {
     let id: String
     let title: String

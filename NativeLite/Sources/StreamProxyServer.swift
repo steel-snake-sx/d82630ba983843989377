@@ -29,8 +29,8 @@ final class StreamProxyServer: @unchecked Sendable {
         }
 
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        self.listener = try NWListener(using: params, on: .any)
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        self.listener = try NWListener(using: params)
         self.localMasterURL = URL(string: "http://127.0.0.1/")!
 
         tokenMap[rootToken] = streamURL

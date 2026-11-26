@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import KSPlayer
 import Network
 import XCTest
 @testable import NativeLite
@@ -213,24 +212,14 @@ final class LiveIntegrationTests: XCTestCase {
     }
 
     @MainActor private func checkOfflineFrame(at url: URL, quality: String) async throws {
-        let options = KSOptions()
-        options.hardwareDecode = false
-        options.formatContextOptions["protocol_whitelist"] = "file,crypto,data"
-        let player = KSMEPlayer(url: url, options: options)
-        player.isMuted = true
-        defer { player.shutdown() }
-        player.prepareToPlay()
-        player.play()
-        let deadline = Date().addingTimeInterval(12)
-        while Date() < deadline {
-            if let frame = await player.thumbnailImageAtCurrentTime() {
-                XCTAssertEqual(frame.height, DisplayQualityFilter.height(from: quality), "Wrong offline rendition")
-                print("AniLibria offline KSPlayer \(quality) frame=\(frame.width)x\(frame.height)")
-                return
-            }
-            try await Task.sleep(nanoseconds: 200_000_000)
-        }
-        XCTFail("KSPlayer never decoded a local HLS frame at \(quality), ready=\(player.isReadyToPlay)")
+        #if DEBUG
+        let frame = try await OfflinePlaybackProbe.firstFrame(at: url)
+        let dimensions = try XCTUnwrap(frame, "KSPlayer never decoded a local HLS frame at \(quality)")
+        XCTAssertEqual(dimensions.height, DisplayQualityFilter.height(from: quality), "Wrong offline rendition")
+        print("AniLibria offline KSPlayer \(quality) frame=\(dimensions.dimensions)")
+        #else
+        throw XCTSkip("OfflinePlaybackProbe is only available for debug host builds.")
+        #endif
     }
 
     func testOfflineDirectDownloadStorageLimitAndLocalAVAssetInspection() throws {
