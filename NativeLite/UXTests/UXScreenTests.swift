@@ -185,7 +185,8 @@ final class UXScreenTests: XCTestCase {
     }
 
     func testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed() {
-        let app = launch(theme: "dark", extraArguments: ["-auto_next_episode", "YES", "-auto_next_duration", "1"])
+        let app = launch(theme: "dark", extraArguments: ["-auto_next_episode", "YES", "-auto_next_duration", "1",
+                                                        "-UIAccessibilityIsVoiceOverRunning", "YES"])
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 20))
         series.tap()
@@ -198,19 +199,33 @@ final class UXScreenTests: XCTestCase {
             scrubber.isHittable && (scrubber.value as? String)?.hasSuffix("из 0:00") == false
         }, evaluatedWith: nil)
         wait(for: [seekable], timeout: 25)
+        // Pause before manipulating controls so the normal four-second hide
+        // timer can't remove them while XCTest snapshots the accessibility tree.
+        let pause = app.buttons["Пауза"]
+        if !pause.isHittable { revealPlayerControls(using: scrubber, in: app) }
+        XCTAssertTrue(pause.isHittable)
+        pause.tap()
         let faster = app.buttons["ux-speed-rail-plus"]
-        if !faster.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.45)).tap() }
+        XCTAssertTrue(faster.isHittable)
         faster.tap()
-        scrubber.coordinate(withNormalizedOffset: .init(dx: 0.998, dy: 0.5)).tap()
+        scrubber.coordinate(withNormalizedOffset: .init(dx: 0.995, dy: 0.5)).tap()
 
         let second = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 25))
         let rate = app.buttons["ux-speed-rail-value"]
-        if !rate.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.45)).tap() }
+        if !rate.isHittable { revealPlayerControls(using: scrubber, in: app) }
         XCTAssertTrue(rate.waitForExistence(timeout: 6))
         XCTAssertTrue(rate.label.contains("25"))
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch.exists)
         capture("25-player-auto-next")
+    }
+
+    private func revealPlayerControls(using scrubber: XCUIElement, in app: XCUIApplication) {
+        // Portrait video sits just above the scrubber, rather than centered
+        // vertically in the whole app window.
+        let frame = scrubber.exists ? scrubber.frame : .zero
+        let y = frame.height > 0 ? (frame.midY - 110) / app.frame.height : 0.39
+        app.coordinate(withNormalizedOffset: .init(dx: 0.76, dy: y)).tap()
     }
 
     func testManualLandscapeAndSpeed() {
