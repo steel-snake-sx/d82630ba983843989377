@@ -191,6 +191,61 @@ final class LiveIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveSintelVariantSwitchKeepsPausedPositionAndRecoversFromFailure() async throws {
+        let root = URL(string: "https://download.blender.org/durian/trailer/")!
+        let original = root.appendingPathComponent("sintel_trailer-480p.mp4")
+        let replacement = root.appendingPathComponent("sintel_trailer-720p.mp4")
+        let unavailable = root.appendingPathComponent("ilampa-missing-test-rendition.mp4")
+        let high = PlaybackAlternative(id: "720", title: "Sintel", url: replacement, voice: "Original",
+                                       quality: "720p", subtitles: [], source: "Blender Foundation")
+        let missing = PlaybackAlternative(id: "missing", title: "Sintel", url: unavailable, voice: "Original",
+                                           quality: "720p", subtitles: [], source: "Blender Foundation")
+        let playback = PlayerPlaybackSession(item: PlayerLaunchItem(
+            url: original, title: "Sintel", subtitle: nil, position: 8, context: nil,
+            alternatives: [high], currentVoice: "Original", currentQuality: "480p",
+            currentSource: "Blender Foundation"
+        ))
+        playback.start()
+        defer { playback.close() }
+        try await waitForPlayer("initial 480p, resumed from 8 seconds") {
+            playback.isReady && playback.isPlaying && playback.times.current >= 8
+        }
+        playback.togglePlayback()
+        try await waitForPlayer("initial playback paused") { !playback.isPlaying }
+        let pausedAt = playback.times.current
+        playback.setSpeed(130)
+        playback.beginSwitch(to: high)
+        try await waitForPlayer("720p became active", seconds: 40) { !playback.isSwitching }
+        XCTAssertEqual(playback.variant.url, replacement)
+        XCTAssertEqual(playback.variant.quality, "720p")
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertEqual(playback.speed, 130)
+        XCTAssertEqual(playback.times.current, pausedAt, accuracy: 1.5)
+        let workingVideo = try XCTUnwrap(playback.videoView)
+
+        playback.beginSwitch(to: missing)
+        try await waitForPlayer("unavailable rendition rolled back", seconds: 40) { !playback.isSwitching }
+        XCTAssertEqual(playback.failure, .selection)
+        XCTAssertEqual(playback.variant.url, replacement)
+        XCTAssertTrue(playback.videoView === workingVideo)
+        XCTAssertEqual(playback.times.current, pausedAt, accuracy: 1.5)
+        XCTAssertFalse(playback.isPlaying)
+        print("KSPlayer switched Sintel 480p → 720p at \(pausedAt)s, preserved pause and 1.30×, and retained the working video after failure")
+    }
+
+    @MainActor private func waitForPlayer(_ condition: String, seconds: Double = 20,
+                                          until ready: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !ready(), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(125))
+        }
+        guard ready() else {
+            XCTFail("Playback condition not reached: \(condition)")
+            throw URLError(.timedOut)
+        }
+    }
+
+    @MainActor
     func testLiveAniLibriaDownloadsExact720And1080() async throws {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }
