@@ -135,6 +135,7 @@ struct ShikimoriCatalog {
 struct AniLibriaSource {
     let session: URLSession
     private static let root = "https://anilibria.top"
+    private static let fallbackRoots = ["https://anilibria.top", "https://aniliberty.top"]
 
     struct SearchRelease: Decodable, Sendable {
         struct Name: Decodable, Sendable { let main: String?; let english: String? }
@@ -151,25 +152,46 @@ struct AniLibriaSource {
     func load(query: String) async throws -> [LibraryItem] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = text.isEmpty ? "anime/releases/latest" : "app/search/releases"
-        var parts = URLComponents(string: "\(Self.root)/api/v1/\(path)")!
-        parts.queryItems = text.isEmpty ? [.init(name: "limit", value: "20")]
-            : [.init(name: "query", value: String(text.prefix(120)))]
-        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        return try Self.decodeCatalog(await boundedHTTPSData(session: session, url: parts.url!))
+        var lastError: Error = MediaLocationError.invalidCatalog
+        for base in Self.fallbackRoots {
+            var parts = URLComponents(string: "\(base)/api/v1/\(path)")!
+            parts.queryItems = text.isEmpty ? [.init(name: "limit", value: "20")]
+                : [.init(name: "query", value: String(text.prefix(120)))]
+            parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            do {
+                let data = try await boundedHTTPSData(session: session, url: parts.url!)
+                let items = try Self.decodeCatalog(data, root: base)
+                if let host = URL(string: base)?.host {
+                    await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "AniLibria") }
+                }
+                return items
+            } catch {
+                lastError = error
+                DebugDiagnosticsStore.log("AniLibria", "stage=catalog domain=\(URL(string: base)?.host ?? "") err=\(NetworkFailureKind.classify(error).shortLabel)")
+            }
+        }
+        throw lastError
     }
 
     func searchReleases(query: String) async -> [SearchRelease] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
-        var parts = URLComponents(string: "\(Self.root)/api/v1/app/search/releases")!
-        parts.queryItems = [.init(name: "query", value: String(text.prefix(120)))]
-        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-        guard let url = parts.url,
-              let data = try? await boundedHTTPSData(session: session, url: url),
-              let releases = try? JSONDecoder().decode([SearchRelease].self, from: data) else {
-            return []
+        for base in Self.fallbackRoots {
+            var parts = URLComponents(string: "\(base)/api/v1/app/search/releases")!
+            parts.queryItems = [.init(name: "query", value: String(text.prefix(120)))]
+            parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            guard let url = parts.url else { continue }
+            do {
+                let data = try await boundedHTTPSData(session: session, url: url)
+                let releases = try JSONDecoder().decode([SearchRelease].self, from: data)
+                let allowed = releases.filter { $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true }
+                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(url.host ?? "") query='\(text)' -> \(allowed.count) releases")
+                if !allowed.isEmpty { return allowed }
+            } catch {
+                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(url.host ?? "") query='\(text)' err=\(NetworkFailureKind.classify(error).shortLabel)")
+            }
         }
-        return releases.filter { $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true }
+        return []
     }
 
     func findBestRelease(queries: [String], year: Int?, season: Int?, kind: MediaKind?) async -> SearchRelease? {
@@ -230,11 +252,23 @@ struct AniLibriaSource {
 
     func episodes(for release: Int) async throws -> [Episode] {
         guard release > 0 else { throw MediaLocationError.invalidCatalog }
-        let url = URL(string: "\(Self.root)/api/v1/anime/releases/\(release)?include=episodes,is_blocked_by_geo,is_blocked_by_copyrights")!
-        return try Self.decodeEpisodes(await boundedHTTPSData(session: session, url: url), release: release)
+        var lastError: Error = MediaLocationError.invalidCatalog
+        for base in Self.fallbackRoots {
+            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=episodes,is_blocked_by_geo,is_blocked_by_copyrights") else { continue }
+            do {
+                let data = try await boundedHTTPSData(session: session, url: url)
+                let eps = try Self.decodeEpisodes(data, release: release)
+                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(url.host ?? "") release=\(release) -> \(eps.count) eps")
+                return eps
+            } catch {
+                lastError = error
+                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(url.host ?? "") release=\(release) err=\(NetworkFailureKind.classify(error).shortLabel)")
+            }
+        }
+        throw lastError
     }
 
-    static func decodeCatalog(_ data: Data) throws -> [LibraryItem] {
+    static func decodeCatalog(_ data: Data, root: String = AniLibriaSource.root) throws -> [LibraryItem] {
         struct Release: Decodable {
             struct Name: Decodable { let main: String?; let english: String? }
             struct Poster: Decodable { let src: String? }
@@ -255,7 +289,7 @@ struct AniLibriaSource {
             guard row.id > 0, let name = CatalogIdentity.nonblank(row.name.main)
                 ?? CatalogIdentity.nonblank(row.name.english) else { return nil }
             let poster = row.poster?.src.flatMap { path in
-                path.hasPrefix("/") && !path.hasPrefix("//") ? httpsURL(Self.root + path) : httpsURL(path)
+                path.hasPrefix("/") && !path.hasPrefix("//") ? httpsURL(root + path) : httpsURL(path)
             }
             let allowed = row.is_blocked_by_geo != true && row.is_blocked_by_copyrights != true
             let kind = animeKind(row.type?.value)

@@ -22,7 +22,7 @@ private struct LibraryScreen: View {
     @AppStorage("cdnvideohub-enabled") private var cdnVideoHubEnabled = true
     @AppStorage("collaps-enabled") private var collapsEnabled = true
     @AppStorage("hdrezka-enabled") private var hdRezkaEnabled = true
-    @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://rezka.ag"
+    @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://hdrzk.org"
     @AppStorage("filmix-enabled") private var filmixEnabled = true
     @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
@@ -257,6 +257,13 @@ private struct LibraryScreen: View {
                     settingsRow(icon: "sparkles.tv", color: .purple,
                                 title: "Отображаемое качество", subtitle: "Фильтр разрешений и дедупликация")
                 }
+
+                NavigationLink {
+                    NetworkSettingsView(session: Self.session)
+                } label: {
+                    settingsRow(icon: "network", color: .green,
+                                title: "Сеть", subtitle: "DoH, IPv4, диагностика источников")
+                }
             }
 
             Section("ПРИЛОЖЕНИЕ") {
@@ -388,7 +395,7 @@ private struct LibraryScreen: View {
         Section("HDRezka") {
             Toggle("Включить HDRezka", isOn: $hdRezkaEnabled)
             if hdRezkaEnabled {
-                address("Зеркало (по умолчанию https://rezka.ag)", text: $hdRezkaMirror)
+                address("Зеркало (по умолчанию https://hdrzk.org)", text: $hdRezkaMirror)
                 if hdRezkaCookies.isEmpty {
                     TextField("Логин или email", text: $hdRezkaUsername)
                         .textInputAutocapitalization(.never)
@@ -854,10 +861,30 @@ private struct LibraryScreen: View {
         }
         let libItem = download.toLibraryItem()
         let epID = download.episode.map { "offline-\(download.season ?? 1)-\($0)" }
+
+        let group = DownloadManager.shared.groupedByTitle().first { $0.mediaID == download.mediaID }
+        let completedPeers = (group?.items ?? [])
+            .filter { $0.status == .completed && $0.localPlaybackURL != nil }
+            .sorted { ($0.season ?? 0, $0.episode ?? 0, $0.createdAt) < ($1.season ?? 0, $1.episode ?? 0, $1.createdAt) }
+        let currentIndex = completedPeers.firstIndex { $0.id == download.id }
+        let prevPeer = currentIndex.flatMap { $0 > 0 ? completedPeers[$0 - 1] : nil }
+        let nextPeer = currentIndex.flatMap { $0 + 1 < completedPeers.count ? completedPeers[$0 + 1] : nil }
+        let choices = completedPeers.map { peer in
+            PlayerEpisodeChoice(
+                id: peer.id.uuidString,
+                label: peer.episodeDisplayLabel ?? peer.title,
+                isCurrent: peer.id == download.id,
+                select: { playOfflineDownload(peer) }
+            )
+        }
+
         let context = WatchContext(
             item: libItem,
             episodeID: epID,
             episodeLabel: download.episodeDisplayLabel,
+            previousEpisode: prevPeer.map { peer in { playOfflineDownload(peer) } },
+            nextEpisode: nextPeer.map { peer in { playOfflineDownload(peer) } },
+            episodeChoices: choices,
             declaredQuality: download.quality
         )
         let record = matchingHistory(for: libItem, episodeID: epID)
@@ -885,6 +912,16 @@ private struct LibraryScreen: View {
         do {
             switch try PlaybackLocation(link.url) {
             case .stream(let url):
+                let sourceHint = link.voice ?? link.title
+                let launchHeaders = NetworkManager.playbackHeaders(for: url, hint: sourceHint)
+                var launchURL = url
+                var stopProxy: (() -> Void)? = nil
+                if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
+                    if let proxy = try? StreamProxyServer(streamURL: url, sourceHint: sourceHint, session: Self.session) {
+                        launchURL = proxy.localMasterURL
+                        stopProxy = { proxy.stop() }
+                    }
+                }
                 let mappedAlts: [PlaybackAlternative] = alternatives.enumerated().compactMap { idx, alt in
                     guard case .stream(let altURL)? = try? PlaybackLocation(alt.url) else { return nil }
                     return PlaybackAlternative(
@@ -897,7 +934,7 @@ private struct LibraryScreen: View {
                     )
                 }
                 playback = PlayerLaunchItem(
-                    url: url,
+                    url: launchURL,
                     title: context?.item.title ?? link.title,
                     subtitle: context?.episodeLabel,
                     position: position,
@@ -905,7 +942,9 @@ private struct LibraryScreen: View {
                     subtitles: link.nativeSubtitles,
                     alternatives: mappedAlts,
                     currentVoice: link.voice,
-                    currentQuality: StreamQuality.declaredLabel(for: link)
+                    currentQuality: StreamQuality.declaredLabel(for: link),
+                    headers: launchHeaders,
+                    stop: stopProxy
                 )
             case .torrent(let url):
                 #if NATIVE_TORRENT
@@ -964,6 +1003,10 @@ private struct LibraryScreen: View {
     }
 
     private func migratePrivateCatalogSettings() {
+        NetworkManager.shared.applyPrivacyContext()
+        if hdRezkaMirror.trimmingCharacters(in: .whitespacesAndNewlines) == "https://rezka.ag" {
+            hdRezkaMirror = "https://hdrzk.org"
+        }
         if !defaultAddonsSeeded {
             defaultAddonsSeeded = true
             if addons.isEmpty {
@@ -1017,12 +1060,33 @@ private struct DebugDiagnosticsView: View {
     let onError: (String) -> Void
 
     @ObservedObject private var store = DebugDiagnosticsStore.shared
+    @ObservedObject private var network = NetworkManager.shared
+    @State private var selectedCategory = "Все"
+    @State private var copiedNotice = false
+
+    private var categories: [String] {
+        let dynamic = Array(Set(store.entries.map(\.category))).sorted()
+        return ["Все"] + dynamic
+    }
+
+    private var filteredEntries: [DebugDiagnosticsStore.Entry] {
+        let list = selectedCategory == "Все"
+            ? store.entries
+            : store.entries.filter { $0.category == selectedCategory }
+        return list.reversed()
+    }
 
     var body: some View {
         Form {
-            Section("Состояние источников") {
+            Section("Состояние источников и сети") {
                 LabeledContent("HDRezka зеркало", value: hdRezkaMirror)
                 LabeledContent("HDRezka сессия", value: hasRezkaCookie ? "Активна" : "Не настроена")
+                LabeledContent("Активный DNS", value: network.activeDoHStatus)
+                if !network.settings.sourcePreferredHosts.isEmpty {
+                    ForEach(network.settings.sourcePreferredHosts.keys.sorted(), id: \.self) { src in
+                        LabeledContent(src, value: network.settings.sourcePreferredHosts[src] ?? "")
+                    }
+                }
             }
 
             Section("CDN VideoHub Partner API (опционально)") {
@@ -1043,10 +1107,15 @@ private struct DebugDiagnosticsView: View {
             }
 
             Section {
-                if store.entries.isEmpty {
+                if categories.count > 2 {
+                    Picker("Фильтр категории", selection: $selectedCategory) {
+                        ForEach(categories, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                if filteredEntries.isEmpty {
                     Text("Событий пока нет.").foregroundStyle(.secondary)
                 } else {
-                    ForEach(store.entries.reversed()) { entry in
+                    ForEach(filteredEntries) { entry in
                         VStack(alignment: .leading, spacing: 2) {
                             Text("[\(entry.category)] \(entry.timestamp.formatted(date: .omitted, time: .standard))")
                                 .font(.caption2.bold())
@@ -1059,10 +1128,19 @@ private struct DebugDiagnosticsView: View {
                 }
             } header: {
                 HStack {
-                    Text("Журнал диагностики")
+                    Text("Журнал диагностики (\(filteredEntries.count))")
                     Spacer()
                     if !store.entries.isEmpty {
-                        Button("Очистить") { store.clear() }.font(.caption)
+                        Button(copiedNotice ? "Скопировано" : "Копировать") {
+                            UIPasteboard.general.string = store.formattedExport()
+                            copiedNotice = true
+                        }
+                        .font(.caption)
+                        Button("Очистить") {
+                            store.clear()
+                            selectedCategory = "Все"
+                        }
+                        .font(.caption)
                     }
                 }
             }

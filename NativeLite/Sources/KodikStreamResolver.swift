@@ -30,20 +30,40 @@ enum KodikStreamResolver {
     }
 
     static func resolve(embedURL: URL, voice: String? = nil, session: URLSession) async -> [MediaLink] {
-        var pageReq = URLRequest(url: embedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        pageReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        pageReq.setValue("https://anixart.tv/", forHTTPHeaderField: "Referer")
+        let embedHost = embedURL.host ?? "kodikplayer.com"
+        let hostCandidates = Array(Set([embedHost, "kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc"]))
+        var html: String?
+        var activeEmbedURL = embedURL
 
-        guard let htmlData = try? await boundedHTTPSData(session: session, request: pageReq, limit: 1024 * 1024),
-              let html = String(data: htmlData, encoding: .utf8) else { return [] }
+        for candidateHost in hostCandidates {
+            var comps = URLComponents(url: embedURL, resolvingAgainstBaseURL: false)
+            comps?.scheme = "https"
+            comps?.host = candidateHost
+            guard let targetURL = comps?.url else { continue }
+            var pageReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            pageReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            pageReq.setValue("https://anixart.tv/", forHTTPHeaderField: "Referer")
 
-        guard let vHash = firstMatch(#"vInfo\.hash\s*=\s*['"]([^'"]+)['"]"#, in: html),
+            do {
+                let data = try await boundedHTTPSData(session: session, request: pageReq, limit: 1024 * 1024)
+                if let body = String(data: data, encoding: .utf8), body.contains("vInfo") {
+                    html = body
+                    activeEmbedURL = targetURL
+                    break
+                }
+            } catch {
+                DebugDiagnosticsStore.log("Kodik", "stage=embed domain=\(candidateHost) error=\(NetworkFailureKind.classify(error).shortLabel)")
+            }
+        }
+
+        guard let html,
+              let vHash = firstMatch(#"vInfo\.hash\s*=\s*['"]([^'"]+)['"]"#, in: html),
               let vId = firstMatch(#"vInfo\.id\s*=\s*['"]([^'"]+)['"]"#, in: html),
               let vType = firstMatch(#"vInfo\.type\s*=\s*['"]([^'"]+)['"]"#, in: html) else {
             return []
         }
 
-        let host = embedURL.host ?? "kodikplayer.com"
+        let host = activeEmbedURL.host ?? "kodikplayer.com"
         let endpoints = Array(Set(["https://\(host)/ftor", "https://kodikplayer.com/ftor"]))
         var bodyParts = URLComponents()
         bodyParts.queryItems = [
@@ -59,7 +79,7 @@ enum KodikStreamResolver {
             req.httpMethod = "POST"
             req.httpBody = bodyData
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            req.setValue(embedURL.absoluteString, forHTTPHeaderField: "Referer")
+            req.setValue(activeEmbedURL.absoluteString, forHTTPHeaderField: "Referer")
             req.setValue("https://\(host)", forHTTPHeaderField: "Origin")
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 

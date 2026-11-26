@@ -66,6 +66,7 @@ struct OnlineResolver {
         var anixartKodikEnabled: Bool = true
         var aniLibriaEnabled: Bool = true
         var kodikToken: String = ""
+        var jacRedEnabled: Bool = true
     }
 
     struct ResolvedResult: Sendable {
@@ -157,45 +158,10 @@ struct OnlineResolver {
                 }
             }
 
-            // 3. HDRezka
+            // 3. HDRezka (with mirror fallback: hdrzk.org -> rezka.ag, plus direct AJAX filmID fallback if page returns 403/Anubis)
             if config.hdRezkaEnabled, !titleCandidates.isEmpty {
                 group.addTask {
-                    let source = HDRezkaSource(session: session, mirrorString: config.hdRezkaMirror, cookieHeader: config.hdRezkaCookies)
-                    do {
-                        guard let match = try await findRezkaMatch(source: source, titles: titleCandidates, year: item.year, season: season),
-                              let initialDetails = try await source.fetchDetails(pageURL: match.url) else {
-                            DebugDiagnosticsStore.log("HDRezka", "no matching page/initCDN for \(titleCandidates)")
-                            return ("HDRezka", [], nil)
-                        }
-                        let details = await source.resolvePartForSeason(details: initialDetails, season: season ?? 1)
-                        if details.isBlocked {
-                            return ("HDRezka", [], "HDRezka: контент недоступен для текущего региона или требует авторизации.")
-                        }
-                        let translators = Array(details.translators.prefix(5))
-                        let allLinks = await withTaskGroup(of: [MediaLink].self) { trGroup in
-                            for tr in translators {
-                                trGroup.addTask {
-                                    if details.isSeries {
-                                        let s = String(season ?? 1)
-                                        let e = String(episode ?? 1)
-                                        return await source.resolveEpisodeStreams(details: details, translator: tr, season: s, episode: e)
-                                    } else {
-                                        return await source.resolveMovieStreams(details: details, translator: tr)
-                                    }
-                                }
-                            }
-                            var collected: [MediaLink] = []
-                            for await batch in trGroup { collected.append(contentsOf: batch) }
-                            return collected
-                        }
-                        return ("HDRezka", allLinks, nil)
-                    } catch let err as HDRezkaSource.AuthError {
-                        DebugDiagnosticsStore.log("HDRezka", "AuthError: \(err.localizedDescription)")
-                        return ("HDRezka", [], err.localizedDescription)
-                    } catch {
-                        DebugDiagnosticsStore.log("HDRezka", "Resolve error: \(error.localizedDescription)")
-                        return ("HDRezka", [], nil)
-                    }
+                    await self.resolveHDRezkaWithFallback(item: item, titles: titleCandidates, season: season, episode: episode)
                 }
             }
 
@@ -314,6 +280,19 @@ struct OnlineResolver {
                 }
             }
 
+            // 8. JacRed built-in torrents (works without Cloudflare TLS blocks)
+            if config.jacRedEnabled, !titleCandidates.isEmpty {
+                group.addTask {
+                    let jac = JacRedSource(session: session)
+                    let links = await jac.search(
+                        queries: titleCandidates,
+                        year: item.year,
+                        isSeries: item.kind == .series || season != nil
+                    )
+                    return ("JacRed (Торренты)", links, nil)
+                }
+            }
+
             var out = ResolvedResult()
             for await (name, links, warning) in group {
                 for link in links {
@@ -321,8 +300,108 @@ struct OnlineResolver {
                 }
                 if let warning { out.warnings.append(warning) }
             }
+            DebugDiagnosticsStore.log(
+                "Резолвер",
+                "item=\(item.id) s=\(season ?? 0) e=\(episode ?? 0) imdb=\(imdbID ?? "nil") -> \(out.variants.count) вариантов"
+            )
             return out
         }
+    }
+
+    private func resolveHDRezkaWithFallback(
+        item: LibraryItem,
+        titles: [String],
+        season: Int?,
+        episode: Int?
+    ) async -> (String, [MediaLink], String?) {
+        let configuredTrimmed = config.hdRezkaMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+        var mirrorCandidates: [String] = []
+        if let preferred = await MainActor.run(body: { NetworkManager.shared.preferredHost(for: "HDRezka") }) {
+            mirrorCandidates.append("https://\(preferred)")
+        }
+        if !configuredTrimmed.isEmpty && !configuredTrimmed.localizedCaseInsensitiveContains("rezka.ag") {
+            mirrorCandidates.append(configuredTrimmed)
+        }
+        mirrorCandidates.append("https://hdrzk.org")
+        if !configuredTrimmed.isEmpty {
+            mirrorCandidates.append(configuredTrimmed)
+        }
+        mirrorCandidates.append("https://rezka.ag")
+
+        var seenMirrors = Set<String>()
+        let orderedMirrors = mirrorCandidates.filter { seenMirrors.insert($0.lowercased()).inserted }
+
+        var lastWarning: String?
+        for mirrorStr in orderedMirrors {
+            let source = HDRezkaSource(session: session, mirrorString: mirrorStr, cookieHeader: config.hdRezkaCookies)
+            do {
+                guard let match = try await findRezkaMatch(source: source, titles: titles, year: item.year, season: season) else {
+                    continue
+                }
+                let isLikelySeries = item.kind == .series || season != nil || TitleMatching.extractedSeason(from: match.title) != nil
+
+                do {
+                    if let initialDetails = try await source.fetchDetails(pageURL: match.url) {
+                        let details = await source.resolvePartForSeason(details: initialDetails, season: season ?? 1)
+                        if details.isBlocked {
+                            lastWarning = "HDRezka: контент недоступен для текущего региона или требует авторизации."
+                            continue
+                        }
+                        let translators = Array(details.translators.prefix(6))
+                        let allLinks = await withTaskGroup(of: [MediaLink].self) { trGroup in
+                            for tr in translators {
+                                trGroup.addTask {
+                                    if details.isSeries {
+                                        let s = String(season ?? 1)
+                                        let e = String(episode ?? 1)
+                                        return await source.resolveEpisodeStreams(details: details, translator: tr, season: s, episode: e)
+                                    } else {
+                                        return await source.resolveMovieStreams(details: details, translator: tr)
+                                    }
+                                }
+                            }
+                            var collected: [MediaLink] = []
+                            for await batch in trGroup { collected.append(contentsOf: batch) }
+                            return collected
+                        }
+                        if !allLinks.isEmpty {
+                            if let host = source.mirror.host {
+                                await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
+                            }
+                            return ("HDRezka", allLinks, nil)
+                        }
+                    }
+                } catch {
+                    DebugDiagnosticsStore.log("HDRezka", "stage=pageError domain=\(source.mirror.host ?? "") err=\(NetworkFailureKind.classify(error).shortLabel) -> пробуем direct AJAX")
+                }
+
+                // Direct AJAX fallback by filmID when detail HTML is blocked by 403/Anubis (works out of the box on hdrzk.org)
+                if let filmID = HDRezkaSource.extractFilmID(from: match.url) ?? (match.id.allSatisfy(\.isNumber) ? match.id : nil) {
+                    let direct = await source.resolveDirectByFilmID(
+                        filmID: filmID,
+                        pageURL: match.url,
+                        isSeries: isLikelySeries,
+                        season: season,
+                        episode: episode
+                    )
+                    if !direct.links.isEmpty {
+                        if let host = source.mirror.host {
+                            await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
+                        }
+                        return ("HDRezka", direct.links, nil)
+                    }
+                    if direct.authRequired && config.hdRezkaCookies.isEmpty {
+                        lastWarning = "HDRezka: для сериалов на этом зеркале требуется вход в аккаунт (Настройки → Источники → HDRezka)."
+                    }
+                }
+            } catch let err as HDRezkaSource.AuthError {
+                lastWarning = err.localizedDescription
+                DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") AuthError=\(err.localizedDescription)")
+            } catch {
+                DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") error=\(NetworkFailureKind.classify(error).shortLabel)")
+            }
+        }
+        return ("HDRezka", [], lastWarning)
     }
 
     private func findRezkaMatch(source: HDRezkaSource, titles: [String], year: Int?, season: Int?) async throws -> HDRezkaSource.SearchResult? {
@@ -340,7 +419,11 @@ struct OnlineResolver {
         let targetSeason = season ?? 1
         var best: (score: Double, result: HDRezkaSource.SearchResult)?
         for r in results {
-            let titleScore = TitleMatching.similarityScore(candidate: r.title, queries: titles)
+            let primaryScore = TitleMatching.similarityScore(candidate: r.title, queries: titles)
+            let origScore = r.originalTitle.map { TitleMatching.similarityScore(candidate: $0, queries: titles) } ?? 0
+            let titleScore = max(primaryScore, origScore)
+            guard titleScore >= 0.45 || results.count == 1 else { continue }
+
             var score = titleScore * 10
             let detectedSeason = TitleMatching.extractedSeason(from: r.title)
             if targetSeason > 1 {

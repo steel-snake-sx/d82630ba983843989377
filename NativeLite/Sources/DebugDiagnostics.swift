@@ -25,9 +25,15 @@ final class DebugDiagnosticsStore: ObservableObject {
 
     func append(category: String, message: String) {
         entries.append(Entry(timestamp: Date(), category: category, message: message))
-        if entries.count > 200 {
-            entries.removeFirst(entries.count - 200)
+        if entries.count > 400 {
+            entries.removeFirst(entries.count - 400)
         }
+    }
+
+    func formattedExport() -> String {
+        entries.map { entry in
+            "[\(entry.timestamp.formatted(date: .omitted, time: .standard))] [\(entry.category)] \(entry.message)"
+        }.joined(separator: "\n")
     }
 
     func clear() {

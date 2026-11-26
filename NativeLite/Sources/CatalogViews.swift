@@ -344,6 +344,17 @@ struct LiteMyLibraryScreen<Detail: View>: View {
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var showClearAlert = false
 
+    private var downloadsSubtitle: String {
+        let completed = downloads.completedCount
+        if completed == 0 && downloads.activeCount == 0 {
+            return "Офлайн-медиатека"
+        }
+        let totalBytes = downloads.items
+            .filter { $0.status == .completed }
+            .reduce(0) { $0 + $1.bytesDownloaded }
+        return "Скачано: \(completed) · \(StorageManager.formatBytes(totalBytes))"
+    }
+
     init(saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
          removeSaved: @escaping (IndexSet) -> Void, removeHistory: @escaping (IndexSet) -> Void,
          clearHistory: @escaping () -> Void = {},
@@ -363,22 +374,31 @@ struct LiteMyLibraryScreen<Detail: View>: View {
         List {
             Section {
                 NavigationLink {
-                    DownloadsView(playOffline: playOffline)
+                    DownloadsView(history: history, playOffline: playOffline)
                 } label: {
-                    HStack {
-                        Label("Загрузки", systemImage: "arrow.down.circle.fill")
-                            .foregroundStyle(.primary)
+                    HStack(spacing: 12) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Загрузки")
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Text(downloadsSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
                         if downloads.activeCount > 0 {
                             Text("\(downloads.activeCount) акт.")
-                                .font(.caption.monospacedDigit())
+                                .font(.caption.monospacedDigit().bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.blue.opacity(0.14), in: Capsule())
                                 .foregroundStyle(.blue)
-                        } else if downloads.completedCount > 0 {
-                            Text("\(downloads.completedCount)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 4)
                 }
             }
 

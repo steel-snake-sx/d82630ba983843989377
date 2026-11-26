@@ -22,6 +22,7 @@ struct PlayerLaunchItem: Identifiable {
     var alternatives: [PlaybackAlternative] = []
     var currentVoice: String? = nil
     var currentQuality: String? = nil
+    var headers: [String: String] = [:]
     var stop: (() -> Void)? = nil
 }
 
@@ -76,31 +77,49 @@ struct YouTubePlayerView: View {
         self.switchEpisode = switchEpisode
         self.reportProgress = reportProgress
         _activeURL = State(initialValue: item.url)
-        _options = State(initialValue: Self.makeOptions(for: item.url, startTime: item.position))
+        _options = State(initialValue: Self.makeOptions(for: item.url, startTime: item.position, headers: item.headers))
         _currentVoice = State(initialValue: item.currentVoice)
         _currentQuality = State(initialValue: item.currentQuality ?? item.context?.declaredQuality)
         _activeSubtitles = State(initialValue: item.subtitles)
     }
 
-    private static func makeOptions(for url: URL, startTime: Double) -> KSOptions {
+    private static func makeOptions(for url: URL, startTime: Double, headers: [String: String] = [:]) -> KSOptions {
         let opts = KSOptions()
         opts.hardwareDecode = true
         opts.isSecondOpen = true
         opts.isAccurateSeek = true
         opts.isSeekedAutoPlay = true
         opts.startPlayTime = startTime > 1 ? startTime : 0
-        opts.userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+
+        let effectiveHeaders = headers.isEmpty ? NetworkManager.playbackHeaders(for: url) : headers
+        opts.userAgent = effectiveHeaders["User-Agent"] ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+        if let ref = effectiveHeaders["Referer"] {
+            opts.referer = ref
+        }
+        opts.avOptions["AVURLAssetHTTPHeaderFieldsKey"] = effectiveHeaders
+        let headerBlock = effectiveHeaders.map { "\($0.key): \($0.value)" }.joined(separator: "\r\n")
+        if !headerBlock.isEmpty {
+            opts.formatContextOptions["headers"] = headerBlock + "\r\n"
+        }
+        opts.formatContextOptions["user_agent"] = opts.userAgent
+        opts.formatContextOptions["reconnect"] = 1
+        opts.formatContextOptions["reconnect_streamed"] = 1
+        opts.formatContextOptions["reconnect_delay_max"] = 5
+        opts.formatContextOptions["rw_timeout"] = 15_000_000
 
         let ext = url.pathExtension.lowercased()
-        let isLocalTorrent = url.host == "127.0.0.1" || url.host == "localhost"
-        let isLocalHLS = url.isFileURL && ext == "m3u8"
+        let isLocalhost = url.host == "127.0.0.1" || url.host == "localhost"
+        let isLocalTorrent = isLocalhost && ext != "m3u8"
+        let isLocalFileHLS = url.isFileURL && ext == "m3u8"
         let nativeAppleContainers: Set<String> = ["m3u8", "mp4", "m4v", "mov"]
-        if !isLocalTorrent && !isLocalHLS && nativeAppleContainers.contains(ext) {
+        if !isLocalTorrent && !isLocalFileHLS && nativeAppleContainers.contains(ext) {
             KSOptions.firstPlayerType = KSAVPlayer.self
             KSOptions.secondPlayerType = KSMEPlayer.self
+            DebugDiagnosticsStore.log("Плеер", "engine=KSAVPlayer+KSMEPlayer urlHost=\(url.host ?? "file") ext=\(ext)")
         } else {
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = KSAVPlayer.self
+            DebugDiagnosticsStore.log("Плеер", "engine=KSMEPlayer(FFmpeg) urlHost=\(url.host ?? "file") ext=\(ext)")
         }
         return opts
     }
@@ -745,6 +764,8 @@ struct YouTubePlayerView: View {
                 case .readyToPlay:
                     isBuffering = false
                     playbackFailed = false
+                    let engineName = String(describing: type(of: layer.player))
+                    DebugDiagnosticsStore.log("Плеер", "readyToPlay engine=\(engineName) host=\(activeURL.host ?? "file")")
                     if !initialSeekApplied && item.position > 1 {
                         initialSeekApplied = true
                         coordinator.seek(time: item.position)
@@ -763,6 +784,7 @@ struct YouTubePlayerView: View {
                 case .error:
                     isBuffering = false
                     playbackFailed = true
+                    DebugDiagnosticsStore.log("Плеер", "state=.error urlHost=\(activeURL.host ?? "file")")
                 default:
                     break
                 }
@@ -786,6 +808,7 @@ struct YouTubePlayerView: View {
                     isBuffering = false
                     playbackFailed = true
                     failureMessage = error.localizedDescription
+                    DebugDiagnosticsStore.log("Плеер", "finishError host=\(activeURL.host ?? "file") err=\(error.localizedDescription)")
                 }
             }
         }
@@ -797,7 +820,7 @@ struct YouTubePlayerView: View {
         currentVoice = alt.voice ?? currentVoice
         currentQuality = alt.quality ?? currentQuality
         if !alt.subtitles.isEmpty { activeSubtitles = alt.subtitles }
-        options = Self.makeOptions(for: alt.url, startTime: resumeAt)
+        options = Self.makeOptions(for: alt.url, startTime: resumeAt, headers: NetworkManager.playbackHeaders(for: alt.url, hint: alt.voice ?? alt.title))
         initialSeekApplied = true
         isBuffering = true
         coordinator.playerLayer?.set(url: alt.url, options: options)

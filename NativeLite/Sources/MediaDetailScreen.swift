@@ -398,10 +398,22 @@ struct MediaDetailScreen: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            if variants.isEmpty && !busy {
+            if allVariants.isEmpty && !busy {
                 Text(!navigation.tracks.isEmpty && episode == nil
                      ? "Выбери серию, чтобы увидеть источники." : "Нет доступных вариантов просмотра.")
                      .foregroundStyle(.secondary)
+            } else if variants.isEmpty && !allVariants.isEmpty && !busy {
+                Text("Все найденные варианты (\(allVariants.count)) скрыты фильтром «Отображаемое качество».")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("Показать все качества для этого списка") {
+                    var copy = DisplayQualitySettings.load()
+                    copy.showAll = true
+                    if let encoded = try? JSONEncoder().encode(copy) {
+                        qualityFilterData = encoded
+                    }
+                    copy.save()
+                }
             }
             variantFilters(for: variants, sources: sources, sourceLabels: sourceLabels)
             if !variants.isEmpty && visible.isEmpty {

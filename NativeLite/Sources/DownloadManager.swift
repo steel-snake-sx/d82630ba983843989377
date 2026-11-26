@@ -483,7 +483,9 @@ final class DownloadManager: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: resumeURL)
         } else {
             var req = URLRequest(url: url)
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            for (k, v) in NetworkManager.playbackHeaders(for: url, hint: item.sourceName) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
             task = directSession.downloadTask(with: req)
         }
         directSessionTasks[item.id] = task
@@ -510,15 +512,16 @@ final class DownloadManager: NSObject, ObservableObject {
         do {
             try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
 
-            let masterText = try await fetchText(url: masterURL)
-            let variants = HLSOfflinePlaylist.parseMasterVariants(masterText, baseURL: masterURL)
+            let (masterText, resolvedMasterURL) = try await fetchTextWithFallback(url: masterURL, sourceHint: item.sourceName)
+            let variants = HLSOfflinePlaylist.parseMasterVariants(masterText, baseURL: resolvedMasterURL)
             let mediaURL: URL
             let mediaText: String
             if let chosen = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality) {
-                mediaURL = chosen.url
-                mediaText = try await fetchText(url: mediaURL)
+                let fetched = try await fetchTextWithFallback(url: chosen.url, sourceHint: item.sourceName)
+                mediaText = fetched.0
+                mediaURL = fetched.1
             } else {
-                mediaURL = masterURL
+                mediaURL = resolvedMasterURL
                 mediaText = masterText
             }
 
@@ -534,7 +537,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 try Task.checkCancellation()
                 let name = "key_\(i).bin"
                 let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, sourceHint: item.sourceName)
                 replacements[keyURL] = name
             }
 
@@ -542,7 +545,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 try Task.checkCancellation()
                 let name = "init_\(i).mp4"
                 let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, sourceHint: item.sourceName)
                 replacements[mapURL] = name
             }
 
@@ -555,11 +558,15 @@ final class DownloadManager: NSObject, ObservableObject {
                 let ext = segURL.pathExtension.isEmpty ? "ts" : segURL.pathExtension
                 let segName = String(format: "seg_%05d.%@", index, ext)
                 let segDest = folderURL.appendingPathComponent(segName)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, sourceHint: item.sourceName)
                 replacements[segURL] = segName
 
                 let progress = Double(index + 1) / Double(totalCount)
                 updateProgress(id: itemID, progress: progress, bytesDownloaded: totalDownloadedBytes, totalBytes: nil)
+            }
+
+            guard totalDownloadedBytes > 0 else {
+                throw URLError(.zeroByteResource)
             }
 
             let localPlaylist = HLSOfflinePlaylist.rewriteLocalPlaylist(
@@ -575,33 +582,66 @@ final class DownloadManager: NSObject, ObservableObject {
         } catch is CancellationError {
             // Paused or cancelled cleanly; retain partial segments for pause/resume.
         } catch {
+            DebugDiagnosticsStore.log("Загрузки", "HLS ошибка id=\(itemID.uuidString.prefix(8)) err=\(error.localizedDescription)")
             markFailed(id: itemID, message: error.localizedDescription)
         }
     }
 
-    private func fetchText(url: URL) async throws -> String {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        let data = try await boundedHTTPSData(session: hlsSession, request: req, limit: 2 * 1024 * 1024)
-        guard let text = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeRawData) }
-        return text
+    private func fetchTextWithFallback(url: URL, sourceHint: String) async throws -> (String, URL) {
+        let candidates = StreamProxyServer.candidateURLs(for: url)
+        var lastError: Error = URLError(.badURL)
+        for candidate in candidates {
+            var req = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            for (k, v) in NetworkManager.playbackHeaders(for: candidate, hint: sourceHint) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            do {
+                let (data, response) = try await hlsSession.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    lastError = MediaLocationError.http(http.statusCode)
+                    continue
+                }
+                if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return (text, response.url ?? candidate)
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
-    private func downloadSegmentIfNeeded(from url: URL, to destination: URL) async throws -> Int64 {
+    private func downloadSegmentIfNeeded(from url: URL, to destination: URL, sourceHint: String) async throws -> Int64 {
         let fm = FileManager.default
         if fm.fileExists(atPath: destination.path),
            let attrs = try? fm.attributesOfItem(atPath: destination.path),
            let existingSize = attrs[.size] as? Int64, existingSize > 0 {
             return existingSize
         }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await hlsSession.data(for: req)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw MediaLocationError.http(http.statusCode)
+        let candidates = StreamProxyServer.candidateURLs(for: url)
+        var lastError: Error = URLError(.cannotLoadFromNetwork)
+        for candidate in candidates {
+            var req = URLRequest(url: candidate, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+            for (k, v) in NetworkManager.playbackHeaders(for: candidate, hint: sourceHint) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            do {
+                let (data, response) = try await hlsSession.data(for: req)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    lastError = MediaLocationError.http(http.statusCode)
+                    continue
+                }
+                guard !data.isEmpty else {
+                    lastError = URLError(.zeroByteResource)
+                    continue
+                }
+                try data.write(to: destination, options: .atomic)
+                return Int64(data.count)
+            } catch {
+                lastError = error
+            }
         }
-        try data.write(to: destination, options: .atomic)
-        return Int64(data.count)
+        throw lastError
     }
 
     // MARK: - State Updates & Persistence

@@ -59,7 +59,30 @@ struct HDRezkaSource {
     let mirror: URL
     let cookieHeader: String
 
-    static let defaultMirror = URL(string: "https://rezka.ag")!
+    static let defaultMirror = URL(string: "https://hdrzk.org")!
+    static let fallbackMirrors: [URL] = [
+        URL(string: "https://hdrzk.org")!,
+        URL(string: "https://rezka.ag")!,
+        URL(string: "https://hdrezka.ag")!
+    ]
+
+    /// Well-known HDRezka translator IDs used as direct API fallback when HTML detail pages return 403/Anubis.
+    static let knownTranslators: [(id: String, name: String)] = [
+        ("238", "Оригинал (+субтитры)"),
+        ("56", "Дубляж"),
+        ("105", "AniLibria"),
+        ("376", "Студийная Банда"),
+        ("110", "LostFilm"),
+        ("111", "HDRezka Studio"),
+        ("59", "NewStudio"),
+        ("66", "AlexFilm"),
+        ("82", "Кубик в Кубе"),
+        ("35", "Пифагор"),
+        ("3", "Red Head Sound"),
+        ("1", "Русский (по умолчанию)"),
+        ("37", "AnimeVost"),
+        ("259", "Dream Cast")
+    ]
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let trashTokens = [
         "$$!!@$$@^!@#$$@",
@@ -94,6 +117,10 @@ struct HDRezkaSource {
         req.setValue(mirror.absoluteString, forHTTPHeaderField: "Origin")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        if mirror.host?.localizedCaseInsensitiveContains("hdrzk") == true {
+            req.setValue("1", forHTTPHeaderField: "X-Hdrezka-Android-App")
+            req.setValue("2.2.2", forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
+        }
 
         var parts = URLComponents()
         parts.queryItems = [
@@ -147,8 +174,20 @@ struct HDRezkaSource {
     func search(_ query: String) async throws -> [SearchResult] {
         let variants = Self.queryVariants(for: query)
         var lastError: Error?
+        var combined: [SearchResult] = []
+        var seenURLs = Set<URL>()
+
         for q in variants {
-            // 1. Standard HTML search
+            // 1. Live AJAX search (/engine/ajax/search.php/ — reliable on hdrzk.org even when HTML search has AMSP stub)
+            let ajaxResults = await ajaxSearch(q)
+            if !ajaxResults.isEmpty {
+                DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") query='\(q)' -> \(ajaxResults.count) items")
+                for r in ajaxResults where seenURLs.insert(r.url).inserted {
+                    combined.append(r)
+                }
+            }
+
+            // 2. Standard HTML search
             var parts = URLComponents(url: mirror.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)!
             parts.queryItems = [
                 .init(name: "do", value: "search"),
@@ -159,34 +198,34 @@ struct HDRezkaSource {
                 do {
                     let html = try await fetchHTML(url: url, referer: mirror.absoluteString + "/")
                     let parsed = Self.parseSearchHTML(html, mirror: mirror)
-                    DebugDiagnosticsStore.log("HDRezka", "search '\(q)' on \(mirror.host ?? "") -> \(parsed.count) items (HTML \(html.count) bytes)")
-                    if !parsed.isEmpty { return parsed }
+                    DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' -> \(parsed.count) items (HTML \(html.count)B)")
+                    for r in parsed where seenURLs.insert(r.url).inserted {
+                        combined.append(r)
+                    }
                 } catch {
                     lastError = error
-                    DebugDiagnosticsStore.log("HDRezka", "search HTML '\(q)' error: \(error.localizedDescription)")
+                    DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' error=\(NetworkFailureKind.classify(error).shortLabel)")
                 }
             }
 
-            // 2. Live AJAX search fallback (/engine/ajax/search.php, used by HDRezka iOS app)
-            let ajaxResults = await ajaxSearch(q)
-            if !ajaxResults.isEmpty {
-                DebugDiagnosticsStore.log("HDRezka", "ajaxSearch '\(q)' on \(mirror.host ?? "") -> \(ajaxResults.count) items")
-                return ajaxResults
-            }
+            if !combined.isEmpty { return combined }
         }
         if let lastError { throw lastError }
         return []
     }
 
     private func ajaxSearch(_ query: String) async -> [SearchResult] {
-        let url = mirror.appendingPathComponent("engine/ajax/search.php")
+        let url = mirror.appendingPathComponent("engine/ajax/search.php/")
         var parts = URLComponents()
         parts.queryItems = [.init(name: "q", value: query)]
-        guard let data = try? await postForm(url: url, formQuery: parts.percentEncodedQuery ?? "", referer: mirror.absoluteString + "/"),
-              let html = String(data: data, encoding: .utf8) else {
+        do {
+            let data = try await postForm(url: url, formQuery: parts.percentEncodedQuery ?? "", referer: mirror.absoluteString + "/")
+            guard let html = String(data: data, encoding: .utf8) else { return [] }
+            return Self.parseAjaxSearchHTML(html, mirror: mirror)
+        } catch {
+            DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") error=\(NetworkFailureKind.classify(error).shortLabel)")
             return []
         }
-        return Self.parseAjaxSearchHTML(html, mirror: mirror)
     }
 
     func fetchDetails(pageURL: URL) async throws -> PageDetails? {
@@ -195,9 +234,66 @@ struct HDRezkaSource {
         let details = Self.parsePageHTML(html, pageURL: targetURL, mirror: mirror)
         DebugDiagnosticsStore.log(
             "HDRezka",
-            "page \(targetURL.path) (\(html.count) bytes) -> filmID=\(details?.filmID ?? "nil"), translators=\(details?.translators.count ?? 0), isSeries=\(details?.isSeries ?? false)"
+            "stage=page domain=\(mirror.host ?? "") path=\(targetURL.path) (\(html.count)B) -> filmID=\(details?.filmID ?? "nil"), translators=\(details?.translators.count ?? 0), isSeries=\(details?.isSeries ?? false)"
         )
         return details
+    }
+
+    /// Direct `/ajax/get_cdn_series/?t=...` fallback when HTML detail page returns HTTP 403/Anubis.
+    /// Probes known HDRezka translator IDs using `get_episodes` (series) or `get_movie` (movies).
+    func resolveDirectByFilmID(filmID: String, pageURL: URL, isSeries: Bool, season: Int?, episode: Int?) async -> (links: [MediaLink], authRequired: Bool) {
+        let s = String(season ?? 1)
+        let e = String(episode ?? 1)
+        var collected: [MediaLink] = []
+        var authRequired = false
+
+        await withTaskGroup(of: ([MediaLink], Bool).self) { group in
+            for known in Self.knownTranslators {
+                group.addTask {
+                    let tr = Translator(id: known.id, name: known.name, isCamrip: "0", isAds: "0", isDirector: "0")
+                    if isSeries {
+                        let res = await self.resolveAJAXWithMeta(
+                            formItems: [
+                                .init(name: "id", value: filmID),
+                                .init(name: "translator_id", value: tr.id),
+                                .init(name: "season", value: s),
+                                .init(name: "episode", value: e),
+                                .init(name: "favs", value: ""),
+                                .init(name: "action", value: "get_stream")
+                            ],
+                            referer: pageURL.absoluteString,
+                            voice: tr.name
+                        )
+                        return res
+                    } else {
+                        let res = await self.resolveAJAXWithMeta(
+                            formItems: [
+                                .init(name: "id", value: filmID),
+                                .init(name: "translator_id", value: tr.id),
+                                .init(name: "is_camrip", value: "0"),
+                                .init(name: "is_ads", value: "0"),
+                                .init(name: "is_director", value: "0"),
+                                .init(name: "favs", value: ""),
+                                .init(name: "action", value: "get_movie")
+                            ],
+                            referer: pageURL.absoluteString,
+                            voice: tr.name
+                        )
+                        return res
+                    }
+                }
+            }
+            for await (links, needsAuth) in group {
+                collected.append(contentsOf: links)
+                if needsAuth { authRequired = true }
+            }
+        }
+        DebugDiagnosticsStore.log("HDRezka", "stage=directAjaxFallback domain=\(mirror.host ?? "") filmID=\(filmID) s=\(s) e=\(e) -> \(collected.count) streams, authRequired=\(authRequired)")
+        return (collected, authRequired)
+    }
+
+    static func extractFilmID(from url: URL) -> String? {
+        firstCapture(#"/(\d+)-[^/]+\.html"#, in: url.path)
     }
 
     func resolvePartForSeason(details: PageDetails, season: Int) async -> PageDetails {
@@ -218,7 +314,7 @@ struct HDRezkaSource {
     }
 
     func fetchEpisodes(filmID: String, translatorID: String, favs: String, referer: URL) async -> (seasons: [(id: String, name: String)], episodes: [EpisodeItem])? {
-        let url = mirror.appendingPathComponent("ajax/get_cdn_series/")
+        let url = cdnEndpointURL()
         var parts = URLComponents()
         parts.queryItems = [
             .init(name: "id", value: filmID),
@@ -234,62 +330,77 @@ struct HDRezkaSource {
     }
 
     func resolveMovieStreams(details: PageDetails, translator: Translator) async -> [MediaLink] {
-        let url = mirror.appendingPathComponent("ajax/get_cdn_series/")
-        var parts = URLComponents()
-        parts.queryItems = [
-            .init(name: "id", value: details.filmID),
-            .init(name: "translator_id", value: translator.id),
-            .init(name: "is_camrip", value: translator.isCamrip),
-            .init(name: "is_ads", value: translator.isAds),
-            .init(name: "is_director", value: translator.isDirector),
-            .init(name: "favs", value: details.favs),
-            .init(name: "action", value: "get_movie")
-        ]
-        return await resolveAJAXStreams(url: url, formQuery: parts.percentEncodedQuery ?? "",
-                                        referer: details.pageURL.absoluteString, voice: translator.name)
+        await resolveAJAXWithMeta(
+            formItems: [
+                .init(name: "id", value: details.filmID),
+                .init(name: "translator_id", value: translator.id),
+                .init(name: "is_camrip", value: translator.isCamrip),
+                .init(name: "is_ads", value: translator.isAds),
+                .init(name: "is_director", value: translator.isDirector),
+                .init(name: "favs", value: details.favs),
+                .init(name: "action", value: "get_movie")
+            ],
+            referer: details.pageURL.absoluteString,
+            voice: translator.name
+        ).links
     }
 
     func resolveEpisodeStreams(details: PageDetails, translator: Translator, season: String, episode: String) async -> [MediaLink] {
-        let url = mirror.appendingPathComponent("ajax/get_cdn_series/")
-        var parts = URLComponents()
-        parts.queryItems = [
-            .init(name: "id", value: details.filmID),
-            .init(name: "translator_id", value: translator.id),
-            .init(name: "season", value: season),
-            .init(name: "episode", value: episode),
-            .init(name: "favs", value: details.favs),
-            .init(name: "action", value: "get_stream")
-        ]
-        return await resolveAJAXStreams(url: url, formQuery: parts.percentEncodedQuery ?? "",
-                                        referer: details.pageURL.absoluteString, voice: translator.name)
+        await resolveAJAXWithMeta(
+            formItems: [
+                .init(name: "id", value: details.filmID),
+                .init(name: "translator_id", value: translator.id),
+                .init(name: "season", value: season),
+                .init(name: "episode", value: episode),
+                .init(name: "favs", value: details.favs),
+                .init(name: "action", value: "get_stream")
+            ],
+            referer: details.pageURL.absoluteString,
+            voice: translator.name
+        ).links
     }
 
-    private func resolveAJAXStreams(url: URL, formQuery: String, referer: String, voice: String) async -> [MediaLink] {
-        guard let data = try? await postForm(url: url, formQuery: formQuery, referer: referer),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            DebugDiagnosticsStore.log("HDRezka", "AJAX get_cdn_series failed for voice=\(voice)")
-            return []
-        }
+    private func cdnEndpointURL() -> URL {
+        let base = mirror.appendingPathComponent("ajax/get_cdn_series/")
+        var parts = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+        parts.queryItems = [.init(name: "t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))]
+        return parts.url ?? base
+    }
 
-        guard let rawURL = json["url"] as? String, !rawURL.isEmpty else {
-            let msg = json["message"] as? String ?? "empty url"
-            DebugDiagnosticsStore.log("HDRezka", "AJAX get_cdn_series voice=\(voice) returned no url: \(msg)")
-            return []
-        }
-
-        let decoded = Self.decodeStreamString(rawURL)
-        let subtitles = Self.parseSubtitles(json["subtitle"] as? String)
-        let parsed = Self.parseQualityPlaylist(decoded)
-        DebugDiagnosticsStore.log("HDRezka", "AJAX voice=\(voice) -> \(parsed.count) qualities, \(subtitles.count) subs")
-
-        return parsed.map { entry in
-            MediaLink(
-                title: "HDRezka · \(voice) · \(entry.quality)",
-                url: entry.url,
-                voice: voice,
-                quality: entry.quality,
-                externalSubtitles: subtitles.isEmpty ? nil : subtitles
-            )
+    private func resolveAJAXWithMeta(formItems: [URLQueryItem], referer: String, voice: String) async -> (links: [MediaLink], authRequired: Bool) {
+        let url = cdnEndpointURL()
+        var parts = URLComponents()
+        parts.queryItems = formItems
+        let formQuery = parts.percentEncodedQuery ?? ""
+        do {
+            let data = try await postForm(url: url, formQuery: formQuery, referer: referer)
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series voice=\(voice) invalid JSON")
+                return ([], false)
+            }
+            guard let rawURL = json["url"] as? String, !rawURL.isEmpty else {
+                let msg = json["message"] as? String ?? "empty url"
+                let needsAuth = msg.localizedCaseInsensitiveContains("авториз") || msg.localizedCaseInsensitiveContains("войт")
+                DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series voice=\(voice) no url: \(msg)")
+                return ([], needsAuth)
+            }
+            let decoded = Self.decodeStreamString(rawURL)
+            let subtitles = Self.parseSubtitles(json["subtitle"] as? String)
+            let parsed = Self.parseQualityPlaylist(decoded)
+            DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series domain=\(mirror.host ?? "") voice=\(voice) -> \(parsed.count) qualities, \(subtitles.count) subs")
+            let links = parsed.map { entry in
+                MediaLink(
+                    title: "HDRezka · \(voice) · \(entry.quality)",
+                    url: entry.url,
+                    voice: voice,
+                    quality: entry.quality,
+                    externalSubtitles: subtitles.isEmpty ? nil : subtitles
+                )
+            }
+            return (links, false)
+        } catch {
+            DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series domain=\(mirror.host ?? "") voice=\(voice) err=\(NetworkFailureKind.classify(error).shortLabel)")
+            return ([], false)
         }
     }
 
@@ -486,9 +597,16 @@ struct HDRezkaSource {
             let title = stripTags(firstCapture(#"<span class="enty"[^>]*>(.*?)</span>"#, in: body) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return nil }
-            let year = firstCapture(#"\b(19\d{2}|20\d{2})\b"#, in: stripTags(body)).flatMap { Int($0) }
-            return SearchResult(id: "ajax-\(idx)", title: title, originalTitle: nil, year: year,
-                                url: rewriteToMirror(rawURL, mirror: mirror), posterURL: nil)
+            let stripped = stripTags(body)
+            let paren = firstCapture(#"\(([^)]+)\)"#, in: stripped)
+            let original = paren?.components(separatedBy: ",").first?
+                .components(separatedBy: "/").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let year = firstCapture(#"\b(19\d{2}|20\d{2})\b"#, in: stripped).flatMap { Int($0) }
+            let resolvedURL = rewriteToMirror(rawURL, mirror: mirror)
+            let filmID = extractFilmID(from: resolvedURL) ?? "ajax-\(idx)"
+            return SearchResult(id: filmID, title: title, originalTitle: (original?.isEmpty == false ? original : nil),
+                                year: year, url: resolvedURL, posterURL: nil)
         }
     }
 
