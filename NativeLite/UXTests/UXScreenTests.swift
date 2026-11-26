@@ -110,7 +110,9 @@ final class UXScreenTests: XCTestCase {
         let network = app.staticTexts["Сеть"].firstMatch
         if !network.isHittable { app.swipeUp() }
         network.tap()
-        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Сеть")
+        let title = app.staticTexts["ux-navigation-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        XCTAssertEqual(title.label, "Сеть")
         capture("23-settings-after-relaunch")
     }
 
