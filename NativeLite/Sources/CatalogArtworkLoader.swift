@@ -46,10 +46,13 @@ actor CatalogArtworkLoader {
                 self.memory.setObject(result.image, forKey: thumbnail,
                                       cost: (cgImage?.bytesPerRow ?? 0) * (cgImage?.height ?? 0))
                 if let data = result.cacheableData {
-                    let response = URLResponse(url: cacheURL, mimeType: nil, expectedContentLength: data.count, textEncodingName: nil)
-                    self.disk.storeCachedResponse(CachedURLResponse(response: response, data: data,
-                                                                    userInfo: ["storedAt": Date()], storagePolicy: .allowed),
-                                                  for: cacheKey)
+                    if let response = HTTPURLResponse(url: cacheURL, statusCode: 200, httpVersion: "HTTP/1.1",
+                                                      headerFields: ["Content-Length": "\(data.count)",
+                                                                     "Cache-Control": "max-age=604800"]) {
+                        self.disk.storeCachedResponse(CachedURLResponse(response: response, data: data,
+                                                                        userInfo: ["storedAt": Date()], storagePolicy: .allowed),
+                                                      for: cacheKey)
+                    }
                 }
             } else if !Task.isCancelled {
                 self.failures[requestKey] = Date().addingTimeInterval(12)

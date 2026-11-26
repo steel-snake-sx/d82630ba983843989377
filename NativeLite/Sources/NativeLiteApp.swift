@@ -53,7 +53,7 @@ private struct LibraryScreen: View {
     @AppStorage("jacred-enabled") private var jacRedEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
 
-    @StateObject private var xray = XrayCoreService.shared
+    @State private var xrayPort = XrayCoreService.shared.activeHTTPPort
     @State private var selectedTab = 0
     @State private var showDownloads = false
     @State private var searchQuery = ""
@@ -216,8 +216,10 @@ private struct LibraryScreen: View {
             }
         }
         .onAppear(perform: migratePrivateCatalogSettings)
-        .task { await xray.autoStartIfNeeded() }
-        .onChange(of: xray.activeHTTPPort) { _, port in
+        .task { await XrayCoreService.shared.autoStartIfNeeded() }
+        .onReceive(XrayCoreService.shared.$activeHTTPPort) { port in
+            guard xrayPort != port else { return }
+            xrayPort = port
             guard port != nil else { return }
             homeReload = UUID()
             if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -981,6 +983,13 @@ private struct LibraryScreen: View {
         let wanted = homeRefreshID
         homeLoading = true
         homeMessages = []
+        let cacheConfiguration = [wanted.tmdb || !tmdbToken.isEmpty, wanted.shikimori, wanted.anilibria,
+                                  wanted.cinemeta, wanted.prelinger, wanted.openCinema].map { $0 ? "1" : "0" }.joined()
+        if homeItems.isEmpty {
+            let cached = await CatalogHomeCache.shared.load(configuration: cacheConfiguration)
+            guard !Task.isCancelled, wanted == homeRefreshID else { return }
+            homeItems = cached
+        }
         let showProgress = homeItems.isEmpty
         let result = await fetchBatches(wanted: wanted, search: "") { items in
             guard showProgress, !Task.isCancelled, wanted == homeRefreshID, homeItems != items else { return }
@@ -990,6 +999,7 @@ private struct LibraryScreen: View {
         if !result.items.isEmpty || result.messages.isEmpty { homeItems = result.items }
         homeMessages = result.messages
         homeLoading = false
+        await CatalogHomeCache.shared.save(result.publicHome, configuration: cacheConfiguration)
     }
 
     @MainActor
@@ -1020,7 +1030,7 @@ private struct LibraryScreen: View {
     }
 
     private func fetchBatches(wanted: RefreshID, search: String,
-                              onProgress: ([LibraryItem]) -> Void) async -> (items: [LibraryItem], messages: [String]) {
+                              onProgress: ([LibraryItem]) -> Void) async -> (items: [LibraryItem], messages: [String], publicHome: [LibraryItem]) {
         let tmdb = tmdbToken
         let kodik = kodikToken
         let videoHub = videoHubBearer
@@ -1105,7 +1115,7 @@ private struct LibraryScreen: View {
             var visible = await Self.catalogCards(base: base, batches: batches, search: search)
             if !visible.isEmpty { onProgress(visible) }
             for await batch in group {
-                if Task.isCancelled { group.cancelAll(); return ([], []) }
+                if Task.isCancelled { group.cancelAll(); return ([], [], []) }
                 if batch.isAliasUpdate, let index = batches.firstIndex(where: { $0.rank == batch.rank }) {
                     batches[index] = batch
                 } else {
@@ -1129,7 +1139,10 @@ private struct LibraryScreen: View {
                     onProgress(rows)
                 }
             }
-            return (visible, batches.sorted { $0.rank < $1.rank }.compactMap(\.failure))
+            let publicRows = search.isEmpty
+                ? await Self.catalogCards(base: base, batches: batches.filter { [0, 1, 2, 3, 6].contains($0.rank) }, search: "")
+                : []
+            return (visible, batches.sorted { $0.rank < $1.rank }.compactMap(\.failure), publicRows)
         }
     }
 
