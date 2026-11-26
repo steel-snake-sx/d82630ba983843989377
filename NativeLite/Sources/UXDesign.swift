@@ -207,6 +207,7 @@ struct UXBackBar: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Назад: \(back)")
+            .accessibilityIdentifier("ux-navigation-back")
 
             Text(title)
                 .font(.subheadline.weight(.bold))
@@ -215,6 +216,7 @@ struct UXBackBar: View {
                 .fixedSize(horizontal: requireFullTitle, vertical: false)
                 .frame(maxWidth: .infinity)
                 .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("ux-navigation-title")
 
             backLabel(showLabel).hidden().accessibilityHidden(true)
         }

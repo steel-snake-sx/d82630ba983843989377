@@ -264,6 +264,7 @@ enum DisplayQualityFilter {
 }
 
 struct QualitySettingsView: View {
+    var backTitle = "Настройки"
     @AppStorage(DisplayQualitySettings.storageKey) private var data = Data()
     @State private var showingResolutions = false
     @State private var showingReset = false
@@ -281,7 +282,12 @@ struct QualitySettingsView: View {
                     UXRowLabel(title: "Отображаемые разрешения", subtitle: QualityResolutionSheet.description(settings.showAll ? nil : settings.selectedHeights), chevron: true)
                 }.buttonStyle(.plain)
                 UXRule()
-                Toggle("Ближайшее меньшее", isOn: bind(\.includeNearestLower)).uxPreferenceControl()
+                Toggle(isOn: bind(\.includeNearestLower)) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Ближайшее меньшее")
+                        Text("Если выбранного качества нет").font(.footnote).foregroundStyle(UXColor.muted)
+                    }
+                }.uxPreferenceControl()
                 UXRule()
                 Toggle("Неизвестное качество", isOn: bind(\.includeUnknown)).uxPreferenceControl()
                 UXRule()
@@ -320,7 +326,7 @@ struct QualitySettingsView: View {
                 .font(.subheadline.weight(.semibold)).foregroundStyle(UXColor.accent)
                 .frame(minHeight: 44)
         }
-        .uxSubnavigation("Предпочтения просмотра", back: "Настройки")
+        .uxSubnavigation("Предпочтения просмотра", back: backTitle)
         .sheet(isPresented: $showingResolutions) {
             QualityResolutionSheet(title: "Отображаемые разрешения", selection: Binding(
                 get: { settings.showAll ? nil : settings.selectedHeights },
@@ -553,6 +559,7 @@ private struct QualityResolutionSheet: View {
 private extension View {
     func uxPreferenceControl() -> some View {
         font(.subheadline.weight(.semibold))
+            .tint(UXColor.fill)
             .padding(.horizontal, 13)
             .frame(minHeight: 47)
     }

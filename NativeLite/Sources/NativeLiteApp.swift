@@ -50,6 +50,7 @@ private struct LibraryScreen: View {
     @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://hdrzk.org"
     @AppStorage("filmix-enabled") private var filmixEnabled = true
     @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
+    @AppStorage("jacred-enabled") private var jacRedEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
 
     @StateObject private var xray = XrayCoreService.shared
@@ -134,7 +135,8 @@ private struct LibraryScreen: View {
             filmixToken: filmixToken,
             anixartKodikEnabled: anixartKodikEnabled,
             aniLibriaEnabled: aniLibriaEnabled,
-            kodikToken: kodikToken
+            kodikToken: kodikToken,
+            jacRedEnabled: jacRedEnabled
         )
     }
 
@@ -384,7 +386,7 @@ private struct LibraryScreen: View {
                 Toggle("Сохранять поисковые запросы", isOn: $savesSearchHistory).uxSettingInsets()
                 UXRule()
                 Button {
-                    UXSearchHistory.clearAll()
+                    UXSearchHistory.clearQueries()
                 } label: { UXRowLabel(title: "Очистить запросы") }.buttonStyle(.plain)
                 UXRule()
                 Button {
@@ -414,7 +416,25 @@ private struct LibraryScreen: View {
                 sourceSettingsLink("Filmix", isOn: $filmixEnabled, color: .orange) { filmixSettings }
             }
             UXSettingsSection("Торренты и субтитры") {
-                settingsLink("Дополнения Stremio", "Torrentio, Comet, OpenSubtitles", "puzzlepiece.extension", .teal) { addonSettingsView }
+                settingsLink("Torrentio", "Stremio-дополнение", "arrow.down.to.line", .teal) {
+                    presetSettings("Torrentio", presetIndex: 0)
+                }
+                UXRule()
+                settingsLink("JacRed", "Альтернативный поиск", "arrow.down.to.line", .teal) {
+                    UXSettingsPage("JacRed") {
+                        UXSettingsSection("Основное") {
+                            Toggle("Поиск раздач JacRed", isOn: $jacRedEnabled).uxSettingInsets().tint(UXColor.fill)
+                        }
+                    }.uxSubnavigation("JacRed", back: "Источники")
+                }
+                UXRule()
+                settingsLink("OpenSubtitles", "Внешние субтитры", "captions.bubble", UXColor.muted) {
+                    presetSettings("OpenSubtitles", presetIndex: 2)
+                }
+                UXRule()
+                settingsLink("Дополнения Stremio", "Подключённые и добавление по ссылке", "puzzlepiece.extension", UXColor.accent) {
+                    addonSettingsView
+                }
             }
             UXSettingsSection("Личные медиатеки") {
                 ForEach(PersonalProvider.allCases) { provider in
@@ -426,6 +446,30 @@ private struct LibraryScreen: View {
                 }
             }
         }.uxSubnavigation("Источники", back: "Настройки")
+    }
+
+    private func presetSettings(_ title: String, presetIndex: Int) -> some View {
+        let preset = Self.builtInStremioPresets[presetIndex]
+        let state = Binding(
+            get: { addons.contains(preset.url) },
+            set: { enabled in
+                if enabled {
+                    guard !addons.contains(preset.url) else { return }
+                    guard addons.count < 8 else { error = "Можно подключить до 8 источников."; return }
+                    updateAddons(addons + [preset.url])
+                } else {
+                    updateAddons(addons.filter { $0 != preset.url })
+                }
+            }
+        )
+        return UXSettingsPage(title) {
+            UXSettingsSection("Встроенная конфигурация") {
+                Toggle(preset.title, isOn: state).uxSettingInsets().tint(UXColor.fill)
+            }
+            UXSettingsSection("Управление") {
+                settingsLink("Дополнения Stremio", "Управление адресами и ручной импорт", "puzzlepiece.extension") { addonSettingsView }
+            }
+        }.uxSubnavigation(title, back: "Источники")
     }
 
     private func sourceSettingsLink<Content: View>(_ source: String, isOn: Binding<Bool>, color: Color,
@@ -877,7 +921,8 @@ private struct LibraryScreen: View {
             onlineConfig: onlineConfig,
             resolveCatalogLinks: catalogResolver(for: current),
             backTitle: backTitle,
-            watchRecords: records
+            watchRecords: records,
+            isPlaybackPresented: playback != nil
         )
     }
 

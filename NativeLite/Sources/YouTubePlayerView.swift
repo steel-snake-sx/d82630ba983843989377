@@ -106,8 +106,10 @@ struct YouTubePlayerView: View {
         .persistentSystemOverlays(rotation.direction.isLandscape ? .hidden : .visible)
         .onAppear {
             rotation.start()
+            let reportVariantProgress = self.reportVariantProgress
+            let reportProgress = self.reportProgress
             playback.onProgress = { [weak playback] time, duration in
-                if let reportVariantProgress { reportVariantProgress(time, duration, playback?.variant.preference) }
+                if let reportVariantProgress { reportVariantProgress(time, duration, playback?.continuityPreference) }
                 else { reportProgress(time, duration) }
             }
             playback.onEnded = {
@@ -137,6 +139,9 @@ struct YouTubePlayerView: View {
             if playing { scheduleHide() }
             else if !screenLocked { showControls() }
         }
+        .onChange(of: voiceOver) { _, enabled in
+            if enabled { showControls() } else { scheduleHide() }
+        }
         .onChange(of: playback.isSwitching) { _, switching in
             if switching { cancelCountdown(); showControls() }
             else { scheduleHide() }
@@ -144,12 +149,17 @@ struct YouTubePlayerView: View {
         .onChange(of: autoNext) { _, enabled in
             if enabled { startCountdown() } else { cancelCountdown() }
         }
+        .onChange(of: playback.continuityPreference) {
+            if canStepAutomatically { startCountdown() } else { suspendCountdown() }
+        }
         .onChange(of: sheet) { _, value in
             if value == nil { scheduleHide(); startCountdown() }
             else { hideTask?.cancel(); suspendCountdown() }
         }
         .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
-        .sheet(item: $sheet) { panel in panelView(panel) }
+        .sheet(item: $sheet) { panel in
+            panelView(panel).presentationCompactAdaptation(.none)
+        }
         .alert("Не удалось открыть выбранный поток", isPresented: Binding(
             get: { playback.failure == .selection },
             set: { if !$0 { playback.continueCurrent() } }
@@ -213,7 +223,7 @@ struct YouTubePlayerView: View {
                 .accessibilityHidden(true)
                 .transition(.opacity)
             }
-            if playback.failure == .playback {
+            if playback.failure == .playback || playback.failure == .resume {
                 failureView
             } else if controlsVisible {
                 if screenLocked {
@@ -466,7 +476,9 @@ struct YouTubePlayerView: View {
     private var failureView: some View {
         VStack(spacing: 7) {
             Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-            Text("Не удалось открыть поток").font(.subheadline.weight(.semibold))
+            Text(playback.failure == .resume ? "Не удалось продолжить с сохранённой позиции" : "Не удалось открыть поток")
+                .font(.subheadline.weight(.semibold))
+                .multilineTextAlignment(.center)
             HStack(spacing: 14) {
                 Button("Повторить") { playback.retry() }
                 Button("Закрыть") { dismiss() }
@@ -543,7 +555,7 @@ struct YouTubePlayerView: View {
         let options = liveAlternatives.links.isEmpty ? item.alternatives : liveAlternatives.playerOptions
         return [playback.variant] + options.filter { !$0.sameVariant(as: playback.variant) }
     }
-    private var canPickSource: Bool { !item.isOffline && variants.count > 1 }
+    private var canPickSource: Bool { playback.isReady && !item.isOffline && variants.count > 1 }
     private var sourceLine: String {
         [playback.variant.sourceName, playback.variant.voice, playback.variant.quality].compactMap { $0 }.joined(separator: " · ")
     }
@@ -554,7 +566,7 @@ struct YouTubePlayerView: View {
             PlayerEpisodesPanel(choices: episodes) { choice in
                 guard !choice.isCurrent else { sheet = nil; return }
                 if let select = choice.selectWithVariant {
-                    let preference = playback.variant.preference
+                    let preference = playback.continuityPreference
                     leaveForEpisode { select(preference) }
                 } else {
                     leaveForEpisode(choice.select)
@@ -650,7 +662,7 @@ struct YouTubePlayerView: View {
 
     private func panelNavigation<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack {
-            List(content: content)
+            List { content() }
                 .scrollContentBackground(.hidden)
                 .background(UXColor.background)
                 .navigationTitle(title)
@@ -684,7 +696,7 @@ struct YouTubePlayerView: View {
               !playback.isSwitching, nextCountdown == nil else { return }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, sheet == nil, !showFineSpeed, scrubTime == nil,
+            guard !Task.isCancelled, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
                   playback.isPlaying, !playback.isSwitching, nextCountdown == nil else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = false }
         }
@@ -721,14 +733,17 @@ struct YouTubePlayerView: View {
             }
             nextCountdown = nil
             nextTask = nil
-            stepEpisode(next: true)
+            if canStepAutomatically { stepEpisode(next: true) }
         }
     }
 
     private var canStepAutomatically: Bool {
-        guard hasNextEpisode else { return false }
-        if item.context?.nextEpisodeWithVariant != nil { return playback.variant.preference != nil }
-        return !playback.hasSwitched
+        PlayerUXRules.canAutoAdvance(
+            hasLegacyNext: item.context?.nextEpisode != nil,
+            hasVariantAwareNext: item.context?.nextEpisodeWithVariant != nil,
+            hasProvenVariant: playback.continuityPreference != nil,
+            switched: playback.hasSwitched
+        )
     }
 
     private func setSpeedCard(_ visible: Bool) {
@@ -752,7 +767,7 @@ struct YouTubePlayerView: View {
         let modern = next ? item.context?.nextEpisodeWithVariant : item.context?.previousEpisodeWithVariant
         let legacy = next ? item.context?.nextEpisode : item.context?.previousEpisode
         if let modern {
-            let preference = playback.variant.preference
+            let preference = playback.continuityPreference
             leaveForEpisode { modern(preference) }
         } else if let legacy { leaveForEpisode(legacy) }
     }

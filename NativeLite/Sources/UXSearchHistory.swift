@@ -21,9 +21,13 @@ enum UXSearchHistory {
     }
 
     static func clearAll(defaults: UserDefaults = .standard) {
+        clearQueries(defaults: defaults)
+        defaults.removeObject(forKey: openedKey)
+    }
+
+    static func clearQueries(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: legacyQueriesKey)
         defaults.removeObject(forKey: queriesKey)
-        defaults.removeObject(forKey: openedKey)
     }
 
     static func recording(query: String, in queries: [String]) -> [String] {

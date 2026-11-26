@@ -264,13 +264,10 @@ struct OnlineResolver {
             let worker = Task {
                 await withTaskGroup(of: (String, (String, [MediaLink], String?)).self) { group in
                     var inFlight: [String: Int] = [:]
+                    var jobs: [(name: String, work: @Sendable () async -> (String, [MediaLink], String?))] = []
                     func add(_ name: String, _ work: @escaping @Sendable () async -> (String, [MediaLink], String?)) {
                         guard onlySource == nil || onlySource == name else { return }
-                        if inFlight[name] == nil {
-                            continuation.yield(.init(sourceName: name, phase: .started))
-                        }
-                        inFlight[name, default: 0] += 1
-                        group.addTask { (name, await work()) }
+                        jobs.append((name, work))
                     }
 
                     // 1. CDN VideoHub
@@ -376,6 +373,13 @@ struct OnlineResolver {
                         }
                     }
 
+                    for (name, work) in jobs {
+                        if inFlight[name] == nil {
+                            continuation.yield(.init(sourceName: name, phase: .started))
+                        }
+                        inFlight[name, default: 0] += 1
+                        group.addTask { (name, await work()) }
+                    }
                     for await (name, result) in group {
                         if Task.isCancelled { break }
                         if !result.1.isEmpty || result.2 != nil {

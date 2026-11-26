@@ -1,7 +1,9 @@
+import AVFoundation
 import AVKit
 import KSPlayer
 import MediaPlayer
 import SwiftUI
+import UIKit
 
 struct PlayerVariantMetadata {
     let source: String
@@ -87,7 +89,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     enum Failure: Equatable {
-        case playback, selection
+        case playback, resume, selection
     }
 
     @Published private(set) var times = Times()
@@ -136,6 +138,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let ffmpeg: Bool
         let attempt: Int
         var ready = false
+        var resume: PlayerResumeRecovery?
+        var resumeSeekStarted = false
 
         init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int) {
             self.layer = layer
@@ -151,6 +155,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var candidate: Lane?
     private var openTask: Task<Void, Never>?
     private var readyTask: Task<Void, Never>?
+    private var resumeTimeout: Task<Void, Never>?
     private var candidateReadyTask: Task<Void, Never>?
     private var switchTimeout: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
@@ -159,6 +164,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var seekID = UUID()
     private var queuedSeek: Double?
     private var isSeeking = false
+    private var awaitingResumeTick: Double?
     private var wantsPlayback = true
     private var didStart = false
     private var preserveSubtitles = false
@@ -175,6 +181,12 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     var audioTracks: [any MediaPlayerTrack] { active?.layer.player.tracks(mediaType: .audio) ?? [] }
+    var continuityPreference: PlaybackVariantPreference? {
+        if let updated = item.context?.liveAlternatives?.playerOptions.first(where: { $0.sameVariant(as: variant) }) {
+            return updated.preference
+        }
+        return variant.preference
+    }
     var requiresForeground: Bool {
         guard let route = active?.route, route.stop != nil else { return false }
         return Self.isLoopback(route.url) && route.url.pathExtension.lowercased() != "m3u8"
@@ -186,7 +198,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         didStart = true
         let route = Route(url: item.url, headers: variant.headers.isEmpty
                           ? NetworkManager.playbackHeaders(for: variant.url, hint: variant.title) : variant.headers, stop: item.stop)
-        install(route: route, variant: variant, ffmpeg: Self.prefersFFmpeg(item.url))
+        install(route: route, variant: variant, ffmpeg: Self.prefersFFmpeg(item.url),
+                resume: PlayerResumeRecovery(position: item.position))
     }
 
     func close() {
@@ -194,6 +207,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         captureProgress()
         openTask?.cancel()
         readyTask?.cancel()
+        resumeTimeout?.cancel()
         candidateReadyTask?.cancel()
         switchTimeout?.cancel()
         subtitleTask?.cancel()
@@ -208,9 +222,10 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func retry() {
-        guard failure == .playback, let old = active else { return }
+        guard failure == .playback || failure == .resume, let old = active else { return }
         failure = nil
-        install(route: old.route, variant: old.variant, ffmpeg: Self.prefersFFmpeg(old.route.url))
+        let resume = PlayerResumeRecovery(position: old.resume?.position ?? times.current)
+        install(route: old.route, variant: old.variant, ffmpeg: Self.prefersFFmpeg(old.route.url), resume: resume)
     }
 
     func continueCurrent() {
@@ -218,7 +233,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func captureProgress() {
-        guard isReady, !isSeeking, times.duration >= 15, times.current >= 3 else { return }
+        guard isReady, !isSeeking, awaitingResumeTick == nil, times.duration >= 15, times.current >= 3 else { return }
         onProgress?(times.current, times.duration)
     }
 
@@ -268,7 +283,13 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                     return
                 }
                 isSeeking = false
-                if !success { times.current = PlayerUXRules.absoluteTime(lane.layer.player.currentPlaybackTime, duration: times.duration) }
+                if success {
+                    awaitingResumeTick = nil
+                } else if let protected = awaitingResumeTick {
+                    times.current = protected
+                } else {
+                    times.current = PlayerUXRules.absoluteTime(lane.layer.player.currentPlaybackTime, duration: times.duration)
+                }
                 if wantsPlayback { lane.layer.play() } else { lane.layer.pause() }
                 _ = subtitleModel.subtitle(currentTime: times.current)
             }
@@ -296,7 +317,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func beginSwitch(to alternative: PlaybackAlternative) {
-        guard !isSwitching, !isUsingOrStartingPiP, !item.isOffline,
+        guard isReady, !isSwitching, !isUsingOrStartingPiP, !item.isOffline,
               !alternative.sameVariant(as: variant) else { return }
         failure = nil
         isSwitching = true
@@ -346,7 +367,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private func beginHandoff(to lane: Lane) {
         guard isSwitching, candidate === lane else { return }
         if switchOrigin == nil {
-            let oldTime = isSeeking ? times.current : active?.layer.player.currentPlaybackTime ?? times.current
+            let oldTime = (isSeeking || awaitingResumeTick != nil)
+                ? times.current : active?.layer.player.currentPlaybackTime ?? times.current
             switchOrigin = (oldTime.isFinite ? oldTime : times.current, wantsPlayback && isReady)
             captureProgress()
             active?.layer.pause()
@@ -381,15 +403,18 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         hasSwitched = true
         failure = nil
         isSwitching = false
+        if awaitingResumeTick != nil { awaitingResumeTick = time }
         times = makeTimes(for: lane, current: time, duration: lane.layer.player.duration)
         videoView = lane.layer.player.view
         adoptReadyLane(lane, embeddedName: desiredText, external: desiredExternal, audio: desiredAudio)
         restoreRemoteState()
     }
 
-    private func install(route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int = 0) {
+    private func install(route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int = 0,
+                         resume: PlayerResumeRecovery? = nil) {
         detachPiP()
         readyTask?.cancel()
+        resumeTimeout?.cancel()
         retire(active, keepRoute: true)
         isReady = false
         canSeek = false
@@ -398,9 +423,20 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         seekID = UUID()
         isSeeking = false
         queuedSeek = nil
+        awaitingResumeTick = nil
         let lane = makeLane(route: route, variant: variant, ffmpeg: ffmpeg, attempt: attempt)
+        lane.resume = resume
         active = lane
         videoView = lane.layer.player.view
+        if let resume {
+            times = Times(current: resume.position)
+            // Bound a recovery lane even if KS never reports readiness/error.
+            resumeTimeout = Task { @MainActor [weak self, weak lane] in
+                try? await Task.sleep(for: .seconds(20))
+                guard let self, let lane, !Task.isCancelled else { return }
+                recoverResume(in: lane, afterSeekFailure: false)
+            }
+        }
         lane.layer.prepareToPlay()
     }
 
@@ -477,29 +513,70 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     private func prepareActive(_ lane: Lane) {
+        guard active === lane, !isReady, !lane.resumeSeekStarted, failure == nil else { return }
         let duration = lane.layer.player.duration
-        let target = PlayerUXRules.absoluteTime(times.current, duration: duration)
+        let target = lane.resume?.target(duration: duration) ?? 0
         times = makeTimes(for: lane, current: target, duration: duration)
-        let embeddedName = subtitleModel.selectedSubtitleInfo?.name
-        let external = externalSubtitle
-        guard target > 0, lane.layer.player.seekable else {
-            adoptReadyLane(lane, embeddedName: embeddedName, external: external, audio: nil)
-            restoreRemoteState()
+        guard target > 0 else {
+            completePreparation(in: lane, resumeTarget: nil)
             return
+        }
+        guard lane.layer.player.seekable else {
+            recoverResume(in: lane, afterSeekFailure: true)
+            return
+        }
+
+        lane.resumeSeekStarted = true
+        resumeTimeout?.cancel()
+        resumeTimeout = Task { @MainActor [weak self, weak lane] in
+            try? await Task.sleep(for: .seconds(4))
+            guard let self, let lane, !Task.isCancelled else { return }
+            recoverResume(in: lane, afterSeekFailure: true)
         }
         lane.layer.seek(time: target, autoPlay: false) { [weak self, weak lane] success in
             Task { @MainActor in
-                guard let self, let lane, active === lane, failure != .playback else { return }
-                if !success { times.current = PlayerUXRules.absoluteTime(lane.layer.player.currentPlaybackTime, duration: duration) }
-                adoptReadyLane(lane, embeddedName: embeddedName, external: external, audio: nil)
-                restoreRemoteState()
+                guard let self, let lane, active === lane, lane.resume != nil, !isReady, failure == nil else { return }
+                if success { completePreparation(in: lane, resumeTarget: target) }
+                else { recoverResume(in: lane, afterSeekFailure: true) }
             }
         }
     }
 
+    private func completePreparation(in lane: Lane, resumeTarget: Double?) {
+        resumeTimeout?.cancel()
+        lane.resume = nil
+        awaitingResumeTick = resumeTarget
+        adoptReadyLane(lane, embeddedName: subtitleModel.selectedSubtitleInfo?.name,
+                       external: externalSubtitle, audio: nil)
+        restoreRemoteState()
+    }
+
+    private func recoverResume(in lane: Lane, afterSeekFailure: Bool) {
+        guard active === lane, !isReady, failure == nil, let resume = lane.resume else { return }
+        resumeTimeout?.cancel()
+        readyTask?.cancel()
+        switch resume.retry(afterSeekFailure: afterSeekFailure) {
+        case .reopenSameEngine?:
+            // Never stack seeks on FFmpeg's single completion slot. A stale
+            // completion belongs to the retired lane and cannot start playback.
+            install(route: lane.route, variant: lane.variant, ffmpeg: lane.ffmpeg, attempt: lane.attempt,
+                    resume: PlayerResumeRecovery(position: resume.position, stage: .sameEngineRetry))
+        case .useAlternateEngine?:
+            install(route: lane.route, variant: lane.variant, ffmpeg: !lane.ffmpeg, attempt: 1,
+                    resume: PlayerResumeRecovery(position: resume.position, stage: .alternateEngine))
+        case nil:
+            isBuffering = false
+            isPlaying = false
+            times.current = resume.position
+            failure = .resume
+            lane.layer.pause()
+            DebugDiagnosticsStore.log("Плеер", "resume failed after bounded recovery host=\(lane.route.url.host ?? "file")")
+        }
+    }
+
     private func waitForSeekRange(in lane: Lane, staging: Bool) {
-        let expectedPosition = times.current
-        if expectedPosition <= 0 || lane.layer.player.seekable || lane.ffmpeg {
+        let expectedPosition = staging ? times.current : lane.resume?.position ?? 0
+        if expectedPosition <= 0 || (!lane.ffmpeg && lane.layer.player.seekable) {
             if staging { beginHandoff(to: lane) } else { prepareActive(lane) }
             return
         }
@@ -507,10 +584,15 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         // time ranges. Don't reject a valid variant during that interval.
         let task = Task { @MainActor [weak self, weak lane] in
             guard let self, let lane else { return }
-            for _ in 0..<12 {
+            // FFmpeg signals readiness just before its read operation starts.
+            // After reopening FFmpeg, prefer a buffered sample to a fixed
+            // delay as evidence that this decoder has entered its read loop.
+            let waitForRead = lane.ffmpeg && lane.resume?.stage == .sameEngineRetry
+            for _ in 0..<(lane.ffmpeg && !waitForRead ? 1 : 12) {
                 try? await Task.sleep(for: .milliseconds(125))
                 guard !Task.isCancelled, (staging ? candidate : active) === lane else { return }
-                if lane.layer.player.seekable { break }
+                let player = lane.layer.player
+                if player.seekable && (!waitForRead || player.loadState == .playable || player.playableTime > 0) { break }
             }
             if staging { beginHandoff(to: lane) } else { prepareActive(lane) }
         }
@@ -640,6 +722,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 isBuffering = false
                 if isReady, switchOrigin == nil, !isSeeking { wantsPlayback = false }
             case .playedToTheEnd:
+                guard isReady, awaitingResumeTick == nil, switchOrigin == nil else { return }
                 isPlaying = false
                 isBuffering = false
                 wantsPlayback = false
@@ -652,9 +735,18 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
 
     func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
         guard let active, active.layer === layer, isReady, !isSeeking, switchOrigin == nil else { return }
+        if let target = awaitingResumeTick {
+            guard PlayerResumeRecovery.confirmsTick(currentTime, target: target) else { return }
+            awaitingResumeTick = nil
+        }
         let newTimes = makeTimes(for: active, current: currentTime, duration: totalTime)
         if times != newTimes { times = newTimes }
         let player = layer.player
+        let actualRate = player.playbackRate
+        if actualRate.isFinite, actualRate >= 0.5, actualRate <= 2 {
+            let hundredths = Int((actualRate * 100).rounded())
+            if speed != hundredths { speed = hundredths }
+        }
         if canSeek != player.seekable { canSeek = player.seekable }
         if layer.state == .bufferFinished, isPlaying != player.isPlaying {
             isPlaying = player.isPlaying
@@ -682,9 +774,23 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                     failSwitch()
                 }
             } else if let active, active.layer === layer {
-                if active.attempt == 0 {
-                    install(route: active.route, variant: active.variant, ffmpeg: !active.ffmpeg, attempt: 1)
+                guard failure != .playback, failure != .resume else { return }
+                if isSwitching {
+                    // Do not let cancellation resume a failed engine or let
+                    // a staged handoff race this decoder's recovery.
+                    switchOrigin = nil
+                    cancelSwitch()
+                }
+                if failure == .selection { failure = nil }
+                if active.resume != nil {
+                    recoverResume(in: active, afterSeekFailure: active.resumeSeekStarted)
+                } else if active.attempt == 0 {
+                    let resume = PlayerResumeRecovery(position: times.current, stage: .alternateEngine)
+                    install(route: active.route, variant: active.variant, ffmpeg: !active.ffmpeg, attempt: 1, resume: resume)
                 } else {
+                    captureProgress()
+                    isReady = false
+                    canSeek = false
                     isPlaying = false
                     isBuffering = false
                     failure = .playback

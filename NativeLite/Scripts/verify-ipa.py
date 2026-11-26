@@ -61,6 +61,15 @@ with ZipFile(args.ipa) as ipa:
     version = info.get("CFBundleShortVersionString")
     if not isinstance(version, str) or not version:
         raise SystemExit("Missing marketing version")
+    if args.display_name == "iLampa UX 1.3":
+        orientations = info.get("UISupportedInterfaceOrientations~iphone", info.get("UISupportedInterfaceOrientations", []))
+        if not {"UIInterfaceOrientationPortrait", "UIInterfaceOrientationLandscapeLeft",
+                "UIInterfaceOrientationLandscapeRight"} <= set(orientations):
+            raise SystemExit("Missing supported scene orientations for the UX player")
+        if "audio" not in info.get("UIBackgroundModes", []):
+            raise SystemExit("Missing background playback declaration for PiP")
+        if any("ux_prototype" in name.lower() for name in names):
+            raise SystemExit("Prototype assets must not be in the native IPA")
 
     if args.with_torrent:
         enabled, dependency, link_digest = (info.get(key) for key in torrent_keys)
@@ -82,7 +91,7 @@ with args.ipa.open("rb") as file:
     sha256 = hashlib.file_digest(file, "sha256").hexdigest()
 if args.sha256 and args.sha256.lower() != sha256:
     raise SystemExit("IPA SHA-256 does not match")
-print(f"Verified iLampa Lite {version} ({args.build}), commit {args.commit}")
+print(f"Verified {args.display_name} {version} ({args.build}), commit {args.commit}")
 if args.with_torrent:
     print("Verified native torrent compile/link evidence and notices (not on-device runtime or playback)")
 print(f"SHA-256: {sha256}")

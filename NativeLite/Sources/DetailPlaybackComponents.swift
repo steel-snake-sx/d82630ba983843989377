@@ -85,7 +85,11 @@ struct DetailVariant: Hashable, Identifiable {
     }
     var playbackLink: MediaLink {
         var result = link
-        result.sourceName = group.label
+        if case .addon = source {
+            result.sourceName = "Stremio · \(group.label)"
+        } else {
+            result.sourceName = group.label
+        }
         return result
     }
     var summary: String {
@@ -177,7 +181,8 @@ struct DetailSheet<Content: View, Footer: View>: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                UXHeading(title)
+                Text(title).font(.title2.weight(.bold))
+                    .foregroundStyle(UXColor.text).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 DetailSquareButton(title: "Закрыть", symbol: "xmark") { dismiss() }
                     .disabled(!canClose)

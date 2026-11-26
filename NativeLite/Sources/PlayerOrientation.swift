@@ -2,6 +2,21 @@ import CoreMotion
 import SwiftUI
 import UIKit
 
+struct PlayerLandscapePreference {
+    static let key = "ux-player-last-landscape-v1"
+    var defaults: UserDefaults = .standard
+
+    var last: PlayerScreenDirection {
+        defaults.string(forKey: Self.key) == "left" ? .landscapeLeft : .landscapeRight
+    }
+
+    func remember(_ direction: PlayerScreenDirection) {
+        guard direction.isLandscape else { return }
+        let value = direction == .landscapeLeft ? "left" : "right"
+        if defaults.string(forKey: Self.key) != value { defaults.set(value, forKey: Self.key) }
+    }
+}
+
 @MainActor
 enum PlayerOrientationPolicy {
     static let settingKey = "ux-rotation-locked-v1"
@@ -19,12 +34,15 @@ enum PlayerOrientationPolicy {
         UserDefaults.standard.object(forKey: settingKey) as? Bool ?? true
     }
 
-    static func lastLandscape(in scene: UIWindowScene) -> PlayerScreenDirection {
-        lastLandscapes[scene.session.persistentIdentifier] ?? .landscapeRight
+    static func lastLandscape(in scene: UIWindowScene?) -> PlayerScreenDirection {
+        scene.flatMap { lastLandscapes[$0.session.persistentIdentifier] } ?? PlayerLandscapePreference().last
     }
 
-    static func remember(_ direction: PlayerScreenDirection, in scene: UIWindowScene) {
-        if direction.isLandscape { lastLandscapes[scene.session.persistentIdentifier] = direction }
+    static func remember(_ direction: PlayerScreenDirection, owner: UUID, in scene: UIWindowScene) {
+        let id = scene.session.persistentIdentifier
+        guard direction.isLandscape, players[id]?.owner == owner else { return }
+        lastLandscapes[id] = direction
+        PlayerLandscapePreference().remember(direction)
     }
 
     static func setPlayer(_ direction: PlayerScreenDirection, owner: UUID, in scene: UIWindowScene) {
@@ -90,6 +108,7 @@ final class PlayerOrientation: ObservableObject {
     private let motion = CMMotionManager()
     private weak var scene: UIWindowScene?
     private var fallback: Task<Void, Never>?
+    private var recordedLandscapeForRequest: PlayerScreenDirection?
     private var active = false
 
     func start() {
@@ -130,7 +149,7 @@ final class PlayerOrientation: ObservableObject {
     func setLandscape(_ enabled: Bool) {
         guard direction.isLandscape != enabled else { return }
         if enabled {
-            let previous = scene.map { PlayerOrientationPolicy.lastLandscape(in: $0) } ?? .landscapeRight
+            let previous = PlayerOrientationPolicy.lastLandscape(in: scene)
             if let g = motion.deviceMotion?.gravity {
                 direction = .resolveLandscape(x: g.x, y: g.y, z: g.z, otherwise: previous)
             } else {
@@ -149,6 +168,7 @@ final class PlayerOrientation: ObservableObject {
     private func request() {
         guard active, let scene else { return }
         fallback?.cancel()
+        recordedLandscapeForRequest = nil
         PlayerOrientationPolicy.setPlayer(direction, owner: owner, in: scene)
         guard PlayerScreenDirection(interface: scene.interfaceOrientation) != direction else {
             applyFallback()
@@ -169,7 +189,12 @@ final class PlayerOrientation: ObservableObject {
         guard active, let scene else { return }
         let turns = direction.quarterTurns(relativeTo: .init(interface: scene.interfaceOrientation))
         if quarterTurns != turns { quarterTurns = turns }
-        if direction.isLandscape { PlayerOrientationPolicy.remember(direction, in: scene) }
+        // This is reached after UIKit applied the requested side or after
+        // the in-place fallback was applied. A pending request isn't saved.
+        if direction.isLandscape, recordedLandscapeForRequest != direction {
+            recordedLandscapeForRequest = direction
+            PlayerOrientationPolicy.remember(direction, owner: owner, in: scene)
+        }
     }
 }
 

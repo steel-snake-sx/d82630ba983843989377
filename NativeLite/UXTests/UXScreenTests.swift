@@ -26,6 +26,9 @@ final class UXScreenTests: XCTestCase {
         capture("06-settings-dark")
         app.staticTexts["Предпочтения просмотра"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["Отображаемые разрешения"].waitForExistence(timeout: 6))
+        let navigationTitle = app.staticTexts["ux-navigation-title"]
+        XCTAssertTrue(navigationTitle.exists)
+        XCTAssertEqual(navigationTitle.frame.midX, app.frame.midX, accuracy: 8)
         capture("07-preferences-dark")
         app.staticTexts["Исключения для источников"].tap()
         XCTAssertTrue(app.staticTexts["Kodik"].waitForExistence(timeout: 5))
@@ -41,6 +44,37 @@ final class UXScreenTests: XCTestCase {
         app.staticTexts["Оформление"].tap()
         XCTAssertTrue(app.switches["Блокировка поворота"].waitForExistence(timeout: 5))
         capture("11-appearance-light")
+    }
+
+    func testEpisodeSearchAndDownloadDraft() {
+        let app = launch(theme: "dark")
+        let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
+        XCTAssertTrue(series.waitForExistence(timeout: 20))
+        series.tap()
+        let episodes = app.buttons["ux-detail-episodes"]
+        XCTAssertTrue(episodes.waitForExistence(timeout: 12))
+        if !episodes.isHittable { app.swipeUp() }
+        episodes.tap()
+        let query = app.textFields["ux-episodes-search"]
+        XCTAssertTrue(query.waitForExistence(timeout: 5))
+        query.tap()
+        query.typeText("2")
+        capture("15-episode-search")
+        let second = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        second.tap()
+        let download = app.buttons["ux-detail-download"]
+        XCTAssertTrue(download.waitForExistence(timeout: 10))
+        if !download.isHittable { app.swipeDown() }
+        XCTAssertTrue(download.isEnabled)
+        download.tap()
+        XCTAssertTrue(app.staticTexts["Параметры загрузки"].waitForExistence(timeout: 6))
+        capture("16-download-sheet")
+        let range = app.buttons["Диапазон"].firstMatch
+        XCTAssertTrue(range.waitForExistence(timeout: 5))
+        if !range.isHittable { app.swipeUp() }
+        range.tap()
+        capture("17-download-range")
     }
 
     func testManualLandscapeAndSpeed() {
@@ -62,12 +96,22 @@ final class UXScreenTests: XCTestCase {
         let plus = app.buttons["ux-speed-rail-plus"]
         XCTAssertTrue(plus.waitForExistence(timeout: 6))
         plus.tap()
+        XCTAssertTrue(app.buttons["ux-speed-rail-value"].label.contains("25"))
         capture("13-player-landscape")
         app.buttons["ux-speed-open"].tap()
         let fine = app.buttons["ux-speed-fine-plus"]
         XCTAssertTrue(fine.waitForExistence(timeout: 6))
         fine.tap()
         capture("14-player-fine-speed")
+        app.buttons["Готово"].tap()
+        let rail = app.buttons["ux-speed-rail-value"]
+        XCTAssertTrue(rail.label.contains("30") || rail.label.contains(",3") || rail.label.contains(".3"))
+        rail.tap()
+        XCTAssertTrue(rail.label.contains("1×"))
+        rotate.tap()
+        XCUIDevice.shared.orientation = .landscapeRight
+        rotate.tap()
+        capture("18-player-opposite-landscape")
     }
 
     private func launch(theme: String) -> XCUIApplication {
@@ -81,7 +125,8 @@ final class UXScreenTests: XCTestCase {
             "-shikimori-enabled", "NO", "-anilibria-enabled", "NO",
             "-default-addons-seeded-v1", "YES", "-ux-rotation-locked-v1", "YES",
             "-cdnvideohub-enabled", "NO", "-collaps-enabled", "NO",
-            "-hdrezka-enabled", "NO", "-filmix-enabled", "NO", "-anixart-kodik-enabled", "NO"
+            "-hdrezka-enabled", "NO", "-filmix-enabled", "NO", "-anixart-kodik-enabled", "NO",
+            "-jacred-enabled", "NO"
         ]
         app.launch()
         return app

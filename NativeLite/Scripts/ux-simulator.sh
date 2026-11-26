@@ -36,5 +36,26 @@ xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination 
     -parallel-testing-enabled NO -resultBundlePath "$bundle" CODE_SIGNING_ALLOWED=NO || status=$?
 if [[ -d "$bundle" ]]; then
     xcrun xcresulttool export attachments --path "$bundle" --output-path "$out/screens" || true
+    python3 - "$out/screens" <<'PY'
+import json, re, shutil, sys
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+manifest = folder / "manifest.json"
+if manifest.exists():
+    for test in json.loads(manifest.read_text()):
+        for entry in test.get("attachments", []):
+            source = folder / Path(entry.get("exportedFileName", "")).name
+            name = entry.get("suggestedHumanReadableName", "")
+            match = re.search(r"\b\d{2}-[a-z0-9-]+", name)
+            if match and source.is_file() and source.suffix.lower() == ".png":
+                target = folder / (match.group(0) + ".png")
+                if target != source:
+                    shutil.copyfile(source, target)
+PY
+fi
+if [[ "$status" == 0 ]] && [[ -z "$(find "$out/screens" -iname '*.png' -print -quit)" ]]; then
+    echo "UI tests completed without any exported screenshots" >&2
+    exit 1
 fi
 exit "$status"

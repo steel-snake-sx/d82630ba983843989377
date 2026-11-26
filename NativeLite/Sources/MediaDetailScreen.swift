@@ -19,6 +19,7 @@ struct MediaDetailScreen: View {
     var resolveCatalogLinks: (() async throws -> [MediaLink])? = nil
     var backTitle = "Каталог"
     var watchRecords: [WatchRecord] = []
+    var isPlaybackPresented = false
 
     private typealias Episode = EpisodeNavigation.Episode
     private typealias Track = EpisodeNavigation.Track
@@ -38,6 +39,11 @@ struct MediaDetailScreen: View {
     @State private var resolution: Resolution?
     @State private var cachedResolutions: [Resolution] = []
     @State private var resolvingRequest: Lookup?
+    @State private var resolutionTask: Task<Void, Never>?
+    @State private var resolutionTaskID: UUID?
+    @State private var taskedRequest: Lookup?
+    @State private var detailTask: Task<Void, Never>?
+    @State private var launchingPlayback = false
     @State private var continuation: Continuation?
     @State private var unavailableContinuation: Episode.ID?
     @State private var chosenVariant: Variant?
@@ -49,6 +55,7 @@ struct MediaDetailScreen: View {
     @State private var queuedAction: (() -> Void)?
     @State private var downloadNotice: String?
     @Environment(\.dynamicTypeSize) private var dynamicType
+    @ScaledMetric(relativeTo: .title2) private var heroTitleSize = 25.0
 
     private enum DetailOverlay: Identifiable {
         case source(DetailSourceGroup)
@@ -87,7 +94,7 @@ struct MediaDetailScreen: View {
                 || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled
                 || onlineConfig.hdRezkaEnabled || onlineConfig.filmixEnabled
                 || onlineConfig.anixartKodikEnabled || onlineConfig.aniLibriaEnabled
-                || !onlineConfig.kodikToken.isEmpty || imdbID != nil
+                || onlineConfig.jacRedEnabled || !onlineConfig.kodikToken.isEmpty || imdbID != nil
         }
     }
 
@@ -97,6 +104,7 @@ struct MediaDetailScreen: View {
         let warnings: [String]
         let pending: Set<DetailSourceGroup>
         let completed: Bool
+        let updatedAt = Date()
     }
 
     private struct ResolutionUpdate {
@@ -121,6 +129,9 @@ struct MediaDetailScreen: View {
     private var lookup: Lookup { lookup(for: selection.episode) }
     private var currentWatchRecord: WatchRecord? {
         watchRecords.first { $0.episodeID == selection.episode?.historyID && CatalogIdentity.matches($0.item, item) }
+    }
+    private var latestVariant: PlaybackVariantPreference? {
+        watchRecords.first { $0.variant != nil && CatalogIdentity.matches($0.item, item) }?.variant
     }
 
     private func lookup(for episodeID: Episode.ID?) -> Lookup {
@@ -169,8 +180,26 @@ struct MediaDetailScreen: View {
         .foregroundStyle(UXColor.text)
         .tint(UXColor.accent)
         .uxSubnavigation(item.kind == .series || requiresEpisode ? "Сериал" : item.kind == .special ? "Спецвыпуск" : "Фильм", back: backTitle)
-        .task { await loadDetails() }
-        .task(id: request) { await refresh(request) }
+        .onAppear {
+            if !isPlaybackPresented { launchingPlayback = false }
+            if !detailsLoaded, detailTask == nil {
+                detailTask = Task {
+                    await loadDetails()
+                    if !Task.isCancelled { detailTask = nil }
+                }
+            }
+            startResolution(request)
+        }
+        .onDisappear {
+            guard !isPlaybackPresented, !launchingPlayback else { return }
+            cancelResolution()
+            detailTask?.cancel()
+            detailTask = nil
+        }
+        .onChange(of: request, initial: true) { _, request in startResolution(request) }
+        .onChange(of: isPlaybackPresented) { _, presented in
+            if !presented { launchingPlayback = false }
+        }
         .onChange(of: automaticCandidate, initial: true) { _, candidate in
             if chosenVariant == nil, let candidate { chosenVariant = candidate }
         }
@@ -192,13 +221,10 @@ struct MediaDetailScreen: View {
                 torrentSheet
             case .quality:
                 NavigationStack {
-                    QualitySettingsView()
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Закрыть") { activeSheet = nil }
-                            }
-                        }
+                    QualitySettingsView(backTitle: item.kind == .series || requiresEpisode ? "Сериал" : "Фильм")
                 }
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(24)
             case .download(let target):
                 BatchDownloadSheet(
                     item: item,
@@ -225,14 +251,18 @@ struct MediaDetailScreen: View {
     @ViewBuilder private var episodeSelector: some View {
         if let season = selectedSeason {
             let offline = offlineEpisodes(in: season)
+            let nearby = season.nearby(selection.episode)
+            let columns = dynamicType.isAccessibilitySize
+                ? [GridItem(.adaptive(minimum: 85), spacing: 7)]
+                : Array(repeating: GridItem(.flexible(), spacing: 7), count: max(1, nearby.count))
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     UXSectionTitle("Эпизоды")
                     Spacer(minLength: 8)
                     seasonMenu
                 }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: dynamicType.isAccessibilitySize ? 85 : 49), spacing: 7)], spacing: 7) {
-                    ForEach(season.nearby(selection.episode)) { episode in
+                LazyVGrid(columns: columns, spacing: 7) {
+                    ForEach(nearby) { episode in
                         DetailEpisodeTile(text: episode.number ?? episode.title ?? "—", label: episode.label,
                                           selected: episode.id == selection.episode,
                                           watched: isWatched(episode), offline: offline.contains(episode.id)) {
@@ -357,7 +387,7 @@ struct MediaDetailScreen: View {
         chosenVariant = nil
         liveAlternatives = PlaybackAlternatives()
         resolution = nil
-        resolvingRequest = nil
+        cancelResolution()
         continuation = nil
         unavailableContinuation = nil
         selection = target
@@ -378,8 +408,9 @@ struct MediaDetailScreen: View {
                 PersonalArtwork(source: PersonalLibrarySource(session: session, connection: connection), itemID: reference.itemID)
             }
         }
+        let backdrop = poster == nil ? (item.backdrop ?? metadata?.poster ?? item.poster).flatMap(httpsURL) : nil
         return ZStack(alignment: .top) {
-            if let backdrop = (item.backdrop ?? metadata?.poster ?? item.poster).flatMap(httpsURL), poster == nil {
+            if let backdrop {
                 GeometryReader { geometry in
                     RoutedRemoteImage(url: backdrop, contentMode: .fill, placeholderSymbol: "film")
                         .frame(width: geometry.size.width, height: 190)
@@ -399,14 +430,14 @@ struct MediaDetailScreen: View {
                     heroText
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.top, poster == nil ? 65 : 22).padding(.bottom, 14)
+                .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 65).padding(.bottom, 14)
             } else {
                 HStack(alignment: .bottom, spacing: 13) {
                     LitePoster(address: metadata?.poster ?? item.poster, artwork: poster).frame(width: 86)
                     heroText
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.top, poster == nil ? 108 : 22).padding(.bottom, 14)
+                .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 108).padding(.bottom, 14)
             }
         }
     }
@@ -414,7 +445,7 @@ struct MediaDetailScreen: View {
     private var heroText: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(item.title)
-                .font(.title2.bold())
+                .font(.system(size: heroTitleSize, weight: .bold))
                 .foregroundStyle(UXColor.text)
                 .accessibilityAddTraits(.isHeader)
                 .fixedSize(horizontal: false, vertical: true)
@@ -454,7 +485,7 @@ struct MediaDetailScreen: View {
                     HStack(spacing: 7) { secondaryActions }
                 }
             }
-            if let chosen = chosenVariant ?? automaticCandidate {
+            if let chosen = actionableVariant {
                 HStack(alignment: .center, spacing: 8) {
                     Text(chosen.summary).foregroundStyle(UXColor.muted)
                     Button("Изменить") { activeSheet = .source(chosen.group) }
@@ -470,7 +501,7 @@ struct MediaDetailScreen: View {
     }
 
     private var mainAction: some View {
-        let variant = chosenVariant ?? automaticCandidate
+        let variant = actionableVariant
         let label = variant?.link.opensExternally == true ? "Открыть ссылку"
             : currentWatchRecord?.canResume == true ? "Продолжить"
             : selectedEpisode?.number.map { "Смотреть серию \($0)" } ?? "Смотреть"
@@ -491,7 +522,7 @@ struct MediaDetailScreen: View {
             toggleSaved(copy)
         }
         DetailSquareButton(title: "Скачать", symbol: "arrow.down.to.line") {
-            prepareDownload(variant: chosenVariant ?? automaticCandidate)
+            prepareDownload(variant: actionableVariant)
         }
         .disabled(!allVariants.contains(where: \.isDirect))
         .accessibilityIdentifier("ux-detail-download")
@@ -519,7 +550,7 @@ struct MediaDetailScreen: View {
         let trailer = (metadata?.trailerURL ?? item.trailer).flatMap(httpsURL)
         if !summary.isEmpty || trailer != nil {
             VStack(alignment: .leading, spacing: 7) {
-                UXSectionTitle(requiresEpisode ? "О сериале" : "О фильме")
+                UXSectionTitle(item.kind == .series || requiresEpisode ? "О сериале" : "О фильме")
                 if !summary.isEmpty {
                     Button { descriptionExpanded.toggle() } label: {
                         Text(summary).font(.body).lineSpacing(3)
@@ -580,17 +611,23 @@ struct MediaDetailScreen: View {
         )
     }
     private var isResolving: Bool {
-        !detailsLoaded || resolvingRequest == lookup || (lookup.needsResolution && currentResolution?.completed != true)
+        !lookup.loaded || resolvingRequest == lookup || (lookup.needsResolution && currentResolution?.completed != true)
+    }
+    private var actionableVariant: Variant? {
+        chosenVariant ?? automaticCandidate ?? bestVariant(in: filteredVariants.filter(\.isDirect))
     }
     private var automaticCandidate: Variant? {
         let saved = currentWatchRecord?.variant ?? (initialEpisode == selection.episode?.historyID ? initialVariant : nil)
-        let remembered = saved ?? previousVariant?.preference
+        let remembered = saved ?? previousVariant?.preference ?? latestVariant
         if let match = remembered?.uniqueMatch(in: allVariants, identifiedBy: { $0.preference }) { return match }
         if remembered != nil, isResolving { return nil }
         let available = filteredVariants.filter(\.isDirect)
-        if let previous = previousVariant,
-           let match = bestVariant(in: available, matching: { $0.group == previous.group && $0.voiceKey == previous.voiceKey }) {
-            return match
+        if let previous = previousVariant {
+            let matchingVoice = available.filter { $0.group == previous.group && $0.voiceKey == previous.voiceKey }
+            if let match = bestVariant(in: matchingVoice, matching: { $0.qualityKey == previous.qualityKey }) ??
+                bestVariant(in: matchingVoice) {
+                return match
+            }
         }
         return bestVariant(in: available)
     }
@@ -624,8 +661,8 @@ struct MediaDetailScreen: View {
         }
         let appropriate = groups.filter { group in
             available.contains { variant in
-                variant.group == group && variant.height != nil &&
-                    variant.height == qualitySettings.effectivePreferred(for: variant.source.label)
+                guard variant.group == group, let height = variant.height else { return false }
+                return qualitySettings.effectivePreferred(for: variant.source.label).map { height == $0 } ?? true
             }
         }
         let alternate = groups.filter { !appropriate.contains($0) }
@@ -651,7 +688,7 @@ struct MediaDetailScreen: View {
             }
             if allVariants.isEmpty && !isResolving {
                 Text(requiresEpisode && selectedEpisode == nil
-                     ? "Выбери серию, чтобы увидеть источники." : "Нет доступных вариантов просмотра.")
+                     ? "Источники не предоставили список серий." : "Нет доступных вариантов просмотра.")
                      .font(.subheadline).foregroundStyle(UXColor.muted)
             }
             if !groups.isEmpty || !manualOnly.isEmpty || !torrents.isEmpty || !pending.isEmpty || pendingTorrents {
@@ -720,7 +757,7 @@ struct MediaDetailScreen: View {
                 "Поиск…"
             } else if variants.isEmpty {
                 "Скрыто фильтром · ручной выбор"
-            } else if !showUnfiltered && !variants.contains(where: { qualitySettings.permitsExplicit($0.quality, source: $0.source.label) }) {
+            } else if !showUnfiltered && variants.contains(where: { !qualitySettings.permitsExplicit($0.quality, source: $0.source.label) }) {
                 "Исключение качества"
             } else { nil }
             let badge = (variants.isEmpty ? raw : variants).compactMap(\.height).max().map { "\($0)p" }
@@ -738,8 +775,14 @@ struct MediaDetailScreen: View {
         let labels = unique(variants.sorted {
             ($0.height ?? 0, $0.quality ?? "") > ($1.height ?? 0, $1.quality ?? "")
         }.filter { $0.height != nil }.map(\.qualityLabel))
-        let voices = voiceCount > 0 ? "Озвучек: \(voiceCount)" : "Озвучка не указана"
-        let qualities = labels.isEmpty ? "Качество не указано" : labels.joined(separator: " · ")
+        let voiceNoun = switch (voiceCount % 10, voiceCount % 100) {
+        case (_, 11...14): "озвучек"
+        case (1, _): "озвучка"
+        case (2...4, _): "озвучки"
+        default: "озвучек"
+        }
+        let voices = voiceCount > 0 ? "\(voiceCount) \(voiceNoun)" : "Озвучка не указана"
+        let qualities = labels.first.map { "до \($0)" } ?? "Качество не указано"
         return "\(voices) · \(qualities)"
     }
 
@@ -754,7 +797,7 @@ struct MediaDetailScreen: View {
 
     private func sourceSheet(_ group: DetailSourceGroup) -> some View {
         let candidates = allVariants.filter { !$0.isTorrent && $0.group == group }
-        let selected = (chosenVariant ?? automaticCandidate).flatMap { $0.group == group ? $0 : nil }
+        let selected = actionableVariant.flatMap { $0.group == group ? $0 : nil }
         let initial = selected ?? bestVariant(in: filteredVariants.filter { $0.group == group }) ?? bestVariant(in: candidates)
         return DetailSourceSheet(title: group.label,
                                  subtitle: [item.title, selectedEpisode?.label].compactMap { $0 }.joined(separator: " · "),
@@ -877,6 +920,7 @@ struct MediaDetailScreen: View {
         }
         let alternatives = playableAlternatives(in: variants)
         updateLiveAlternatives(variants)
+        if variant.isDirect { launchingPlayback = true }
         play(variant.playbackLink, playbackContext(for: episode, variant: variant, preference: preference, variants: variants), alternatives)
     }
 
@@ -888,7 +932,8 @@ struct MediaDetailScreen: View {
             guard selection.episode == target else { return }
             continuation = Continuation(target: target, preference: preference)
             let request = lookup
-            if !request.needsResolution { continuePlayback(for: request, resolved: []) }
+            if request.needsResolution { startResolution(request) }
+            else { continuePlayback(for: request, resolved: []) }
         }
     }
 
@@ -1046,6 +1091,7 @@ struct MediaDetailScreen: View {
         movieVariants = standalone
         detailWarnings = warnings
         detailsLoaded = true
+        startResolution(lookup)
     }
 
     private static func extractTMDBID(from itemID: String) -> Int? {
@@ -1054,24 +1100,48 @@ struct MediaDetailScreen: View {
         return id
     }
 
-    @MainActor private func refresh(_ request: Lookup) async {
-        guard request.loaded, request.needsResolution, request == lookup, !Task.isCancelled else { return }
-        if let cached = cachedResolutions.first(where: { $0.request == request }) {
+    private func startResolution(_ request: Lookup) {
+        guard taskedRequest != request else { return }
+        cancelResolution()
+        guard request.loaded, request.needsResolution else { return }
+        let id = UUID()
+        resolutionTaskID = id
+        taskedRequest = request
+        resolutionTask = Task { await refresh(request, id: id) }
+    }
+
+    private func cancelResolution() {
+        resolutionTask?.cancel()
+        resolutionTask = nil
+        resolutionTaskID = nil
+        taskedRequest = nil
+        resolvingRequest = nil
+    }
+
+    private func refresh(_ request: Lookup, id: UUID) async {
+        guard request == lookup, resolutionTaskID == id, !Task.isCancelled else { return }
+        if let cached = cachedResolutions.first(where: {
+            $0.request == request && Date().timeIntervalSince($0.updatedAt) < 120
+        }) {
             resolution = cached
             updateLiveAlternatives(allVariants)
             continuePlayback(for: request, resolved: cached.variants)
             return
         }
         resolvingRequest = request
-        var results: [Variant] = []
-        var problems: [String] = []
+        let previous = resolution.flatMap { prior in
+            prior.request.episodeID == request.episodeID && prior.request.onlineConfig == request.onlineConfig &&
+                prior.request.imdbID == nil && request.imdbID != nil ? prior : nil
+        }
+        var results: [Variant] = previous?.variants ?? []
+        var problems: [String] = previous?.warnings ?? []
         var pendingSources = Set<DetailSourceGroup>()
         defer {
-            if resolvingRequest == request, request == lookup { resolvingRequest = nil }
+            if resolutionTaskID == id { resolvingRequest = nil }
         }
 
         for await update in resolutionUpdates(for: request) {
-            guard !Task.isCancelled, request == lookup else { return }
+            guard !Task.isCancelled, request == lookup, resolutionTaskID == id else { return }
             switch update.phase {
             case .started: pendingSources.insert(update.source.group)
             case .finished: pendingSources.remove(update.source.group)
@@ -1091,11 +1161,13 @@ struct MediaDetailScreen: View {
             }
         }
 
-        guard !Task.isCancelled, request == lookup else { return }
+        guard !Task.isCancelled, request == lookup, resolutionTaskID == id else { return }
         resolvingRequest = nil
         let completed = Resolution(request: request, variants: results, warnings: problems, pending: [], completed: true)
         resolution = completed
-        cachedResolutions = Array(([completed] + cachedResolutions.filter { $0.request != request }).prefix(6))
+        if !results.isEmpty {
+            cachedResolutions = Array(([completed] + cachedResolutions.filter { $0.request != request }).prefix(6))
+        }
         continuePlayback(for: request, resolved: results)
     }
 
@@ -1137,6 +1209,7 @@ struct MediaDetailScreen: View {
         let episodeNum = selectedEpisode.flatMap { $0.number.flatMap(Int.init) }
         let onlineSource: String? = if case .online(let name) = onlySource { name } else { nil }
         let runOnline = (onlySource == nil || onlineSource != nil) && (!requiresEpisode || episodeNum != nil)
+        let torrentOnly = !runOnline && onlySource == nil && request.onlineConfig.jacRedEnabled
 
         return AsyncStream { continuation in
             let worker = Task {
@@ -1219,13 +1292,14 @@ struct MediaDetailScreen: View {
                         }
                     }
 
-                    if runOnline {
+                    if runOnline || torrentOnly {
                         let resolver = OnlineResolver(session: session, config: request.onlineConfig)
                         let currentItem = item
                         let imdbID = request.imdbID
                         group.addTask {
                             for await entry in resolver.streamResolve(for: currentItem, imdbID: imdbID, season: seasonNum,
-                                                                      episode: episodeNum, onlySource: onlineSource) {
+                                                                      episode: episodeNum,
+                                                                      onlySource: torrentOnly ? "JacRed (Торренты)" : onlineSource) {
                                 if Task.isCancelled { break }
                                 let source = VariantSource.online(name: entry.sourceName)
                                 continuation.yield(.init(source: source, phase: entry.phase,

@@ -38,6 +38,51 @@ enum PlayerUXRules {
     static func episodePages(_ count: Int) -> Int {
         max(1, (count + episodePageSize - 1) / episodePageSize)
     }
+
+    static func canAutoAdvance(hasLegacyNext: Bool, hasVariantAwareNext: Bool,
+                               hasProvenVariant: Bool, switched: Bool) -> Bool {
+        if hasVariantAwareNext { return hasProvenVariant }
+        return hasLegacyNext && !switched
+    }
+}
+
+/// Carries the original absolute timestamp across decoder reopens. A shorter
+/// failed cut may clamp its own seek, but must not lower the next attempt.
+struct PlayerResumeRecovery {
+    enum Stage: Equatable {
+        case primary, sameEngineRetry, alternateEngine
+    }
+
+    enum Retry: Equatable {
+        case reopenSameEngine, useAlternateEngine
+    }
+
+    let position: Double
+    let stage: Stage
+
+    init?(position: Double, stage: Stage = .primary) {
+        guard position.isFinite, position > 0 else { return nil }
+        self.position = position
+        self.stage = stage
+    }
+
+    func retry(afterSeekFailure: Bool) -> Retry? {
+        switch stage {
+        case .primary: afterSeekFailure ? .reopenSameEngine : .useAlternateEngine
+        case .sameEngineRetry: .useAlternateEngine
+        case .alternateEngine: nil
+        }
+    }
+
+    func target(duration: Double) -> Double {
+        PlayerUXRules.absoluteTime(position, duration: duration)
+    }
+
+    static func confirmsTick(_ seconds: Double, target: Double) -> Bool {
+        // Discard startup samples at zero even for very short resume offsets.
+        let tolerance = min(2, target * 0.1)
+        return seconds.isFinite && seconds >= target - tolerance
+    }
 }
 
 enum PlayerScreenDirection: Int {
