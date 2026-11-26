@@ -519,10 +519,23 @@ final class RoutedNetworkCore: @unchecked Sendable {
     }
 
     func routedResponse(for request: URLRequest, sourceHint: String? = nil,
-                        requireHTTPSuccess: Bool = false) async throws -> (Data, URLResponse) {
+                        requireHTTPSuccess: Bool = false, maximumBytes: Int? = nil) async throws -> (Data, URLResponse) {
         guard let url = request.url else { throw MediaLocationError.invalidURL }
         let plan = routePlan(for: url, sourceHint: sourceHint)
         func fetch(from session: URLSession) async throws -> (Data, URLResponse) {
+            if let maximumBytes {
+                let (bytes, response) = try await session.bytes(for: request)
+                guard let http = response as? HTTPURLResponse else { throw MediaLocationError.invalidURL }
+                if requireHTTPSuccess && !(200...299).contains(http.statusCode) { throw MediaLocationError.http(http.statusCode) }
+                guard http.expectedContentLength <= Int64(maximumBytes) else { throw MediaLocationError.invalidCatalog }
+                var data = Data()
+                if http.expectedContentLength > 0 { data.reserveCapacity(Int(http.expectedContentLength)) }
+                for try await byte in bytes {
+                    guard data.count < maximumBytes else { throw MediaLocationError.invalidCatalog }
+                    data.append(byte)
+                }
+                return (data, response)
+            }
             let result = try await session.data(for: request)
             if requireHTTPSuccess, let http = result.1 as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw MediaLocationError.http(http.statusCode)

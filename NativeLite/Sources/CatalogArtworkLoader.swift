@@ -15,9 +15,14 @@ actor CatalogArtworkLoader {
     }()
     private let disk = URLCache(memoryCapacity: 0, diskCapacity: 80 * 1024 * 1024,
                                 directory: StoragePaths.cachesDirectory.appendingPathComponent("CatalogArtwork"))
-    private var inFlight: [String: Task<Loaded?, Never>] = [:]
+    private struct Flight {
+        let id = UUID()
+        let task: Task<Loaded?, Never>
+        var waiters: Set<UUID>
+    }
+
+    private var inFlight: [String: Flight] = [:]
     private var failures: [String: Date] = [:]
-    private var generation = 0
 
     func image(at address: URL, pixels: Int, routePort: UInt16?) async -> UIImage? {
         let url = Self.sizedURL(address, pixels: pixels)
@@ -25,22 +30,49 @@ actor CatalogArtworkLoader {
         let thumbnail = "\(digest):\(pixels)" as NSString
         if let image = memory.object(forKey: thumbnail) { return image }
         let requestKey = "\(thumbnail):\(routePort ?? 0)"
-        if let task = inFlight[requestKey] { return await task.value?.image }
         let now = Date()
         if failures[requestKey].map({ $0 > now }) == true { return nil }
         if failures.count >= 100 { failures = failures.filter { $0.value > now } }
 
         guard let cacheURL = URL(string: "https://catalog-artwork.invalid/\(digest)") else { return nil }
         let cacheKey = URLRequest(url: cacheURL)
-        let cached = disk.cachedResponse(for: cacheKey)
-        let saved = cached?.userInfo?["storedAt"] as? Date
-        let bytes = saved.map { now.timeIntervalSince($0) < 7 * 86_400 } == true ? cached?.data : nil
-        let expectedGeneration = generation
-        let task = Task { await Self.load(url: url, cached: bytes, pixels: pixels) }
-        inFlight[requestKey] = task
-        let result = await task.value
-        inFlight[requestKey] = nil
-        guard generation == expectedGeneration else { return result?.image }
+        let waiter = UUID()
+        let flight: Flight
+        if var pending = inFlight[requestKey] {
+            pending.waiters.insert(waiter)
+            flight = pending
+        } else {
+            let cached = disk.cachedResponse(for: cacheKey)
+            let saved = cached?.userInfo?["storedAt"] as? Date
+            let bytes = saved.map { now.timeIntervalSince($0) < 7 * 86_400 } == true ? cached?.data : nil
+            flight = Flight(task: Task { await Self.load(url: url, cached: bytes, pixels: pixels) }, waiters: [waiter])
+        }
+        inFlight[requestKey] = flight
+        let result = await withTaskCancellationHandler {
+            await flight.task.value
+        } onCancel: {
+            Task { await self.cancel(waiter: waiter, key: requestKey, flightID: flight.id) }
+        }
+        guard !Task.isCancelled else { return nil }
+        if inFlight[requestKey]?.id == flight.id {
+            inFlight[requestKey] = nil
+            store(result, requestKey: requestKey, thumbnail: thumbnail, cacheKey: cacheKey, cacheURL: cacheURL)
+        }
+        return result?.image
+    }
+
+    private func cancel(waiter: UUID, key: String, flightID: UUID) {
+        guard var flight = inFlight[key], flight.id == flightID else { return }
+        flight.waiters.remove(waiter)
+        if flight.waiters.isEmpty {
+            flight.task.cancel()
+            inFlight[key] = nil
+        } else {
+            inFlight[key] = flight
+        }
+    }
+
+    private func store(_ result: Loaded?, requestKey: String, thumbnail: NSString, cacheKey: URLRequest, cacheURL: URL) {
         if let result {
             let cgImage = result.image.cgImage
             memory.setObject(result.image, forKey: thumbnail,
@@ -55,12 +87,11 @@ actor CatalogArtworkLoader {
         } else {
             failures[requestKey] = Date().addingTimeInterval(12)
         }
-        return result?.image
     }
 
     func clear() {
-        generation += 1
-        inFlight.values.forEach { $0.cancel() }
+        inFlight.values.forEach { $0.task.cancel() }
+        inFlight.removeAll()
         memory.removeAllObjects()
         disk.removeAllCachedResponses()
         failures.removeAll()
@@ -78,12 +109,12 @@ actor CatalogArtworkLoader {
         request.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await RoutedNetworkCore.shared.routedResponse(
-            for: request, sourceHint: "Постер", requireHTTPSuccess: true
+            for: request, sourceHint: "Постер", requireHTTPSuccess: true, maximumBytes: maxResponseBytes
         ), !Task.isCancelled, let http = response as? HTTPURLResponse,
             let final = http.url, httpsURL(final.absoluteString) != nil,
             data.count <= maxResponseBytes, let image = thumbnail(from: data, pixels: pixels) else { return nil }
         let cacheControl = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased() ?? ""
-        let cacheable = url.query == nil && !cacheControl.contains("no-store") && !cacheControl.contains("private")
+        let cacheable = url.query == nil && final.query == nil && !cacheControl.contains("no-store") && !cacheControl.contains("private")
         return Loaded(image: image, cacheableData: cacheable ? data : nil)
     }
 
