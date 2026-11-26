@@ -142,7 +142,7 @@ enum MediaKind: String, Codable {
     case movie, series, special
 }
 
-struct MediaLink: Codable, Hashable {
+struct MediaLink: Codable, Hashable, Sendable {
     let title: String
     let url: String
     var voice: String?

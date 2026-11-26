@@ -1,4 +1,5 @@
 import SwiftUI
+import os
 
 /// A player keeps the same holder while the detail screen publishes late
 /// responses for that exact episode. It must not read the next episode's links.
@@ -16,7 +17,7 @@ final class PlaybackAlternatives: ObservableObject {
     }
 }
 
-enum DetailVariantSource: Hashable {
+enum DetailVariantSource: Hashable, Sendable {
     case catalog
     case track(EpisodeNavigation.Track)
     case addon(manifestDigest: String, name: String)
@@ -51,7 +52,7 @@ enum DetailVariantSource: Hashable {
     }
 }
 
-struct DetailSourceGroup: Hashable, Identifiable {
+struct DetailSourceGroup: Hashable, Identifiable, Sendable {
     let key: String
     let label: String
     var id: String { key }
@@ -60,29 +61,48 @@ struct DetailSourceGroup: Hashable, Identifiable {
     func hash(into hasher: inout Hasher) { hasher.combine(key) }
 }
 
-struct DetailVariant: Hashable, Identifiable {
+struct DetailVariant: Hashable, Identifiable, Sendable {
     let source: DetailVariantSource
     let link: MediaLink
+    let group: DetailSourceGroup
+    let voice: String?
+    let voiceKey: String
+    let quality: String?
+    let qualityKey: String
+    let height: Int?
+    let isTorrent: Bool
+    let isDirect: Bool
+    let preference: PlaybackVariantPreference?
+
+    init(source: DetailVariantSource, link: MediaLink) {
+        self.source = source
+        self.link = link
+        group = source.group
+        let voice = PlaybackVariantPreference.nonempty(link.voice)
+        self.voice = voice
+        voiceKey = voice?.lowercased() ?? ""
+        let quality = StreamQuality.declaredLabel(for: link)
+        self.quality = quality
+        qualityKey = DisplayQualityFilter.renditionKey(quality ?? "")
+        height = DisplayQualityFilter.height(from: quality)
+        let location = link.opensExternally == true ? nil : try? PlaybackLocation(link.url)
+        switch location {
+        case .torrent?: isTorrent = true; isDirect = false
+        case .stream?: isTorrent = false; isDirect = true
+        default: isTorrent = false; isDirect = false
+        }
+        preference = .init(source: source.identity, link: link, continuityID: link.continuityID)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.source == rhs.source && lhs.link == rhs.link }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(source)
+        hasher.combine(link)
+    }
+
     var id: Self { self }
-    var group: DetailSourceGroup { source.group }
-    var voice: String? { PlaybackVariantPreference.nonempty(link.voice) }
     var voiceLabel: String { voice ?? "Не указана" }
-    var voiceKey: String { voice?.lowercased() ?? "" }
-    var quality: String? { StreamQuality.declaredLabel(for: link) }
     var qualityLabel: String { quality ?? "Не указано" }
-    var qualityKey: String { DisplayQualityFilter.renditionKey(quality ?? "") }
-    var height: Int? { DisplayQualityFilter.height(from: quality) }
-    var isTorrent: Bool {
-        guard link.opensExternally != true, case .torrent? = try? PlaybackLocation(link.url) else { return false }
-        return true
-    }
-    var isDirect: Bool {
-        guard link.opensExternally != true, case .stream? = try? PlaybackLocation(link.url) else { return false }
-        return true
-    }
-    var preference: PlaybackVariantPreference? {
-        .init(source: source.identity, link: link, continuityID: link.continuityID)
-    }
     var playbackLink: MediaLink {
         var result = link
         if case .addon = source {
@@ -115,6 +135,110 @@ struct DetailVariant: Hashable, Identifiable {
         }
         var seen = Set<DisplayID>()
         return entries.filter { seen.insert(.init(group: $0.group, link: $0.link)).inserted }
+    }
+}
+
+struct DetailSourcePresentation: Sendable {
+    struct Row: Identifiable, Sendable {
+        let group: DetailSourceGroup
+        let subtitle: String
+        let badge: String?
+        let busy: Bool
+        let available: Bool
+        var id: String { group.key }
+    }
+
+    let visible: [DetailVariant]
+    let preferred: [Row]
+    let alternate: [Row]
+    let beforeTorrents: [Row]
+    let afterTorrents: [Row]
+    let waiting: [Row]
+    let hasVisibleGroups: Bool
+    let hasFilteredGroups: Bool
+    let torrentCount: Int
+    let waitingForTorrents: Bool
+
+    static let torrentGroup = DetailVariantSource.online(name: "JacRed (Торренты)").group
+    private static let signposter = OSSignposter(subsystem: "com.steelsnake.ilampa.lite", category: "TitleSources")
+
+    static func prepare(_ variants: [DetailVariant], pending: Set<DetailSourceGroup>,
+                        settings: DisplayQualitySettings, unfiltered: Bool) async -> Self {
+        let interval = signposter.beginInterval("Prepare source rows")
+        defer { signposter.endInterval("Prepare source rows", interval) }
+        return Self(variants, pending: pending, settings: settings, unfiltered: unfiltered)
+    }
+
+    init(_ variants: [DetailVariant], pending: Set<DetailSourceGroup>,
+         settings: DisplayQualitySettings, unfiltered: Bool) {
+        let online = variants.filter { !$0.isTorrent }
+        visible = unfiltered ? online : DisplayQualityFilter.apply(
+            online, settings: settings, source: { $0.source.label }, voice: \.voice,
+            quality: \.quality, url: { $0.link.url }
+        )
+        let byGroup = Dictionary(grouping: online, by: \.group)
+        let shown = Dictionary(grouping: visible, by: \.group)
+        let ranks = shown.mapValues { entries in
+            entries.map { settings.qualityRank($0.quality, source: $0.source.label) }.min() ?? .max
+        }
+        let groups = shown.keys.sorted { a, b in
+            let sa = settings.sourceRank(a.label), sb = settings.sourceRank(b.label)
+            if settings.sourceSort == .source, sa != sb { return sa < sb }
+            let qa = ranks[a] ?? .max, qb = ranks[b] ?? .max
+            if qa != qb { return qa < qb }
+            if sa != sb { return sa < sb }
+            let order = a.label.localizedStandardCompare(b.label)
+            return order == .orderedSame ? a.key < b.key : order == .orderedAscending
+        }
+        let matched = Set(groups.filter { group in
+            shown[group, default: []].contains { variant in
+                guard let height = variant.height else { return false }
+                return settings.effectivePreferred(for: variant.source.label).map { height == $0 } ?? true
+            }
+        })
+        var seen = Set<DetailSourceGroup>()
+        let filtered = online.map(\.group).filter { seen.insert($0).inserted && shown[$0] == nil }
+        let rows = byGroup.mapValues { entries -> Row in
+            let group = entries[0].group
+            let permitted = shown[group, default: []]
+            let status: String? = if permitted.isEmpty {
+                "Скрыто фильтром · ручной выбор"
+            } else if !unfiltered && permitted.contains(where: { !settings.permitsExplicit($0.quality, source: $0.source.label) }) {
+                "Исключение качества"
+            } else { nil }
+            let highest = entries.filter { $0.height != nil }.max {
+                ($0.height ?? 0, $0.quality ?? "") < ($1.height ?? 0, $1.quality ?? "")
+            }
+            let voiceCount = Set(entries.compactMap { $0.voice == nil ? nil : $0.voiceKey }).count
+            let voiceNoun = switch (voiceCount % 10, voiceCount % 100) {
+            case (_, 11...14): "озвучек"
+            case (1, _): "озвучка"
+            case (2...4, _): "озвучки"
+            default: "озвучек"
+            }
+            let voices = voiceCount > 0 ? "\(voiceCount) \(voiceNoun)" : "Озвучка не указана"
+            let quality = highest.map { "до \($0.qualityLabel)" } ?? "Качество не указано"
+            let subtitle = [voices, quality, status].compactMap { $0 }.joined(separator: " · ")
+            let badge = (permitted.isEmpty ? entries : permitted).compactMap(\.height).max().map { "\($0)p" }
+            return Row(group: group, subtitle: subtitle, badge: badge, busy: pending.contains(group), available: true)
+        }
+        preferred = groups.filter { matched.contains($0) }.compactMap { rows[$0] }
+        alternate = (groups.filter { !matched.contains($0) } + filtered).compactMap { rows[$0] }
+        if settings.sourceSort == .source {
+            let rank = settings.sourceRank("Торренты")
+            beforeTorrents = groups.filter { settings.sourceRank($0.label) < rank }.compactMap { rows[$0] }
+            afterTorrents = (groups.filter { settings.sourceRank($0.label) >= rank } + filtered).compactMap { rows[$0] }
+        } else {
+            beforeTorrents = groups.compactMap { rows[$0] }
+            afterTorrents = filtered.compactMap { rows[$0] }
+        }
+        waiting = pending.filter { rows[$0] == nil && $0 != Self.torrentGroup }
+            .sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+            .map { Row(group: $0, subtitle: "Поиск…", badge: nil, busy: true, available: false) }
+        hasVisibleGroups = !groups.isEmpty
+        hasFilteredGroups = !filtered.isEmpty
+        torrentCount = variants.count - online.count
+        waitingForTorrents = pending.contains(Self.torrentGroup)
     }
 }
 

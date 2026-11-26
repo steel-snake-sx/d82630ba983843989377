@@ -42,6 +42,39 @@ final class DetailPlaybackTests: XCTestCase {
         XCTAssertEqual(DetailVariant.uniqueDisplayedStreams([linked, online, addon]), [linked, addon])
     }
 
+    func testSourceRowsKeepStableIDsBetweenPendingAndResolvedResults() {
+        let source = DetailVariantSource.addon(manifestDigest: "endpoint", name: "example.com")
+        let resolved = DetailVariantSource.addon(manifestDigest: "endpoint", name: "Example Addon")
+        let regular = variant(source: resolved, voice: "Original", quality: "1080p", url: "1")
+        let ultra = variant(source: resolved, voice: "Original", quality: "1080p Ultra", url: "2")
+        let torrent = DetailVariant(source: .online(name: "JacRed (Торренты)"),
+                                    link: MediaLink(title: "Torrent", url: "https://example.com/media.torrent"))
+        var settings = DisplayQualitySettings()
+        settings.sourceSort = .quality
+        settings.preferredHeight = 1080
+        settings.showAll = true
+
+        let pending = DetailSourcePresentation([], pending: [source.group, torrent.group], settings: settings, unfiltered: false)
+        XCTAssertEqual(pending.waiting.map(\.id), [source.group.key])
+        XCTAssertTrue(pending.waitingForTorrents)
+
+        let ready = DetailSourcePresentation([regular, regular, ultra, torrent], pending: [source.group],
+                                             settings: settings, unfiltered: false)
+        XCTAssertEqual(ready.preferred.map(\.id), pending.waiting.map(\.id))
+        XCTAssertEqual(ready.preferred.first?.group.label, "Example Addon")
+        XCTAssertEqual(ready.preferred.first?.busy, true)
+        XCTAssertEqual(ready.visible, [regular, ultra])
+        XCTAssertEqual(ready.torrentCount, 1)
+
+        settings.showAll = false
+        settings.selectedHeights = [720]
+        settings.includeNearestLower = false
+        let filtered = DetailSourcePresentation([regular, ultra], pending: [], settings: settings, unfiltered: false)
+        XCTAssertTrue(filtered.visible.isEmpty)
+        XCTAssertEqual(filtered.alternate.map(\.id), pending.waiting.map(\.id))
+        XCTAssertEqual(filtered.alternate.first?.available, true)
+    }
+
     private func alternateAddon() -> DetailVariant {
         variant(source: .addon(manifestDigest: "fixture", name: "Kodik"), voice: "AniDUB", quality: "1080p Ultra", url: "2")
     }

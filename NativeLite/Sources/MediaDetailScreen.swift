@@ -37,6 +37,8 @@ struct MediaDetailScreen: View {
     @State private var detailsLoaded = false
     @State private var detailWarnings: [String] = []
     @State private var resolution: Resolution?
+    @State private var sourcePresentation: DetailSourcePresentation?
+    @State private var qualitySettings = DisplayQualitySettings.load()
     @State private var cachedResolutions: [Resolution] = []
     @State private var resolvingRequest: Lookup?
     @State private var resolutionTask: Task<Void, Never>?
@@ -56,7 +58,6 @@ struct MediaDetailScreen: View {
     @State private var queuedAction: (() -> Void)?
     @State private var downloadNotice: String?
     @Environment(\.dynamicTypeSize) private var dynamicType
-    @ScaledMetric(relativeTo: .title2) private var heroTitleSize = 25.0
 
     private enum DetailOverlay: Identifiable {
         case source(DetailSourceGroup)
@@ -102,17 +103,57 @@ struct MediaDetailScreen: View {
     private struct Resolution {
         let request: Lookup
         let variants: [Variant]
+        let combined: [Variant]
         let warnings: [String]
         let pending: Set<DetailSourceGroup>
         let completed: Bool
         let updatedAt = Date()
     }
 
-    private struct ResolutionUpdate {
+    private struct ResolutionUpdate: Sendable {
         let source: VariantSource
         let phase: OnlineResolver.SourceUpdate.Phase
         var variants: [Variant] = []
         var warning: String? = nil
+    }
+
+    private actor ResolutionBatches {
+        let output: AsyncStream<[ResolutionUpdate]>.Continuation
+        private var updates: [ResolutionUpdate] = []
+        private var scheduled: Task<Void, Never>?
+
+        init(output: AsyncStream<[ResolutionUpdate]>.Continuation) {
+            self.output = output
+        }
+
+        func append(_ update: ResolutionUpdate) {
+            updates.append(update)
+            guard scheduled == nil else { return }
+            scheduled = Task {
+                do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+                flush()
+            }
+        }
+
+        private func flush() {
+            scheduled = nil
+            if !updates.isEmpty { output.yield(updates) }
+            updates.removeAll(keepingCapacity: true)
+        }
+
+        func finish(cancelled: Bool) {
+            scheduled?.cancel()
+            if !cancelled { flush() }
+            output.finish()
+        }
+    }
+
+    private struct PresentationInput: Equatable {
+        let request: Lookup
+        let variants: [Variant]
+        let pending: Set<DetailSourceGroup>
+        let settings: DisplayQualitySettings
+        let unfiltered: Bool
     }
 
     private var requiresEpisode: Bool {
@@ -159,6 +200,8 @@ struct MediaDetailScreen: View {
 
     var body: some View {
         let request = lookup
+        let presentation = PresentationInput(request: request, variants: allVariants, pending: currentResolution?.pending ?? [],
+                                             settings: qualitySettings, unfiltered: showUnfiltered)
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(spacing: 0) {
@@ -204,10 +247,17 @@ struct MediaDetailScreen: View {
         .onChange(of: automaticCandidate, initial: true) { _, candidate in
             if chosenVariant == nil, let candidate { chosenVariant = candidate }
         }
-        .onChange(of: allVariants, initial: true) { _, variants in
-            updateLiveAlternatives(variants)
+        .task(id: presentation) {
+            let prepared = await DetailSourcePresentation.prepare(presentation.variants, pending: presentation.pending,
+                                                                  settings: presentation.settings, unfiltered: presentation.unfiltered)
+            guard !Task.isCancelled, presentation.request == lookup else { return }
+            sourcePresentation = prepared
+        }
+        .onChange(of: allVariants) { _, variants in
+            if isPlaybackPresented || launchingPlayback { updateLiveAlternatives(variants) }
         }
         .onChange(of: qualityFilterData) { _, _ in
+            qualitySettings = DisplayQualitySettings.load()
             showUnfiltered = false
             if !choseManually { chosenVariant = nil }
         }
@@ -376,13 +426,15 @@ struct MediaDetailScreen: View {
 
     private func offlineEpisodes(in season: Season) -> Set<Episode.ID> {
         let ready = downloads.items.filter { $0.mediaID == item.id && $0.localPlaybackURL != nil }
+        guard !ready.isEmpty else { return [] }
         let exact = Set(ready.compactMap(\.historyEpisodeID))
         let legacy = Set(ready.filter { $0.historyEpisodeID == nil && $0.season == season.id.number }.compactMap(\.episode))
-        let counts = Dictionary(grouping: season.episodes.compactMap { $0.number.flatMap(Int.init) }, by: { $0 })
+        let matchLegacy = navigation.tracks.count == 1 && !legacy.isEmpty
+        let counts = matchLegacy ? Dictionary(grouping: season.episodes.compactMap { $0.number.flatMap(Int.init) }, by: { $0 }) : [:]
         return Set(season.episodes.filter { episode in
             if exact.contains(episode.id.historyID) { return true }
-            guard let number = episode.number.flatMap(Int.init), counts[number]?.count == 1 else { return false }
-            return navigation.tracks.count == 1 && legacy.contains(number)
+            guard matchLegacy, let number = episode.number.flatMap(Int.init), counts[number]?.count == 1 else { return false }
+            return legacy.contains(number)
         }.map(\.id))
     }
 
@@ -393,6 +445,7 @@ struct MediaDetailScreen: View {
         choseManually = false
         liveAlternatives = PlaybackAlternatives()
         resolution = nil
+        sourcePresentation = nil
         cancelResolution()
         continuation = nil
         unavailableContinuation = nil
@@ -414,69 +467,93 @@ struct MediaDetailScreen: View {
                 PersonalArtwork(source: PersonalLibrarySource(session: session, connection: connection), itemID: reference.itemID)
             }
         }
-        let backdrop = poster == nil ? (item.backdrop ?? metadata?.poster ?? item.poster).flatMap(httpsURL) : nil
-        return ZStack(alignment: .top) {
-            if let backdrop {
-                GeometryReader { geometry in
-                    RoutedRemoteImage(url: backdrop, contentMode: .fill, placeholderSymbol: "film")
-                        .frame(width: geometry.size.width, height: 190)
-                        .clipped()
-                        .overlay {
-                            LinearGradient(stops: [.init(color: .clear, location: 0.20),
-                                                   .init(color: UXColor.background, location: 1)],
-                                           startPoint: .top, endPoint: .bottom)
-                        }
-                }
-                .frame(height: 190)
-                .accessibilityHidden(true)
-            }
-            if dynamicType.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 8) {
-                    LitePoster(address: metadata?.poster ?? item.poster, artwork: poster).frame(width: 86)
-                    heroText
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 65).padding(.bottom, 14)
-            } else {
-                HStack(alignment: .bottom, spacing: 13) {
-                    LitePoster(address: metadata?.poster ?? item.poster, artwork: poster).frame(width: 86)
-                    heroText
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 108).padding(.bottom, 14)
-            }
+        let catalogArtwork = (item.backdrop ?? item.poster).flatMap(httpsURL)
+        let backdrop = poster == nil && catalogArtwork != nil
+            ? (item.backdrop ?? metadata?.poster ?? item.poster).flatMap(httpsURL) ?? catalogArtwork : nil
+        let original = PlaybackVariantPreference.nonempty(item.originalTitle).flatMap {
+            $0.compare(item.title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ? nil : $0
         }
+        let identity = [original, item.year.map(String.init) ?? metadata?.releaseInfo?.value].compactMap { $0 }.joined(separator: " · ")
+        return DetailHero(title: item.title, identity: identity, rating: item.rating ?? metadata?.imdbRating?.value.flatMap(Double.init),
+                          episodeCount: selectedSeason?.episodes.count ?? item.episodeCount,
+                          genres: unique((item.genres ?? []).compactMap(PlaybackVariantPreference.nonempty)),
+                          poster: metadata?.poster ?? item.poster, backdrop: backdrop, personal: poster)
+            .equatable()
     }
 
-    private var heroText: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(item.title)
-                .font(.system(size: heroTitleSize, weight: .bold))
-                .foregroundStyle(UXColor.text)
-                .accessibilityAddTraits(.isHeader)
-                .fixedSize(horizontal: false, vertical: true)
-            let original = PlaybackVariantPreference.nonempty(item.originalTitle).flatMap {
-                $0.compare(item.title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ? nil : $0
-            }
-            let identity = [original, item.year.map(String.init) ?? metadata?.releaseInfo?.value]
-                .compactMap { $0 }.joined(separator: " · ")
-            if !identity.isEmpty { Text(identity) }
-            HStack(spacing: 5) {
-                if let rating = item.rating ?? metadata?.imdbRating?.value.flatMap(Double.init),
-                   rating.isFinite, (0.01...10).contains(rating) {
-                    Label(rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
-                        .foregroundStyle(Color(uiColor: .systemOrange))
-                }
-                if let count = selectedSeason?.episodes.count ?? item.episodeCount, count > 1 {
-                    Text("Серий: \(count)")
-                }
-            }
-            let genres = unique((item.genres ?? []).compactMap(PlaybackVariantPreference.nonempty))
-            if !genres.isEmpty { Text(genres.prefix(8).joined(separator: " · ")) }
+    private struct DetailHero: View, Equatable {
+        let title: String
+        let identity: String
+        let rating: Double?
+        let episodeCount: Int?
+        let genres: [String]
+        let poster: String?
+        let backdrop: URL?
+        let personal: PersonalArtwork?
+        @Environment(\.dynamicTypeSize) private var dynamicType
+        @ScaledMetric(relativeTo: .title2) private var titleSize = 25.0
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.title == rhs.title && lhs.identity == rhs.identity && lhs.rating == rhs.rating
+                && lhs.episodeCount == rhs.episodeCount && lhs.genres == rhs.genres && lhs.poster == rhs.poster
+                && lhs.backdrop == rhs.backdrop && lhs.personal?.identity == rhs.personal?.identity
         }
-        .font(.caption)
-        .foregroundStyle(UXColor.muted)
-        .frame(maxWidth: .infinity, alignment: .leading)
+
+        var body: some View {
+            ZStack(alignment: .top) {
+                if let backdrop {
+                    GeometryReader { geometry in
+                        RoutedRemoteImage(url: backdrop, contentMode: .fill, placeholderSymbol: "film")
+                            .frame(width: geometry.size.width, height: 190)
+                            .clipped()
+                            .overlay {
+                                LinearGradient(stops: [.init(color: .clear, location: 0.20),
+                                                       .init(color: UXColor.background, location: 1)],
+                                               startPoint: .top, endPoint: .bottom)
+                            }
+                    }
+                    .frame(height: 190)
+                    .accessibilityHidden(true)
+                }
+                if dynamicType.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 8) {
+                        LitePoster(address: poster, artwork: personal).frame(width: 86)
+                        heroText
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 65).padding(.bottom, 14)
+                } else {
+                    HStack(alignment: .bottom, spacing: 13) {
+                        LitePoster(address: poster, artwork: personal).frame(width: 86)
+                        heroText
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 108).padding(.bottom, 14)
+                }
+            }
+        }
+
+        private var heroText: some View {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: titleSize, weight: .bold))
+                    .foregroundStyle(UXColor.text)
+                    .accessibilityAddTraits(.isHeader)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !identity.isEmpty { Text(identity) }
+                HStack(spacing: 5) {
+                    if let rating, rating.isFinite, (0.01...10).contains(rating) {
+                        Label(rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
+                            .foregroundStyle(Color(uiColor: .systemOrange))
+                    }
+                    if let episodeCount, episodeCount > 1 { Text("Серий: \(episodeCount)") }
+                }
+                if !genres.isEmpty { Text(genres.prefix(8).joined(separator: " · ")) }
+            }
+            .font(.caption)
+            .foregroundStyle(UXColor.muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     private var actions: some View {
@@ -493,7 +570,9 @@ struct MediaDetailScreen: View {
             }
             if let chosen = actionableVariant {
                 HStack(alignment: .center, spacing: 8) {
-                    Text(chosen.summary).foregroundStyle(UXColor.muted)
+                    Text(chosen.summary)
+                        .foregroundStyle(UXColor.muted)
+                        .lineLimit(dynamicType.isAccessibilitySize ? nil : 1)
                     Button("Изменить") { activeSheet = .source(chosen.group) }
                         .buttonStyle(.plain)
                         .foregroundStyle(UXColor.accent)
@@ -593,28 +672,17 @@ struct MediaDetailScreen: View {
 
     private var currentResolution: Resolution? { resolution?.request == lookup ? resolution : nil }
     private var allVariants: [Variant] {
-        unique(localVariants(for: lookup) + (currentResolution?.variants ?? []))
+        currentResolution?.combined ?? localVariants(for: lookup)
     }
     private func localVariants(for request: Lookup) -> [Variant] {
         if requiresEpisode {
             guard let episode = request.episodeID.flatMap(navigation.episode) else { return [] }
-            return episode.links.map { Variant(source: .track(episode.id.track), link: $0) }
+            return unique(episode.links.map { Variant(source: .track(episode.id.track), link: $0) })
         }
-        return catalogVariants + movieVariants
-    }
-    private var qualitySettings: DisplayQualitySettings {
-        (try? JSONDecoder().decode(DisplayQualitySettings.self, from: qualityFilterData)) ?? .load()
+        return unique(catalogVariants + movieVariants)
     }
     private var filteredVariants: [Variant] {
-        if showUnfiltered { return allVariants.filter { !$0.isTorrent } }
-        return DisplayQualityFilter.apply(
-            allVariants.filter { !$0.isTorrent },
-            settings: qualitySettings,
-            source: { $0.source.label },
-            voice: { $0.voice },
-            quality: { $0.quality },
-            url: { $0.link.url }
-        )
+        sourcePresentation?.visible ?? []
     }
     private var isResolving: Bool {
         !lookup.loaded || resolvingRequest == lookup || (lookup.needsResolution && currentResolution?.completed != true)
@@ -654,30 +722,7 @@ struct MediaDetailScreen: View {
     }
 
     private var streams: some View {
-        let available = filteredVariants
-        let groups = unique(available.map(\.group)).sorted { a, b in
-            let settings = qualitySettings
-            let sa = settings.sourceRank(a.label), sb = settings.sourceRank(b.label)
-            let qa = available.filter { $0.group == a }.map { settings.qualityRank($0.quality, source: $0.source.label) }.min() ?? .max
-            let qb = available.filter { $0.group == b }.map { settings.qualityRank($0.quality, source: $0.source.label) }.min() ?? .max
-            if settings.sourceSort == .source, sa != sb { return sa < sb }
-            if qa != qb { return qa < qb }
-            if sa != sb { return sa < sb }
-            return a.label.localizedStandardCompare(b.label) == .orderedAscending
-        }
-        let appropriate = groups.filter { group in
-            available.contains { variant in
-                guard variant.group == group, let height = variant.height else { return false }
-                return qualitySettings.effectivePreferred(for: variant.source.label).map { height == $0 } ?? true
-            }
-        }
-        let alternate = groups.filter { !appropriate.contains($0) }
-        let torrents = allVariants.filter(\.isTorrent)
-        let manualOnly = unique(allVariants.filter { !$0.isTorrent }.map(\.group)).filter { !groups.contains($0) }
-        let pending = currentResolution?.pending.filter { $0.key != DetailVariantSource.online(name: "JacRed (Торренты)").group.key }
-            .sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending } ?? []
-        let pendingTorrents = currentResolution?.pending.contains(DetailVariantSource.online(name: "JacRed (Торренты)").group) == true
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 UXSectionTitle("Варианты просмотра")
                 Spacer(minLength: 8)
@@ -697,50 +742,10 @@ struct MediaDetailScreen: View {
                      ? "Источники не предоставили список серий." : "Нет доступных вариантов просмотра.")
                      .font(.subheadline).foregroundStyle(UXColor.muted)
             }
-            if qualitySettings.sourceSort == .quality {
-                if !appropriate.isEmpty {
-                    UXGroup {
-                        sourceRows(appropriate, visible: available, pending: pending)
-                    }
-                }
-                if !torrents.isEmpty || pendingTorrents {
-                    UXGroup {
-                        torrentRow(torrents, loading: pendingTorrents)
-                    }
-                }
-                if !alternate.isEmpty || !manualOnly.isEmpty {
-                    if !appropriate.isEmpty || !torrents.isEmpty {
-                        Text("Другие варианты".uppercased())
-                            .font(.caption2.weight(.semibold)).tracking(0.8)
-                            .foregroundStyle(UXColor.muted)
-                            .padding(.top, 5)
-                    }
-                    UXGroup {
-                        sourceRows(alternate + manualOnly, visible: available, pending: pending)
-                    }
-                }
-            } else if !groups.isEmpty || !manualOnly.isEmpty || !torrents.isEmpty || pendingTorrents {
-                UXGroup {
-                    if qualitySettings.sourceSort == .source {
-                        let torrentRank = qualitySettings.sourceRank("Торренты")
-                        let before = groups.filter { qualitySettings.sourceRank($0.label) < torrentRank }
-                        sourceRows(before, visible: available, pending: pending)
-                        torrentRow(torrents, loading: pendingTorrents)
-                        sourceRows(groups.filter { !before.contains($0) }, visible: available, pending: pending)
-                    } else {
-                        sourceRows(groups, visible: available, pending: pending)
-                        torrentRow(torrents, loading: pendingTorrents)
-                    }
-                    sourceRows(manualOnly, visible: available, pending: pending)
-                }
+            if let presentation = sourcePresentation {
+                sourceGroups(presentation)
             }
-            let waiting = pending.filter { !groups.contains($0) && !manualOnly.contains($0) }
-            if !waiting.isEmpty {
-                UXGroup {
-                    sourceRows(waiting, visible: available, pending: pending)
-                }
-            }
-            if groups.isEmpty && !manualOnly.isEmpty {
+            if sourcePresentation?.hasVisibleGroups == false && sourcePresentation?.hasFilteredGroups == true {
                 Text("Найденные онлайн-версии скрыты фильтром качества.").font(.caption).foregroundStyle(UXColor.muted)
                 Button("Показать все качества") { showUnfiltered = true }
                     .font(.subheadline.weight(.medium)).frame(minHeight: 44)
@@ -748,13 +753,43 @@ struct MediaDetailScreen: View {
                 Button("Применить фильтр качества") { showUnfiltered = false }
                     .font(.subheadline.weight(.medium)).frame(minHeight: 44)
             }
-            if isResolving && pending.isEmpty && !pendingTorrents {
+            if isResolving && currentResolution?.pending.isEmpty != false {
                 ProgressView("Поиск вариантов просмотра…")
                     .font(.caption).foregroundStyle(UXColor.muted)
             }
             ForEach(unique(detailWarnings + (currentResolution?.warnings ?? [])), id: \.self) { warning in
                 Text(warning).font(.footnote).foregroundStyle(UXColor.muted)
             }
+        }
+    }
+
+    @ViewBuilder private func sourceGroups(_ presentation: DetailSourcePresentation) -> some View {
+        let hasTorrents = presentation.torrentCount > 0 || presentation.waitingForTorrents
+        if qualitySettings.sourceSort == .quality {
+            if !presentation.preferred.isEmpty {
+                UXGroup { sourceRows(presentation.preferred) }
+            }
+            if hasTorrents {
+                UXGroup { torrentRow(presentation.torrentCount, loading: presentation.waitingForTorrents) }
+            }
+            if !presentation.alternate.isEmpty {
+                if !presentation.preferred.isEmpty || presentation.torrentCount > 0 {
+                    Text("Другие варианты".uppercased())
+                        .font(.caption2.weight(.semibold)).tracking(0.8)
+                        .foregroundStyle(UXColor.muted)
+                        .padding(.top, 5)
+                }
+                UXGroup { sourceRows(presentation.alternate) }
+            }
+        } else if presentation.hasVisibleGroups || presentation.hasFilteredGroups || hasTorrents {
+            UXGroup {
+                sourceRows(presentation.beforeTorrents)
+                torrentRow(presentation.torrentCount, loading: presentation.waitingForTorrents)
+                sourceRows(presentation.afterTorrents)
+            }
+        }
+        if !presentation.waiting.isEmpty {
+            UXGroup { sourceRows(presentation.waiting) }
         }
     }
 
@@ -777,50 +812,23 @@ struct MediaDetailScreen: View {
         activeSheet = nil
     }
 
-    private func sourceRows(_ groups: [DetailSourceGroup], visible: [Variant], pending: [DetailSourceGroup]) -> some View {
-        ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-            if index > 0 { UXRule() }
-            let variants = visible.filter { $0.group == group }
-            let raw = allVariants.filter { !$0.isTorrent && $0.group == group }
-            let status: String? = if raw.isEmpty {
-                "Поиск…"
-            } else if variants.isEmpty {
-                "Скрыто фильтром · ручной выбор"
-            } else if !showUnfiltered && variants.contains(where: { !qualitySettings.permitsExplicit($0.quality, source: $0.source.label) }) {
-                "Исключение качества"
-            } else { nil }
-            let badge = (variants.isEmpty ? raw : variants).compactMap(\.height).max().map { "\($0)p" }
-            let detail = raw.isEmpty ? nil : variantSummary(raw)
-            DetailSourceRow(title: group.label, subtitle: [detail, status].compactMap { $0 }.joined(separator: " · "),
-                            symbol: "play.fill", badge: badge, busy: pending.contains(group)) {
-                activeSheet = .source(group)
+    private func sourceRows(_ rows: [DetailSourcePresentation.Row]) -> some View {
+        ForEach(rows) { row in
+            if row.id != rows.first?.id { UXRule() }
+            DetailSourceRow(title: row.group.label, subtitle: row.subtitle,
+                             symbol: "play.fill", badge: row.badge, busy: row.busy) {
+                activeSheet = .source(row.group)
             }
-            .disabled(raw.isEmpty)
+            .disabled(!row.available)
         }
     }
 
-    private func variantSummary(_ variants: [Variant]) -> String {
-        let voiceCount = Set(variants.filter { $0.voice != nil }.map(\.voiceKey)).count
-        let labels = unique(variants.sorted {
-            ($0.height ?? 0, $0.quality ?? "") > ($1.height ?? 0, $1.quality ?? "")
-        }.filter { $0.height != nil }.map(\.qualityLabel))
-        let voiceNoun = switch (voiceCount % 10, voiceCount % 100) {
-        case (_, 11...14): "озвучек"
-        case (1, _): "озвучка"
-        case (2...4, _): "озвучки"
-        default: "озвучек"
-        }
-        let voices = voiceCount > 0 ? "\(voiceCount) \(voiceNoun)" : "Озвучка не указана"
-        let qualities = labels.first.map { "до \($0)" } ?? "Качество не указано"
-        return "\(voices) · \(qualities)"
-    }
-
-    @ViewBuilder private func torrentRow(_ variants: [Variant], loading: Bool) -> some View {
-        if !variants.isEmpty || loading {
+    @ViewBuilder private func torrentRow(_ count: Int, loading: Bool) -> some View {
+        if count > 0 || loading {
             DetailSourceRow(title: "Торренты",
-                            subtitle: variants.isEmpty ? "Поиск раздач…" : "Раздач: \(variants.count)",
+                            subtitle: count == 0 ? "Поиск раздач…" : "Раздач: \(count)",
                             symbol: "arrow.down.to.line", badge: nil, busy: loading) { activeSheet = .torrents }
-                .disabled(variants.isEmpty)
+                .disabled(count == 0)
         }
     }
 
@@ -1155,7 +1163,6 @@ struct MediaDetailScreen: View {
             $0.request == request && Date().timeIntervalSince($0.updatedAt) < 120
         }) {
             resolution = cached
-            updateLiveAlternatives(allVariants)
             continuePlayback(for: request, resolved: cached.variants)
             return
         }
@@ -1165,24 +1172,52 @@ struct MediaDetailScreen: View {
                 prior.request.imdbID == nil && request.imdbID != nil ? prior : nil
         }
         var results: [Variant] = previous?.variants ?? []
+        var entries = unique(localVariants(for: request) + results)
+        var seenResults = Set(results)
+        var seenEntries = Set(entries)
         var problems: [String] = previous?.warnings ?? []
         var pendingSources = Set<DetailSourceGroup>()
         defer {
             if resolutionTaskID == id { resolvingRequest = nil }
         }
 
-        for await update in resolutionUpdates(for: request) {
-            guard !Task.isCancelled, request == lookup, resolutionTaskID == id else { return }
-            switch update.phase {
-            case .started: pendingSources.insert(update.source.group)
-            case .finished: pendingSources.remove(update.source.group)
-            case .result: break
+        let updates = resolutionUpdates(for: request)
+        let (batches, output) = AsyncStream<[ResolutionUpdate]>.makeStream()
+        let batcher = ResolutionBatches(output: output)
+        let producer = Task {
+            for await update in updates {
+                if Task.isCancelled { break }
+                await batcher.append(update)
             }
-            results += update.variants
-            if let warning = update.warning, !problems.contains(warning) { problems.append(warning) }
-            resolution = Resolution(request: request, variants: results, warnings: problems, pending: pendingSources, completed: false)
-            let entries = unique(localVariants(for: request) + results)
-            updateLiveAlternatives(entries)
+            await batcher.finish(cancelled: Task.isCancelled)
+        }
+        defer { producer.cancel() }
+
+        for await batch in batches {
+            guard !Task.isCancelled, request == lookup, resolutionTaskID == id else { return }
+            let previousPending = pendingSources
+            let previousCount = entries.count
+            let previousWarnings = problems.count
+            for update in batch {
+                switch update.phase {
+                case .started: pendingSources.insert(update.source.group)
+                case .finished: pendingSources.remove(update.source.group)
+                case .result: break
+                }
+                for variant in update.variants {
+                    if seenResults.insert(variant).inserted { results.append(variant) }
+                    if seenEntries.insert(variant).inserted { entries.append(variant) }
+                }
+                if let warning = update.warning, !problems.contains(warning) { problems.append(warning) }
+            }
+            if entries.count != previousCount || problems.count != previousWarnings || previousPending != pendingSources {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    resolution = Resolution(request: request, variants: results, combined: entries,
+                                            warnings: problems, pending: pendingSources, completed: false)
+                }
+            }
             if let pending = continuation,
                pending.target == request.episodeID,
                let preference = pending.preference,
@@ -1194,7 +1229,8 @@ struct MediaDetailScreen: View {
 
         guard !Task.isCancelled, request == lookup, resolutionTaskID == id else { return }
         resolvingRequest = nil
-        let completed = Resolution(request: request, variants: results, warnings: problems, pending: [], completed: true)
+        let completed = Resolution(request: request, variants: results, combined: entries,
+                                   warnings: problems, pending: [], completed: true)
         resolution = completed
         if !results.isEmpty {
             cachedResolutions = Array(([completed] + cachedResolutions.filter { $0.request != request }).prefix(6))

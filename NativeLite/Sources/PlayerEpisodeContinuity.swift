@@ -3,8 +3,8 @@ import Foundation
 
 /// A repeatable provider/variant choice. Separate from WatchTarget (progress)
 /// and from the temporary URL of any particular episode.
-struct PlaybackVariantPreference: Codable, Hashable {
-    enum Source: Codable, Hashable {
+struct PlaybackVariantPreference: Codable, Hashable, Sendable {
+    enum Source: Codable, Hashable, Sendable {
         case catalog
         case track(EpisodeNavigation.Track)
         case addon(manifestDigest: String)

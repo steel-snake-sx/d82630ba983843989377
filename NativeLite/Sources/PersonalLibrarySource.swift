@@ -1,6 +1,6 @@
 import Foundation
 
-enum PersonalProvider: String, CaseIterable, Codable, Identifiable {
+enum PersonalProvider: String, CaseIterable, Codable, Identifiable, Sendable {
     case jellyfin = "Jellyfin"
     case plex = "Plex"
     case emby = "Emby"

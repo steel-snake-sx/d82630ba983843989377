@@ -1,6 +1,6 @@
 import Foundation
 
-struct ExternalSubtitle: Codable, Hashable {
+struct ExternalSubtitle: Codable, Hashable, Sendable {
     let label: String
     let url: String
 }

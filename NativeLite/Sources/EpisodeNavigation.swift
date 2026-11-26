@@ -3,7 +3,7 @@ import Foundation
 /// An episode ID is only meaningful within its provider's lineup, not at a
 /// matching season/episode number in another provider or release.
 struct EpisodeNavigation {
-    enum Track: Codable, Hashable {
+    enum Track: Codable, Hashable, Sendable {
         case stremio
         case aniLibria(release: Int)
         case personal(provider: PersonalProvider, connection: UUID)
