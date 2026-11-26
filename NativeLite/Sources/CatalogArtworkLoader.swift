@@ -15,7 +15,7 @@ actor CatalogArtworkLoader {
     }()
     private let disk = URLCache(memoryCapacity: 0, diskCapacity: 80 * 1024 * 1024,
                                 directory: StoragePaths.cachesDirectory.appendingPathComponent("CatalogArtwork"))
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var inFlight: [String: Task<Loaded?, Never>] = [:]
     private var failures: [String: Date] = [:]
     private var generation = 0
 
@@ -25,7 +25,7 @@ actor CatalogArtworkLoader {
         let thumbnail = "\(digest):\(pixels)" as NSString
         if let image = memory.object(forKey: thumbnail) { return image }
         let requestKey = "\(thumbnail):\(routePort ?? 0)"
-        if let task = inFlight[requestKey] { return await task.value }
+        if let task = inFlight[requestKey] { return await task.value?.image }
         let now = Date()
         if failures[requestKey].map({ $0 > now }) == true { return nil }
         if failures.count >= 100 { failures = failures.filter { $0.value > now } }
@@ -36,31 +36,26 @@ actor CatalogArtworkLoader {
         let saved = cached?.userInfo?["storedAt"] as? Date
         let bytes = saved.map { now.timeIntervalSince($0) < 7 * 86_400 } == true ? cached?.data : nil
         let expectedGeneration = generation
-        let task = Task { [weak self] in
-            let result = await Self.load(url: url, cached: bytes, pixels: pixels)
-            guard let self else { return result?.image }
-            self.inFlight[requestKey] = nil
-            guard self.generation == expectedGeneration else { return result?.image }
-            if let result {
-                let cgImage = result.image.cgImage
-                self.memory.setObject(result.image, forKey: thumbnail,
-                                      cost: (cgImage?.bytesPerRow ?? 0) * (cgImage?.height ?? 0))
-                if let data = result.cacheableData {
-                    if let response = HTTPURLResponse(url: cacheURL, statusCode: 200, httpVersion: "HTTP/1.1",
-                                                      headerFields: ["Content-Length": "\(data.count)",
-                                                                     "Cache-Control": "max-age=604800"]) {
-                        self.disk.storeCachedResponse(CachedURLResponse(response: response, data: data,
-                                                                        userInfo: ["storedAt": Date()], storagePolicy: .allowed),
-                                                      for: cacheKey)
-                    }
-                }
-            } else if !Task.isCancelled {
-                self.failures[requestKey] = Date().addingTimeInterval(12)
-            }
-            return result?.image
-        }
+        let task = Task { await Self.load(url: url, cached: bytes, pixels: pixels) }
         inFlight[requestKey] = task
-        return await task.value
+        let result = await task.value
+        inFlight[requestKey] = nil
+        guard generation == expectedGeneration else { return result?.image }
+        if let result {
+            let cgImage = result.image.cgImage
+            memory.setObject(result.image, forKey: thumbnail,
+                             cost: (cgImage?.bytesPerRow ?? 0) * (cgImage?.height ?? 0))
+            if let data = result.cacheableData,
+               let response = HTTPURLResponse(url: cacheURL, statusCode: 200, httpVersion: "HTTP/1.1",
+                                              headerFields: ["Content-Length": "\(data.count)", "Cache-Control": "max-age=604800"]) {
+                disk.storeCachedResponse(CachedURLResponse(response: response, data: data,
+                                                           userInfo: ["storedAt": Date()], storagePolicy: .allowed),
+                                         for: cacheKey)
+            }
+        } else {
+            failures[requestKey] = Date().addingTimeInterval(12)
+        }
+        return result?.image
     }
 
     func clear() {

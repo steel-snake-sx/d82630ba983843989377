@@ -86,21 +86,24 @@ extension CinemetaCatalog {
     /// Titles are a request-budget hint only; they never link two cards.
     static func resolveSearchAliases(_ items: [LibraryItem], against tmdb: [LibraryItem],
                                      session: URLSession) async -> [LibraryItem] {
-        let candidates = items.indices.compactMap { index -> (Int, StremioReference)? in
+        let candidates = items.indices.compactMap { index -> (Int, StremioReference, Bool)? in
             let item = items[index]
             guard item.catalogTMDBID == nil, let reference = item.stremio,
                   item.id == "stremio:\(reference.type):\(reference.itemID)",
                   CatalogIdentity.imdbID(reference.itemID) else { return nil }
             let titles = CatalogIdentity.titleKeys(item)
-            let potential = tmdb.contains { candidate in
+            let plausible = tmdb.filter { candidate in
                 candidate.kind == item.kind && CatalogIdentity.yearsAgree(candidate, item)
-                    && !titles.isDisjoint(with: CatalogIdentity.titleKeys(candidate))
             }
-            return potential ? (index, reference) : nil
+            let sharesTitle = plausible.contains { !titles.isDisjoint(with: CatalogIdentity.titleKeys($0)) }
+            let sameYear = item.year != nil && plausible.contains { $0.year == item.year }
+            return sharesTitle || sameYear ? (index, reference, sharesTitle) : nil
+        }.sorted { lhs, rhs in
+            lhs.2 == rhs.2 ? lhs.0 < rhs.0 : lhs.2
         }.prefix(8)
         guard !candidates.isEmpty else { return items }
         return await withTaskGroup(of: (Int, Int?).self) { group in
-            for (index, reference) in candidates {
+            for (index, reference, _) in candidates {
                 group.addTask {
                     let tmdb = try? await verifiedTMDBID(for: reference, session: session)
                     return (index, tmdb)

@@ -13,6 +13,7 @@ enum CatalogTitleSearch {
     static func score(for item: LibraryItem, query: [String]) -> Int? {
         guard !query.isEmpty else { return nil }
         let titles = [item.title, item.originalTitle].compactMap { $0 } + (item.alternateTitles ?? [])
+            + OpenCinemaSource.episodes(for: item.id).map(\.title)
         return titles.compactMap { title -> Int? in
             let words = tokens(title)
             if words == query { return 0 }
