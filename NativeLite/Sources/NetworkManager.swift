@@ -4,29 +4,40 @@ import SwiftUI
 
 enum NetworkDNSMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case automatic = "auto"
-    case system = "system"
+    case cloudflareDoH = "cloudflare"
     case googleDoH = "google"
     case adGuardDoH = "adguard"
-    case cloudflareDoH = "cloudflare"
+    case system = "system"
+
+    static let dohProviders: [NetworkDNSMode] = [.cloudflareDoH, .googleDoH, .adGuardDoH]
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .automatic: return "Автоматически (рекомендуется)"
-        case .system: return "Системный DNS"
+        case .cloudflareDoH: return "Cloudflare DoH (1.1.1.1)"
         case .googleDoH: return "Google DoH (dns.google)"
         case .adGuardDoH: return "AdGuard DoH"
-        case .cloudflareDoH: return "Cloudflare DoH (1.1.1.1)"
+        case .system: return "Системный DNS"
         }
     }
 
     var dohEndpoint: String? {
         switch self {
         case .automatic, .system: return nil
+        case .cloudflareDoH: return "https://cloudflare-dns.com/dns-query"
         case .googleDoH: return "https://dns.google/dns-query"
         case .adGuardDoH: return "https://dns.adguard-dns.com/dns-query"
+        }
+    }
+
+    var dohJSONEndpoint: String? {
+        switch self {
+        case .automatic, .system: return nil
         case .cloudflareDoH: return "https://cloudflare-dns.com/dns-query"
+        case .googleDoH: return "https://dns.google/resolve"
+        case .adGuardDoH: return "https://dns.adguard-dns.com/resolve"
         }
     }
 }
@@ -486,6 +497,9 @@ final class RoutedNetworkCore: @unchecked Sendable {
                 mapHTTPError: mapHTTPError
             )
         } catch {
+            if plan.primary === Self.directSession {
+                NetworkManager.notifyConfirmedDirectDNSErrorIfNeeded(error, for: url)
+            }
             guard !Task.isCancelled,
                   let fallback = plan.fallback,
                   Self.shouldFallbackOnError(error) else {
@@ -510,6 +524,9 @@ final class RoutedNetworkCore: @unchecked Sendable {
         do {
             return try await plan.primary.data(for: request)
         } catch {
+            if plan.primary === Self.directSession {
+                NetworkManager.notifyConfirmedDirectDNSErrorIfNeeded(error, for: url)
+            }
             guard !Task.isCancelled,
                   let fallback = plan.fallback,
                   Self.shouldFallbackOnError(error) else {
@@ -559,11 +576,19 @@ final class RoutedNetworkCore: @unchecked Sendable {
 final class NetworkManager: ObservableObject {
     static let shared = NetworkManager()
     nonisolated static var sourceSession: URLSession { RoutedNetworkCore.directSession }
+    nonisolated static let autoDoHProbeHosts = ["api.themoviedb.org", "image.tmdb.org", "shikimori.io"]
+    private static let dnsFailoverCooldownSeconds: TimeInterval = 30
+    private static let networkChangeProbeMinIntervalSeconds: TimeInterval = 5
 
     @Published var settings: NetworkSettings {
         didSet {
             settings.save()
             applyPrivacyContext()
+            if oldValue.dnsMode != settings.dnsMode,
+               settings.dnsMode == .automatic,
+               settings.cachedDoHProvider == nil {
+                Task { _ = await self.refreshAutoDoH(reason: "mode-auto", preferAlternativeTo: nil) }
+            }
         }
     }
 
@@ -585,6 +610,11 @@ final class NetworkManager: ObservableObject {
         cfg.timeoutIntervalForResource = 5
         return URLSession(configuration: cfg)
     }()
+    private var pathMonitor: NWPathMonitor?
+    private var lastSatisfiedNetworkSignature: String?
+    private var lastAutoProbeDate: Date?
+    private var inFlightAutoProbeTask: Task<NetworkDNSMode?, Never>?
+    private var autoLifecycleStarted = false
 
     private init() {
         let loadedManual = ManualRoutingSettings.load()
@@ -594,13 +624,36 @@ final class NetworkManager: ObservableObject {
         applyPrivacyContext()
     }
 
+    func startAutoDNSLifecycle() {
+        applyPrivacyContext()
+        guard !autoLifecycleStarted else { return }
+        autoLifecycleStarted = true
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let statusLabel = path.status == .satisfied ? "up" : "down"
+            let interfaces = path.availableInterfaces.map { String(describing: $0.type) }.sorted().joined(separator: ",")
+            let signature = "\(statusLabel):\(interfaces)"
+            let isSatisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(signature: signature, isSatisfied: isSatisfied)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "ilampa.network.pathmonitor", qos: .utility))
+        pathMonitor = monitor
+
+        if settings.dnsMode == .automatic && settings.cachedDoHProvider == nil {
+            Task { _ = await self.refreshAutoDoH(reason: "first-launch", preferAlternativeTo: nil) }
+        }
+    }
+
     func applyPrivacyContext() {
         let mode = settings.dnsMode
         let selectedEndpoint: String? = {
             switch mode {
             case .system: return nil
-            case .automatic: return settings.cachedDoHProvider?.dohEndpoint ?? "https://dns.google/dns-query"
-            case .googleDoH, .adGuardDoH, .cloudflareDoH: return mode.dohEndpoint
+            case .automatic: return (settings.cachedDoHProvider ?? .cloudflareDoH).dohEndpoint
+            case .cloudflareDoH, .googleDoH, .adGuardDoH: return mode.dohEndpoint
             }
         }()
 
@@ -609,7 +662,11 @@ final class NetworkManager: ObservableObject {
                 false,
                 fallbackResolver: .https(url, serverAddresses: [])
             )
-            activeDoHStatus = mode == .automatic ? "Авто (\(url.host ?? "DoH"))" : (url.host ?? "DoH")
+            if mode == .automatic && settings.cachedDoHProvider == nil && inFlightAutoProbeTask != nil {
+                activeDoHStatus = "Авто (проверка…)"
+            } else {
+                activeDoHStatus = mode == .automatic ? "Авто (\(url.host ?? "DoH"))" : (url.host ?? "DoH")
+            }
         } else {
             NWParameters.PrivacyContext.default.requireEncryptedNameResolution(false, fallbackResolver: nil)
             activeDoHStatus = "Системный DNS"
@@ -630,20 +687,197 @@ final class NetworkManager: ObservableObject {
     func resetRouteMemory() {
         settings.sourcePreferredHosts.removeAll()
         settings.cachedDoHProvider = nil
+        lastAutoProbeDate = nil
         RoutedNetworkCore.shared.resetLearnedProxyHosts()
         Task { await OnlineSessionCache.shared.clearRouteFailures() }
         DebugDiagnosticsStore.log("Сеть", "Кэш рабочих маршрутов и DoH сброшен.")
+        if settings.dnsMode == .automatic {
+            Task { _ = await self.refreshAutoDoH(reason: "reset", preferAlternativeTo: nil) }
+        }
+    }
+
+    /// Parses DoH JSON A records, rejecting poisoned loopback (`127.x.x.x`), unspecified (`0.0.0.0`),
+    /// link-local (`169.254.x.x`), and private RFC1918 addresses returned for public media domains.
+    nonisolated static func validResolvedIPv4s(fromDoHJSON data: Data) -> [String] {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        if let status = json["Status"] as? Int, status != 0 {
+            return []
+        }
+        guard let answers = json["Answer"] as? [[String: Any]] else {
+            return []
+        }
+        return answers.compactMap { ans -> String? in
+            guard (ans["type"] as? Int) == 1,
+                  let rawIP = ans["data"] as? String else { return nil }
+            let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4 else { return nil }
+            let octets = parts.compactMap { UInt8($0) }
+            guard octets.count == 4 else { return nil }
+            if octets[0] == 127 { return nil }
+            if octets == [0, 0, 0, 0] { return nil }
+            if octets[0] == 169 && octets[1] == 254 { return nil }
+            if octets[0] == 10 || octets[0] == 0 { return nil }
+            if octets[0] == 192 && octets[1] == 168 { return nil }
+            if octets[0] == 172 && (16...31).contains(octets[1]) { return nil }
+            return ip
+        }
+    }
+
+    /// Returns `true` only for confirmed direct DNS lookup/sinkhole transport errors,
+    /// ignoring HTTP errors (e.g. 403/500), TLS handshakes, timeouts, and local loopback targets.
+    nonisolated static func isConfirmedDNSTransportError(_ error: Error, for url: URL?) -> Bool {
+        if let host = url?.host?.lowercased(), !host.isEmpty {
+            if host == "localhost" || host == "127.0.0.1" || host == "::1"
+                || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("169.254.")
+                || host.hasSuffix(".local") {
+                return false
+            }
+        }
+        if error is MediaLocationError { return false }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return false }
+        switch ns.code {
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotConnectToHost:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func notifyConfirmedDirectDNSErrorIfNeeded(_ error: Error, for url: URL?) {
+        guard isConfirmedDNSTransportError(error, for: url),
+              let host = url?.host?.lowercased(), !host.isEmpty else { return }
+        Task { @MainActor in
+            await NetworkManager.shared.handleConfirmedDNSError(forHost: host)
+        }
+    }
+
+    /// Probes Cloudflare, Google, and AdGuard in parallel against core source domains (e.g. TMDB, Shikimori),
+    /// rejecting providers that return loopback (`127.0.0.1`) or invalid answers.
+    nonisolated static func selectHealthyDoHProvider(
+        providers: [NetworkDNSMode] = NetworkDNSMode.dohProviders,
+        probeHosts: [String] = autoDoHProbeHosts,
+        excluding: Set<NetworkDNSMode> = [],
+        fetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    ) async -> (provider: NetworkDNSMode, latencyMs: Int)? {
+        guard !providers.isEmpty, !probeHosts.isEmpty else { return nil }
+
+        let healthy: [(provider: NetworkDNSMode, latencyMs: Int)] = await withTaskGroup(
+            of: (NetworkDNSMode, Int)?.self
+        ) { group in
+            for provider in providers {
+                guard let endpoint = provider.dohJSONEndpoint else { continue }
+                group.addTask {
+                    let start = Date()
+                    let allValid = await withTaskGroup(of: Bool.self) { hostGroup in
+                        for host in probeHosts {
+                            hostGroup.addTask {
+                                guard var comps = URLComponents(string: endpoint) else { return false }
+                                comps.queryItems = [
+                                    .init(name: "name", value: host),
+                                    .init(name: "type", value: "A")
+                                ]
+                                guard let url = comps.url else { return false }
+                                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
+                                req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+                                guard let (data, resp) = try? await fetch(req),
+                                      let http = resp as? HTTPURLResponse,
+                                      (200...299).contains(http.statusCode) else {
+                                    return false
+                                }
+                                return !validResolvedIPv4s(fromDoHJSON: data).isEmpty
+                            }
+                        }
+                        var ok = true
+                        for await result in hostGroup {
+                            if !result { ok = false }
+                        }
+                        return ok
+                    }
+                    guard allValid else { return nil }
+                    let ms = max(1, Int(Date().timeIntervalSince(start) * 1000))
+                    return (provider, ms)
+                }
+            }
+
+            var results: [(NetworkDNSMode, Int)] = []
+            for await item in group {
+                if let item { results.append(item) }
+            }
+            return results
+        }
+
+        let preferredPool = healthy.filter { !excluding.contains($0.provider) }
+        let finalPool = preferredPool.isEmpty ? healthy : preferredPool
+        return finalPool.min(by: { $0.latencyMs < $1.latencyMs })
+    }
+
+    @discardableResult
+    func refreshAutoDoH(reason: String, preferAlternativeTo excluded: NetworkDNSMode?) async -> NetworkDNSMode? {
+        guard settings.dnsMode == .automatic else { return nil }
+        if let existing = inFlightAutoProbeTask {
+            return await existing.value
+        }
+
+        let session = dohSession
+        let excludeSet: Set<NetworkDNSMode> = excluded.map { [$0] } ?? []
+        let task = Task<NetworkDNSMode?, Never> {
+            let best = await Self.selectHealthyDoHProvider(excluding: excludeSet) { request in
+                try await session.data(for: request)
+            }
+            return best?.provider
+        }
+        inFlightAutoProbeTask = task
+        applyPrivacyContext()
+
+        let picked = await task.value
+        inFlightAutoProbeTask = nil
+        lastAutoProbeDate = Date()
+
+        if let picked, settings.dnsMode == .automatic {
+            if settings.cachedDoHProvider != picked {
+                settings.cachedDoHProvider = picked
+                DebugDiagnosticsStore.log("Сеть", "DoH автовыбор (\(reason)): \(picked.title)")
+            } else {
+                applyPrivacyContext()
+            }
+        } else {
+            applyPrivacyContext()
+        }
+        return picked
+    }
+
+    func handleConfirmedDNSError(forHost host: String) async {
+        guard settings.dnsMode == .automatic else { return }
+        if let last = lastAutoProbeDate,
+           Date().timeIntervalSince(last) < Self.dnsFailoverCooldownSeconds {
+            return
+        }
+        let previous = settings.cachedDoHProvider
+        DebugDiagnosticsStore.log("Сеть", "DNS-ошибка для \(host), перепроверка DoH-резолверов.")
+        _ = await refreshAutoDoH(reason: "dns-error:\(host)", preferAlternativeTo: previous)
+    }
+
+    private func handleNetworkPathUpdate(signature: String, isSatisfied: Bool) {
+        let previous = lastSatisfiedNetworkSignature
+        guard previous != signature else { return }
+        lastSatisfiedNetworkSignature = signature
+        guard previous != nil, isSatisfied, settings.dnsMode == .automatic else { return }
+        if let last = lastAutoProbeDate,
+           Date().timeIntervalSince(last) < Self.networkChangeProbeMinIntervalSeconds {
+            return
+        }
+        DebugDiagnosticsStore.log("Сеть", "Сеть изменилась (\(signature)), перепроверка DoH.")
+        Task { _ = await self.refreshAutoDoH(reason: "network-change", preferAlternativeTo: nil) }
     }
 
     /// Resolves A records via JSON DoH providers, ignoring spoofed loopback `127.0.0.x` records.
     nonisolated func resolveHostViaDoH(_ host: String) async -> [String] {
-        let providers = [
-            "https://dns.google/resolve",
-            "https://dns.adguard-dns.com/resolve",
-            "https://cloudflare-dns.com/dns-query"
-        ]
-        for ep in providers {
-            guard var parts = URLComponents(string: ep) else { continue }
+        for provider in NetworkDNSMode.dohProviders {
+            guard let ep = provider.dohJSONEndpoint, var parts = URLComponents(string: ep) else { continue }
             parts.queryItems = [
                 .init(name: "name", value: host),
                 .init(name: "type", value: "A")
@@ -652,16 +886,10 @@ final class NetworkManager: ObservableObject {
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
             guard let (data, resp) = try? await dohSession.data(for: req),
-                  let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let answers = json["Answer"] as? [[String: Any]] else {
+                  let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 continue
             }
-            let ips = answers.compactMap { ans -> String? in
-                guard (ans["type"] as? Int) == 1, let ip = ans["data"] as? String else { return nil }
-                if ip.hasPrefix("127.") || ip == "0.0.0.0" { return nil }
-                return ip
-            }
+            let ips = Self.validResolvedIPv4s(fromDoHJSON: data)
             if !ips.isEmpty { return ips }
         }
         return []
@@ -673,24 +901,8 @@ final class NetworkManager: ObservableObject {
         isProbing = true
         defer { isProbing = false }
 
-        let dohCandidates: [(NetworkDNSMode, String)] = [
-            (.googleDoH, "https://dns.google/resolve?name=shikimori.io&type=A"),
-            (.adGuardDoH, "https://dns.adguard-dns.com/resolve?name=shikimori.io&type=A"),
-            (.cloudflareDoH, "https://cloudflare-dns.com/dns-query?name=shikimori.io&type=A")
-        ]
-        var detectedDoH: NetworkDNSMode?
-        for (mode, probeURL) in dohCandidates {
-            guard let u = URL(string: probeURL) else { continue }
-            var r = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
-            r.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-            if let (_, resp) = try? await dohSession.data(for: r),
-               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                detectedDoH = mode
-                break
-            }
-        }
         if settings.dnsMode == .automatic {
-            settings.cachedDoHProvider = detectedDoH
+            _ = await refreshAutoDoH(reason: "diagnostics", preferAlternativeTo: nil)
         }
 
         let targets: [(name: String, host: String, url: String, note: String)] = [

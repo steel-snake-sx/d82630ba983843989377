@@ -380,4 +380,61 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertEqual(tcpResults.count, 1)
         XCTAssertEqual(tcpResults[unreachableNode.id], -1)
     }
+
+    func testAutoDoHParallelProbeRejectsTMDBLoopbackAndSkipsHTTPErrors() async throws {
+        // 1. JSON answer with 127.0.0.1 for TMDB must be rejected; valid public A record passes.
+        let poisonedJSON = Data(#"{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}"#.utf8)
+        XCTAssertTrue(NetworkManager.validResolvedIPv4s(fromDoHJSON: poisonedJSON).isEmpty)
+
+        let validJSON = Data(#"{"Status":0,"Answer":[{"type":1,"data":"54.192.138.23"}]}"#.utf8)
+        XCTAssertEqual(NetworkManager.validResolvedIPv4s(fromDoHJSON: validJSON), ["54.192.138.23"])
+
+        let nxdomainJSON = Data(#"{"Status":3,"Answer":[{"type":1,"data":"54.192.138.23"}]}"#.utf8)
+        XCTAssertTrue(NetworkManager.validResolvedIPv4s(fromDoHJSON: nxdomainJSON).isEmpty)
+
+        // 2. Parallel probe across Cloudflare / Google / AdGuard:
+        //    - Google returns 127.0.0.1 for api.themoviedb.org -> MUST be rejected even with HTTP 200.
+        //    - Cloudflare returns HTTP 500 -> rejected.
+        //    - AdGuard returns valid public IPs for all source probe hosts -> selected!
+        let selected = await NetworkManager.selectHealthyDoHProvider { request in
+            let url = try XCTUnwrap(request.url)
+            let okResp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let failResp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            let host = url.host ?? ""
+            let queryName = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "name" })?.value ?? ""
+
+            if host.contains("dns.google") {
+                if queryName == "api.themoviedb.org" {
+                    return (Data(#"{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}"#.utf8), okResp)
+                }
+                return (Data(#"{"Status":0,"Answer":[{"type":1,"data":"104.21.10.1"}]}"#.utf8), okResp)
+            }
+            if host.contains("cloudflare-dns.com") {
+                return (Data(), failResp)
+            }
+            return (Data(#"{"Status":0,"Answer":[{"type":1,"data":"54.240.184.10"}]}"#.utf8), okResp)
+        }
+        XCTAssertEqual(selected?.provider, .adGuardDoH)
+
+        // 3. Excluding current provider prefers healthy alternative when one exists.
+        let alternative = await NetworkManager.selectHealthyDoHProvider(excluding: [.cloudflareDoH]) { request in
+            let url = try XCTUnwrap(request.url)
+            let okResp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"Status":0,"Answer":[{"type":1,"data":"104.21.10.1"}]}"#.utf8), okResp)
+        }
+        XCTAssertNotNil(alternative)
+        XCTAssertNotEqual(alternative?.provider, .cloudflareDoH)
+
+        // 4. Confirmed DNS error classifier ignores HTTP 403/500, TLS timeouts, and local URLs; triggers only on DNS errors.
+        let tmdbURL = URL(string: "https://api.themoviedb.org/3/configuration")!
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(MediaLocationError.http(403), for: tmdbURL))
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(MediaLocationError.http(500), for: tmdbURL))
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.secureConnectionFailed), for: tmdbURL))
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.timedOut), for: tmdbURL))
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotConnectToHost), for: URL(string: "http://127.0.0.1:8080/")!))
+        XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotFindHost), for: tmdbURL))
+        XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.dnsLookupFailed), for: tmdbURL))
+        XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotConnectToHost), for: tmdbURL))
+    }
 }
