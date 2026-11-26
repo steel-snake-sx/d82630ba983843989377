@@ -172,7 +172,7 @@ actor OnlineSessionCache {
     func setAnixart(_ value: Int, key: String) { store(&anixartReleases, key: key, value: value) }
 
     func getFilmix(key: String) -> FilmixSource.PostResponse? { fresh(&filmixPosts, key: key) }
-    func setFilmix(_ value: FilmixSource.PostResponse, key: key) { store(&filmixPosts, key: key, value: value) }
+    func setFilmix(_ value: FilmixSource.PostResponse, key: String) { store(&filmixPosts, key: key, value: value) }
 
     func getJacRed(key: String) -> [MediaLink]? { fresh(&jacRedResults, key: key) }
     func setJacRed(_ value: [MediaLink], key: String) { store(&jacRedResults, key: key, value: value) }
