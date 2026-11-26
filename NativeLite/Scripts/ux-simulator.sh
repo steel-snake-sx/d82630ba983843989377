@@ -34,8 +34,8 @@ xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wi
     --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState discharging --batteryLevel 100
 
 out="$PWD/build/ux-review"
-bundle="$out/NativeLiteUX${UX_SMALL_PHONE:+-small}.xcresult"
-screens="$out/screens/$model"
+bundle="$out/NativeLiteUX${UX_SMALL_PHONE:+-small}${UX_CONFIGURATION:+-$UX_CONFIGURATION}.xcresult"
+screens="$out/screens/$model${UX_CONFIGURATION:+-$UX_CONFIGURATION}"
 mkdir -p "$screens"
 status=0
 test_selection=()
@@ -45,6 +45,7 @@ else
     test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText")
 fi
 xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device" \
+    -configuration "${UX_CONFIGURATION:-Debug}" \
     -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
     -resultBundlePath "$bundle" ${test_selection[@]+"${test_selection[@]}"} CODE_SIGNING_ALLOWED=NO || status=$?
 if [[ -d "$bundle" ]]; then

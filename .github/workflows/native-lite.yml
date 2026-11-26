@@ -23,7 +23,7 @@ jobs:
           brew install xcodegen
           xcodegen generate
       - name: Check Lite on iOS 18
-        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') }}
+        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-') }}
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c '
@@ -76,6 +76,13 @@ jobs:
         env:
           UX_ONLY_TEST: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') && 'NativeLiteUXTests/UXScreenTests/testEpisodeSearchAndDownloadDraft' || '' }}
         run: bash Scripts/ux-simulator.sh
+      - name: Check Settings in Release on iOS 18
+        id: alpha_settings
+        if: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-alpha-') }}
+        env:
+          UX_CONFIGURATION: Release
+          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey
+        run: bash Scripts/ux-simulator.sh
       - name: Capture narrow navigation with large text on iOS 18
         if: ${{ !cancelled() && steps.project.outcome == 'success' && startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') }}
         env:
@@ -83,7 +90,7 @@ jobs:
           UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText
         run: bash Scripts/ux-simulator.sh
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && (steps.ux_screens.outcome == 'success' || steps.ux_screens.outcome == 'failure' || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-')) }}
+        if: ${{ !cancelled() && (steps.ux_screens.outcome == 'success' || steps.ux_screens.outcome == 'failure' || steps.alpha_settings.outcome == 'success' || steps.alpha_settings.outcome == 'failure') }}
         with:
           name: ilampa-ux-v1.3-screens-${{ github.run_number }}
           path: NativeLite/build/ux-review/screens

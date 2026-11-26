@@ -83,6 +83,53 @@ final class UXScreenTests: XCTestCase {
         capture("11-appearance-light")
     }
 
+    func testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey() {
+        let app = XCUIApplication()
+        tabAfterLaunch(in: app)
+        let settings = app.staticTexts["Персонализируйте просмотр"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+
+        app.staticTexts["Оформление"].tap()
+        let rotation = app.switches["ux-rotation-lock"].firstMatch
+        XCTAssertTrue(rotation.waitForExistence(timeout: 6))
+        XCTAssertEqual(rotation.value as? String, "1")
+        rotation.tap()
+        XCTAssertEqual(rotation.value as? String, "0")
+        app.buttons["ux-navigation-back"].tap()
+
+        app.staticTexts["Каталоги"].tap()
+        let key = app.secureTextFields["Read Access Token"]
+        if !key.isHittable { app.swipeUp() }
+        XCTAssertTrue(key.isHittable)
+        key.tap()
+        key.typeText("ilampa-alpha-test-token")
+        let save = app.buttons["Сохранить токен"]
+        if !save.isHittable { app.swipeUp() }
+        save.tap()
+        let remove = app.buttons["Отключить токен"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 6))
+
+        app.terminate()
+        tabAfterLaunch(in: app)
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        tab("Моё", in: app)
+        tab("Настройки", in: app)
+        XCTAssertTrue(settings.exists)
+        app.staticTexts["Оформление"].tap()
+        XCTAssertTrue(rotation.waitForExistence(timeout: 6))
+        XCTAssertEqual(rotation.value as? String, "0")
+        app.buttons["ux-navigation-back"].tap()
+        app.staticTexts["Каталоги"].tap()
+        if !remove.isHittable { app.swipeUp() }
+        XCTAssertTrue(remove.isHittable)
+        capture("23-settings-saved-credentials")
+    }
+
+    private func tabAfterLaunch(in app: XCUIApplication) {
+        app.launch()
+        tab("Настройки", in: app)
+    }
+
     func testEpisodeSearchAndDownloadDraft() {
         let app = launch(theme: "dark")
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
