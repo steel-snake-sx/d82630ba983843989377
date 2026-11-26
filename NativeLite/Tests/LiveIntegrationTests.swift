@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import KSPlayer
 import Network
 import XCTest
 @testable import NativeLite
@@ -31,6 +32,7 @@ final class LiveIntegrationTests: XCTestCase {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }
         let source = HDRezkaSource(session: session, mirrorString: "https://hdrzk.org")
+        var restricted: [String] = []
         for (titles, year, season) in [
             (["Железный человек", "Iron Man"], 2008, nil as Int?),
             (["Провожающая в последний путь Фрирен 2", "Sousou no Frieren 2nd Season"], 2026, 2)
@@ -44,7 +46,10 @@ final class LiveIntegrationTests: XCTestCase {
                 print("HDRezka live search: \(match.title)")
                 let fetched = try await source.fetchDetails(pageURL: match.url)
                 let page = try XCTUnwrap(fetched)
-                if page.isBlocked { throw XCTSkip("HDRezka detail is restricted for the anonymous CI session.") }
+                if page.isBlocked {
+                    restricted.append("\(match.title): detail restricted")
+                    continue
+                }
                 let details = if let season { await source.resolvePartForSeason(details: page, season: season) } else { page }
                 XCTAssertFalse(details.translators.isEmpty)
                 let seasonID = details.seasons.first(where: { Int($0.id) == season })?.id ?? details.episodes.first?.season ?? "1"
@@ -54,15 +59,19 @@ final class LiveIntegrationTests: XCTestCase {
                 )
                 let voices = Set(streams.links.compactMap(\.voice))
                 print("HDRezka translators advertised=\(details.translators.map(\.name)); resolved=\(voices.sorted())")
-                if streams.links.isEmpty && streams.authRequired { throw XCTSkip("HDRezka requires an authorized session on CI.") }
+                if streams.links.isEmpty && streams.authRequired {
+                    restricted.append("\(match.title): authorization required")
+                    continue
+                }
                 XCTAssertFalse(streams.links.isEmpty)
                 XCTAssertTrue(streams.links.allSatisfy { !($0.quality ?? "").contains("<") })
             } catch MediaLocationError.http(let status) where [403, 451].contains(status) {
-                throw XCTSkip("HDRezka denied anonymous CI HTTP \(status).")
+                restricted.append("\(titles[0]): HTTP \(status)")
             } catch HDRezkaSource.AuthError.antiBotChallenge {
-                throw XCTSkip("HDRezka detail requires a browser challenge on this route.")
+                restricted.append("\(titles[0]): browser challenge")
             }
         }
+        if !restricted.isEmpty { throw XCTSkip("HDRezka anonymous CI: \(restricted.joined(separator: "; "))") }
     }
 
     func testLiveAniLibriaAndStreamProxyPlaybackPrep() async throws {
@@ -86,7 +95,7 @@ final class LiveIntegrationTests: XCTestCase {
 
         // Start real loopback StreamProxyServer just as the app does before passing to KSPlayer
         XCTAssertTrue(StreamProxyServer.shouldProxy(url: remoteURL, sourceHint: "AniLibria"))
-        let proxy = try StreamProxyServer(streamURL: remoteURL, sourceHint: "AniLibria", session: session)
+        let proxy = try await StreamProxyServer.start(streamURL: remoteURL, sourceHint: "AniLibria", session: session)
         defer { proxy.stop() }
 
         let (proxiedData, proxiedResp) = try await session.data(from: proxy.localMasterURL)
@@ -196,10 +205,32 @@ final class LiveIntegrationTests: XCTestCase {
                 $0.isFileURL && FileManager.default.fileExists(atPath: $0.path)
             })
             XCTAssertGreaterThan(item.bytesDownloaded, 1_000_000)
+            try await checkOfflineFrame(at: local, quality: item.quality)
         }
         if !denied.isEmpty {
             throw XCTSkip("AniLibria denied \(denied.map(\.quality).joined(separator: ", ")) on the CI route; see per-quality result.")
         }
+    }
+
+    @MainActor private func checkOfflineFrame(at url: URL, quality: String) async throws {
+        let options = KSOptions()
+        options.hardwareDecode = false
+        options.formatContextOptions["protocol_whitelist"] = "file,crypto,data"
+        let player = KSMEPlayer(url: url, options: options)
+        player.isMuted = true
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        player.play()
+        let deadline = Date().addingTimeInterval(12)
+        while Date() < deadline {
+            if let frame = await player.thumbnailImageAtCurrentTime() {
+                XCTAssertEqual(frame.height, DisplayQualityFilter.height(from: quality), "Wrong offline rendition")
+                print("AniLibria offline KSPlayer \(quality) frame=\(frame.width)x\(frame.height)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTFail("KSPlayer never decoded a local HLS frame at \(quality), ready=\(player.isReadyToPlay)")
     }
 
     func testOfflineDirectDownloadStorageLimitAndLocalAVAssetInspection() throws {

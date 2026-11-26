@@ -32,6 +32,8 @@ targets:
     sources: [Tests]
     dependencies:
       - target: NativeLite
+      - package: KSPlayer
+        product: KSPlayer
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite.tests

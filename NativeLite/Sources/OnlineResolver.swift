@@ -687,7 +687,8 @@ struct OnlineResolver {
            let local = known.first { seasonID = local }
         return await source.probeTranslators(
             details.translators, filmID: details.filmID, pageURL: details.pageURL, favs: details.favs,
-            isSeries: details.isSeries, season: seasonID, episode: String(episode ?? 1), onLinks: onLinks
+            isSeries: details.isSeries, season: seasonID, episode: String(episode ?? 1),
+            chronologicalSeason: targetSeason, standaloneSeason: matchSeason == targetSeason, onLinks: onLinks
         )
     }
 

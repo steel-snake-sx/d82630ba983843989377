@@ -11,12 +11,13 @@ final class StreamProxyServer: @unchecked Sendable {
     private let listener: NWListener
     private let upstreamSession: URLSession
     private let sourceHint: String
+    private var pendingPort: CheckedContinuation<UInt16, Error>?
     private var tokenMap: [String: URL] = [:]
     private var urlToToken: [URL: String] = [:]
     private var rootToken: String = "master"
     private(set) var localMasterURL: URL
 
-    init(streamURL: URL, sourceHint: String, session: URLSession? = nil) throws {
+    private init(streamURL: URL, sourceHint: String, session: URLSession?) throws {
         self.sourceHint = sourceHint
         if let session {
             self.upstreamSession = session
@@ -28,48 +29,65 @@ final class StreamProxyServer: @unchecked Sendable {
         }
 
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredInterfaceType = .loopback
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         self.listener = try NWListener(using: params, on: .any)
         self.localMasterURL = URL(string: "http://127.0.0.1/")!
 
         tokenMap[rootToken] = streamURL
         urlToToken[streamURL] = rootToken
+    }
 
-        let ready = DispatchSemaphore(value: 0)
-        var startError: Error?
+    static func start(streamURL: URL, sourceHint: String, session: URLSession? = nil) async throws -> StreamProxyServer {
+        let proxy = try StreamProxyServer(streamURL: streamURL, sourceHint: sourceHint, session: session)
+        do {
+            let port = try await proxy.startListener()
+            try Task.checkCancellation()
+            proxy.localMasterURL = URL(string: "http://127.0.0.1:\(port)/master.m3u8")!
+            DebugDiagnosticsStore.log("Плеер", "StreamProxy запущен на 127.0.0.1:\(port) для \(streamURL.host ?? "")")
+            return proxy
+        } catch {
+            proxy.stop()
+            throw error
+        }
+    }
 
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready:
-                ready.signal()
-            case .failed(let err):
-                startError = err
-                ready.signal()
-            default:
-                break
+    private func startListener() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                self.pendingPort = continuation
+                self.listener.stateUpdateHandler = { [weak self] state in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        if let port = self.listener.port?.rawValue, port > 0 {
+                            self.finishStartup(.success(port))
+                        } else {
+                            self.finishStartup(.failure(URLError(.cannotConnectToHost)))
+                        }
+                    case .failed(let error): self.finishStartup(.failure(error))
+                    case .cancelled: self.finishStartup(.failure(CancellationError()))
+                    default: break
+                    }
+                }
+                self.listener.newConnectionHandler = { [weak self] connection in
+                    guard let self else { connection.cancel(); return }
+                    self.handle(connection)
+                }
+                self.listener.start(queue: self.queue)
+                self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+                    guard let self, self.pendingPort != nil else { return }
+                    self.finishStartup(.failure(URLError(.timedOut)))
+                    self.listener.cancel()
+                }
             }
         }
-        listener.newConnectionHandler = { [weak self] conn in
-            self?.handle(conn)
-        }
-        listener.start(queue: queue)
+    }
 
-        if ready.wait(timeout: .now() + 3) == .timedOut {
-            listener.cancel()
-            throw MediaLocationError.invalidCatalog
-        }
-        if let startError {
-            listener.cancel()
-            throw startError
-        }
-        guard let port = listener.port?.rawValue, port > 0,
-              let url = URL(string: "http://127.0.0.1:\(port)/master.m3u8") else {
-            listener.cancel()
-            throw MediaLocationError.invalidCatalog
-        }
-        self.localMasterURL = url
-        DebugDiagnosticsStore.log("Плеер", "StreamProxy запущен на 127.0.0.1:\(port) для \(streamURL.host ?? "")")
+    /// Both listener callbacks and the deadline run on the same serial queue.
+    private func finishStartup(_ result: Result<UInt16, Error>) {
+        let continuation = pendingPort
+        pendingPort = nil
+        continuation?.resume(with: result)
     }
 
     func stop() {

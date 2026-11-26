@@ -150,6 +150,14 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertNil(AnixartSource.episode(in: zeroBased, number: 3))
     }
 
+    func testRezkaUsesTranslatorSpecificEpisodeIDsOnlyForConfirmedSeason() {
+        let entry = HDRezkaSource.EpisodeItem(season: "1", episode: "29", title: "Серия 1")
+        let lineup = (seasons: [(id: "1", name: "Сезон 1")], episodes: [entry])
+        XCTAssertNil(HDRezkaSource.advertisedEpisode(lineup: lineup, season: 2, episode: 1, standalone: false))
+        XCTAssertEqual(HDRezkaSource.advertisedEpisode(lineup: lineup, season: 2, episode: 1, standalone: true), entry)
+        XCTAssertNil(HDRezkaSource.advertisedEpisode(lineup: lineup, season: 2, episode: 2, standalone: true))
+    }
+
     func testSequelSeasonInferenceAndRezkaMatch() throws {
         XCTAssertEqual(TitleMatching.extractedSeason(from: "Провожающая в последний путь Фрирен 2"), 2)
         XCTAssertEqual(TitleMatching.extractedSeason(from: "Sousou no Frieren 2nd Season"), 2)

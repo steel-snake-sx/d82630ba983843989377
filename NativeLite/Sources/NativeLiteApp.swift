@@ -68,6 +68,7 @@ private struct LibraryScreen: View {
     @State private var searchReload = UUID()
 
     @State private var playback: PlayerLaunchItem?
+    @State private var streamLaunchTask: Task<Void, Never>?
     @State private var afterPlayback: (() -> Void)?
     @State private var error: String?
     #if NATIVE_TORRENT
@@ -854,6 +855,8 @@ private struct LibraryScreen: View {
             error = "Локальный файл загрузки не найден."
             return
         }
+        streamLaunchTask?.cancel()
+        streamLaunchTask = nil
         let libItem = download.toLibraryItem()
         let epID = download.episode.map { "offline-\(download.season ?? 1)-\($0)" }
 
@@ -902,6 +905,8 @@ private struct LibraryScreen: View {
             error = "Этот источник не предоставляет нативный поток."
             return
         }
+        streamLaunchTask?.cancel()
+        streamLaunchTask = nil
         let record = context.flatMap { matchingHistory(for: $0.item, episodeID: $0.episodeID) }
         let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
         do {
@@ -909,14 +914,6 @@ private struct LibraryScreen: View {
             case .stream(let url):
                 let sourceHint = link.voice ?? link.title
                 let launchHeaders = NetworkManager.playbackHeaders(for: url, hint: sourceHint)
-                var launchURL = url
-                var stopProxy: (() -> Void)? = nil
-                if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
-                    if let proxy = try? StreamProxyServer(streamURL: url, sourceHint: sourceHint, session: Self.session) {
-                        launchURL = proxy.localMasterURL
-                        stopProxy = { proxy.stop() }
-                    }
-                }
                 let mappedAlts: [PlaybackAlternative] = alternatives.enumerated().compactMap { idx, alt in
                     guard case .stream(let altURL)? = try? PlaybackLocation(alt.url) else { return nil }
                     return PlaybackAlternative(
@@ -928,19 +925,30 @@ private struct LibraryScreen: View {
                         subtitles: alt.nativeSubtitles
                     )
                 }
-                playback = PlayerLaunchItem(
-                    url: launchURL,
-                    title: context?.item.title ?? link.title,
-                    subtitle: context?.episodeLabel,
-                    position: position,
-                    context: context,
-                    subtitles: link.nativeSubtitles,
-                    alternatives: mappedAlts,
-                    currentVoice: link.voice,
-                    currentQuality: StreamQuality.declaredLabel(for: link),
-                    headers: launchHeaders,
-                    stop: stopProxy
-                )
+                func launch(_ url: URL, stop: (() -> Void)? = nil) {
+                    playback = PlayerLaunchItem(
+                        url: url, title: context?.item.title ?? link.title, subtitle: context?.episodeLabel,
+                        position: position, context: context, subtitles: link.nativeSubtitles,
+                        alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
+                        headers: launchHeaders, stop: stop
+                    )
+                }
+                if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
+                    streamLaunchTask = Task { @MainActor in
+                        do {
+                            let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint, session: Self.session)
+                            guard !Task.isCancelled else { proxy.stop(); return }
+                            launch(proxy.localMasterURL, stop: { proxy.stop() })
+                        } catch {
+                            guard !Task.isCancelled else { return }
+                            DebugDiagnosticsStore.log("Плеер", "StreamProxy startup: \(error.localizedDescription)")
+                            launch(url)
+                        }
+                        streamLaunchTask = nil
+                    }
+                } else {
+                    launch(url)
+                }
             case .torrent(let url):
                 #if NATIVE_TORRENT
                 torrentRequest = TorrentRequest(url: url, index: link.torrentFileIndex,

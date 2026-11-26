@@ -239,7 +239,7 @@ struct HDRezkaSource {
         var parts = URLComponents()
         parts.queryItems = [.init(name: "q", value: query)]
         do {
-            let data = try await postForm(url: url, formQuery: parts.percentEncodedQuery ?? "", referer: mirror.absoluteString + "/")
+            let data = try await postForm(url: url, formQuery: Self.formBody(parts), referer: mirror.absoluteString + "/")
             guard let html = String(data: data, encoding: .utf8) else { return [] }
             return Self.parseAjaxSearchHTML(html, mirror: mirror)
         } catch {
@@ -308,6 +308,8 @@ struct HDRezkaSource {
         isSeries: Bool,
         season: String,
         episode: String,
+        chronologicalSeason: Int? = nil,
+        standaloneSeason: Bool = false,
         onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }
     ) async -> (links: [MediaLink], authRequired: Bool) {
         guard !translators.isEmpty else { return ([], false) }
@@ -323,20 +325,33 @@ struct HDRezkaSource {
                 nextIndex += 1
                 group.addTask {
                     if isSeries {
-                        return await self.resolveAJAXWithMeta(
-                            formItems: [
-                                .init(name: "id", value: filmID),
-                                .init(name: "translator_id", value: tr.id),
-                                .init(name: "season", value: season),
-                                .init(name: "episode", value: episode),
-                                .init(name: "favs", value: favs),
-                                .init(name: "action", value: "get_stream")
-                            ],
-                            referer: pageURL.absoluteString,
-                            voice: tr.name
-                        )
+                        func resolve(_ seasonID: String, _ episodeID: String) async -> StreamResponse {
+                            await self.resolveAJAXWithMeta(
+                                formItems: [
+                                    .init(name: "id", value: filmID),
+                                    .init(name: "translator_id", value: tr.id),
+                                    .init(name: "season", value: seasonID),
+                                    .init(name: "episode", value: episodeID),
+                                    .init(name: "favs", value: favs),
+                                    .init(name: "action", value: "get_stream")
+                                ],
+                                referer: pageURL.absoluteString, voice: tr.name
+                            )
+                        }
+                        let primary = await resolve(season, episode)
+                        // The page describes the default voice's numbering.
+                        // A different voice can advertise its own track/IDs.
+                        if primary.canLookUpEpisode, let chronologicalSeason, let number = Int(episode),
+                           let lineup = await self.fetchEpisodes(filmID: filmID, translatorID: tr.id, favs: favs, referer: pageURL),
+                           let exact = Self.advertisedEpisode(
+                               lineup: lineup, season: chronologicalSeason, episode: number, standalone: standaloneSeason
+                           ), exact.season != season || exact.episode != episode {
+                            let recovered = await resolve(exact.season, exact.episode)
+                            return (recovered.links, recovered.authRequired)
+                        }
+                        return (primary.links, primary.authRequired)
                     } else {
-                        return await self.resolveAJAXWithMeta(
+                        let result = await self.resolveAJAXWithMeta(
                             formItems: [
                                 .init(name: "id", value: filmID),
                                 .init(name: "translator_id", value: tr.id),
@@ -349,6 +364,7 @@ struct HDRezkaSource {
                             referer: pageURL.absoluteString,
                             voice: tr.name
                         )
+                        return (result.links, result.authRequired)
                     }
                 }
             }
@@ -390,11 +406,27 @@ struct HDRezkaSource {
             .init(name: "favs", value: favs),
             .init(name: "action", value: "get_episodes")
         ]
-        guard let data = try? await postForm(url: url, formQuery: parts.percentEncodedQuery ?? "", referer: referer.absoluteString),
+        guard let data = try? await postForm(url: url, formQuery: Self.formBody(parts), referer: referer.absoluteString),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let seasonsHTML = json["seasons"] as? String ?? ""
         let episodesHTML = json["episodes"] as? String ?? ""
         return (Self.parseSeasons(in: seasonsHTML), Self.parseEpisodes(in: episodesHTML))
+    }
+
+    static func advertisedEpisode(
+        lineup: (seasons: [(id: String, name: String)], episodes: [EpisodeItem]),
+        season: Int, episode: Int, standalone: Bool
+    ) -> EpisodeItem? {
+        let known = Set(lineup.seasons.map(\.id) + lineup.episodes.map(\.season))
+        let named = lineup.seasons.first { TitleMatching.extractedSeason(from: $0.name) == season }?.id
+        guard let seasonID = named ?? (known.contains(String(season)) ? String(season) : nil)
+            ?? (standalone && known.count == 1 ? known.first : nil) else { return nil }
+        let candidates = lineup.episodes.filter { $0.season == seasonID }
+        let labelled = candidates.filter { ep in
+            firstCapture(#"(?i)^(?:серия|эпизод|episode)\s*(\d+)\b"#, in: ep.title).flatMap(Int.init) == episode
+        }
+        if labelled.count == 1 { return labelled.first }
+        return candidates.first { Int($0.episode) == episode }
     }
 
     func resolveMovieStreams(details: PageDetails, translator: Translator) async -> [MediaLink] {
@@ -435,22 +467,29 @@ struct HDRezkaSource {
         return parts.url ?? base
     }
 
-    private func resolveAJAXWithMeta(formItems: [URLQueryItem], referer: String, voice: String) async -> (links: [MediaLink], authRequired: Bool) {
+    private struct StreamResponse {
+        var links: [MediaLink] = []
+        var authRequired = false
+        var canLookUpEpisode = false
+    }
+
+    private func resolveAJAXWithMeta(formItems: [URLQueryItem], referer: String, voice: String) async -> StreamResponse {
         let url = cdnEndpointURL()
         var parts = URLComponents()
         parts.queryItems = formItems
-        let formQuery = parts.percentEncodedQuery ?? ""
+        let formQuery = Self.formBody(parts)
         do {
             let data = try await postForm(url: url, formQuery: formQuery, referer: referer)
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series voice=\(voice) invalid JSON")
-                return ([], false)
+                return StreamResponse()
             }
             guard let rawURL = json["url"] as? String, !rawURL.isEmpty else {
                 let msg = json["message"] as? String ?? "empty url"
-                let needsAuth = msg.localizedCaseInsensitiveContains("авториз") || msg.localizedCaseInsensitiveContains("войт")
-                DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series voice=\(voice) no url: \(msg)")
-                return ([], needsAuth)
+                let needsAuth = ["авториз", "войт", "подпис", "премиум", "premium"].contains { msg.localizedCaseInsensitiveContains($0) }
+                let restricted = ["запрещ", "регион", "стран", "правооблад"].contains { msg.localizedCaseInsensitiveContains($0) }
+                DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series voice=\(voice) no url, auth=\(needsAuth), restricted=\(restricted)")
+                return StreamResponse(authRequired: needsAuth, canLookUpEpisode: !needsAuth && !restricted)
             }
             let decoded = Self.decodeStreamString(rawURL)
             let subtitles = Self.parseSubtitles(json["subtitle"] as? String)
@@ -465,10 +504,10 @@ struct HDRezkaSource {
                     externalSubtitles: subtitles.isEmpty ? nil : subtitles
                 )
             }
-            return (links, false)
+            return StreamResponse(links: links)
         } catch {
             DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series domain=\(mirror.host ?? "") voice=\(voice) err=\(NetworkFailureKind.classify(error).shortLabel)")
-            return ([], false)
+            return StreamResponse()
         }
     }
 
@@ -519,6 +558,12 @@ struct HDRezkaSource {
     }
 
     // MARK: - Helpers & Decoders
+
+    private static func formBody(_ components: URLComponents) -> String {
+        // URLComponents uses URL-query rules, where a literal `+` is legal.
+        // Form decoding treats it as a space, including in `favs` and titles.
+        (components.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+    }
 
     static func rewriteToMirror(_ url: URL, mirror: URL) -> URL {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
