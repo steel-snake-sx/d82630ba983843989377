@@ -28,7 +28,7 @@ struct MediaDetailScreen: View {
     private typealias VariantSource = DetailVariantSource
 
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
-    @ObservedObject private var downloads = DownloadManager.shared
+    @State private var offlineDownloads: [OfflineEpisode] = []
     @State private var metadata: StremioMetadata?
     @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
@@ -157,6 +157,12 @@ struct MediaDetailScreen: View {
         let unfiltered: Bool
     }
 
+    private struct OfflineEpisode: Equatable {
+        let id: String?
+        let season: Int?
+        let number: Int?
+    }
+
     private var requiresEpisode: Bool {
         !navigation.tracks.isEmpty || item.kodik?.episodes.isEmpty == false || item.stremio?.type == "series"
             || (item.kind == .series && item.sources.isEmpty)
@@ -244,6 +250,13 @@ struct MediaDetailScreen: View {
         .onChange(of: request, initial: true) { _, request in startResolution(request) }
         .onChange(of: isPlaybackPresented) { _, presented in
             if !presented { launchingPlayback = false }
+        }
+        .onReceive(DownloadManager.shared.$items) { downloads in
+            let completed = downloads.compactMap { download -> OfflineEpisode? in
+                guard download.mediaID == item.id, download.localPlaybackURL != nil, download.episode != nil else { return nil }
+                return OfflineEpisode(id: download.historyEpisodeID, season: download.displaySeason, number: download.episode)
+            }
+            if offlineDownloads != completed { offlineDownloads = completed }
         }
         .onChange(of: automaticCandidate, initial: true) { _, candidate in
             if chosenVariant == nil, let candidate { chosenVariant = candidate }
@@ -415,10 +428,9 @@ struct MediaDetailScreen: View {
     }
 
     private func offlineEpisodes(in season: Season) -> Set<Episode.ID> {
-        let ready = downloads.items.filter { $0.mediaID == item.id && $0.localPlaybackURL != nil }
-        guard !ready.isEmpty else { return [] }
-        let exact = Set(ready.compactMap(\.historyEpisodeID))
-        let legacy = Set(ready.filter { $0.historyEpisodeID == nil && $0.season == season.id.number }.compactMap(\.episode))
+        guard !offlineDownloads.isEmpty else { return [] }
+        let exact = Set(offlineDownloads.compactMap(\.id))
+        let legacy = Set(offlineDownloads.filter { $0.id == nil && $0.season == season.id.number }.compactMap(\.number))
         let matchLegacy = navigation.tracks.count == 1 && !legacy.isEmpty
         let counts = matchLegacy ? Dictionary(grouping: season.episodes.compactMap { $0.number.flatMap(Int.init) }, by: { $0 }) : [:]
         return Set(season.episodes.filter { episode in

@@ -106,8 +106,8 @@ private struct LibraryScreen: View {
 
     private static let session = NetworkManager.sourceSession
 
-    private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
-    private var history: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }
+    @State private var saved: [LibraryItem] = []
+    @State private var history: [WatchRecord] = []
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
     private var feedURLs: [String] { customFeeds.map(\.address) }
 
@@ -216,6 +216,12 @@ private struct LibraryScreen: View {
             }
         }
         .onAppear(perform: migratePrivateCatalogSettings)
+        .onChange(of: savedData, initial: true) { _, data in
+            saved = (try? JSONDecoder().decode([LibraryItem].self, from: data)) ?? []
+        }
+        .onChange(of: historyData, initial: true) { _, data in
+            history = (try? JSONDecoder().decode([WatchRecord].self, from: data)) ?? []
+        }
         .task { await XrayCoreService.shared.autoStartIfNeeded() }
         .onReceive(XrayCoreService.shared.$activeHTTPPort) { port in
             guard xrayPort != port else { return }
@@ -1364,7 +1370,10 @@ private struct LibraryScreen: View {
                 || !CatalogIdentity.matches(record.item, context.item)
         }
         let next = WatchRecord.record(in: previous, context: context, seconds: seconds, duration: duration)
-        if let data = try? JSONEncoder().encode(next) { historyData = data }
+        if let data = try? JSONEncoder().encode(next) {
+            history = next
+            historyData = data
+        }
     }
 
     private func updateAddons(_ values: [String]) {
@@ -1429,10 +1438,10 @@ private struct LibraryScreen: View {
             }
             if saveCustomFeeds(values) { legacyFeedData = Data() }
         }
-        let oldSaved = saved
+        let oldSaved = (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? []
         let migrated = oldSaved.map(MediaFeed.migratedBookmark)
         if migrated != oldSaved, let data = try? JSONEncoder().encode(migrated) { savedData = data }
-        let oldHistory = history
+        let oldHistory = (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? []
         if oldHistory.contains(where: { $0.item.id.hasPrefix("https:") }) {
             let migratedHistory = oldHistory.map { record in
                 WatchRecord(item: MediaFeed.migratedBookmark(record.item), episodeID: record.episodeID,
