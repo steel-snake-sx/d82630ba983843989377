@@ -150,6 +150,15 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertNil(AnixartSource.episode(in: zeroBased, number: 3))
     }
 
+    func testKodikUsesItsOwnHeadersRegardlessOfAniLibriaDub() throws {
+        let media = try XCTUnwrap(URL(string: "https://falcon.cloud2.solodcdn.com/episode/720.m3u8"))
+        XCTAssertEqual(NetworkManager.playbackHeaders(for: media, hint: "AniLibria")["Referer"], "https://kodikplayer.com/")
+        XCTAssertNil(NetworkManager.playbackHeaders(for: media, hint: "AniLibria")["Origin"])
+        XCTAssertFalse(StreamProxyServer.shouldProxy(url: media, sourceHint: "Kodik · AniLibria · 720p"))
+        XCTAssertTrue(KodikStreamResolver.isRegionDenial("<p>Видео запрещено к просмотру в данной стране</p>"))
+        XCTAssertFalse(KodikStreamResolver.isRegionDenial("<p>Ошибка сервера</p>"))
+    }
+
     func testRezkaUsesTranslatorSpecificEpisodeIDsOnlyForConfirmedSeason() {
         let entry = HDRezkaSource.EpisodeItem(season: "1", episode: "29", title: "Серия 1")
         let lineup = (seasons: [(id: "1", name: "Сезон 1")], episodes: [entry])

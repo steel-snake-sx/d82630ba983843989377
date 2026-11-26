@@ -257,7 +257,7 @@ final class NetworkManager: ObservableObject {
             ("HDRezka (rezka.ag)", "rezka.ag", "https://rezka.ag/", "Резервное зеркало"),
             ("AniLibria API", "anilibria.top", "https://anilibria.top/api/v1/anime/releases/latest?limit=1", "За Cloudflare"),
             ("AniLibria CDN", "cache1.libria.fun", "https://cache1.libria.fun/", "Прямой узел стримов"),
-            ("Anixart", "api.anixart.tv", "https://api.anixart.tv/", "За Cloudflare"),
+            ("Anixart", "api-s.anixsekai.com", "https://api-s.anixsekai.com/config/urls", "Основной API"),
             ("JacRed (Торренты)", "jr.maxvol.pro", "https://jr.maxvol.pro/api/v1.0/torrents?search=Frieren", "Доступен без VPN"),
             ("Torrentio (Stremio)", "torrentio.strem.fun", "https://torrentio.strem.fun/manifest.json", "За Cloudflare"),
             ("Shikimori", "shikimori.io", "https://shikimori.io/", "Каталог аниме"),
@@ -332,15 +332,30 @@ final class NetworkManager: ObservableObject {
         ]
         let host = (url.host ?? "").lowercased()
         let lowerHint = (hint ?? "").lowercased()
-        if host.contains("libria.fun") || host.contains("anilibria") || host.contains("aniliberty") || lowerHint.contains("anilibria") {
+        if isKodikMedia(url, hint: hint) {
+            headers["Referer"] = "https://kodikplayer.com/"
+        } else if isAniLibriaMedia(url, hint: hint) {
             headers["Referer"] = "https://anilibria.top/"
             headers["Origin"] = "https://anilibria.top"
-        } else if host.contains("kodik") || host.contains("aniqit") || lowerHint.contains("kodik") {
-            headers["Referer"] = "https://kodikplayer.com/"
         } else if host.contains("voidboost") || host.contains("hdrzk") || host.contains("rezka") || lowerHint.contains("hdrezka") {
             headers["Referer"] = "https://hdrzk.org/"
         }
         return headers
+    }
+
+    nonisolated static func isKodikMedia(_ url: URL, hint: String?) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let provider = (hint ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return KodikStreamResolver.isPlayerHost(host)
+            || host == "solodcdn.com" || host.hasSuffix(".solodcdn.com") || provider.hasPrefix("kodik")
+    }
+
+    nonisolated static func isAniLibriaMedia(_ url: URL, hint: String?) -> Bool {
+        guard !isKodikMedia(url, hint: hint) else { return false }
+        let host = (url.host ?? "").lowercased()
+        let provider = (hint ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["libria.fun", "anilibria.top", "aniliberty.top", "anilibria.tv"].contains { host == $0 || host.hasSuffix("." + $0) }
+            || provider.hasPrefix("anilibria") || provider.hasPrefix("aniliberty")
     }
 }
 

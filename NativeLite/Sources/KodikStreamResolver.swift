@@ -5,6 +5,20 @@ import Foundation
 /// decoder ported from Compass `bridges/server.js`.
 enum KodikStreamResolver {
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    static let playerHosts = ["kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc"]
+    static let regionWarning = "Kodik: этот эпизод недоступен для текущего IP. Если напрямую он работает, настройте DIRECT для Kodik в VPN-клиенте."
+    private enum PlayerError: Error { case regionRestricted }
+
+    static func isPlayerHost(_ host: String) -> Bool {
+        let name = host.lowercased()
+        return (playerHosts + ["kodik.biz", "kodik.online"]).contains { name == $0 || name.hasSuffix("." + $0) }
+    }
+
+    static func isRegionDenial(_ body: String) -> Bool {
+        let text = MetadataTextCleaner.cleanQualityLabel(body)
+        return ["запрещено к просмотру в данной стране", "недоступно в вашей стране", "not available in your country"]
+            .contains { text.localizedCaseInsensitiveContains($0) }
+    }
 
     static func decodeSrc(_ encoded: String) -> String? {
         var rotated = String()
@@ -29,13 +43,15 @@ enum KodikStreamResolver {
         return httpsURL(decoded)?.absoluteString
     }
 
-    static func resolve(embedURL: URL, voice: String? = nil, session: URLSession) async -> [MediaLink] {
-        let embedHost = embedURL.host ?? "kodikplayer.com"
-        let hostCandidates = Array(Set([embedHost, "kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc"]))
+    static func resolve(embedURL: URL, voice: String? = nil, session: URLSession,
+                        onRegionDenial: @Sendable () -> Void = {}) async -> [MediaLink] {
+        guard let embedHost = embedURL.host, isPlayerHost(embedHost) else { return [] }
+        let hostCandidates = [embedHost] + playerHosts.filter { $0 != embedHost }
         var html: String?
         var activeEmbedURL = embedURL
 
         for candidateHost in hostCandidates {
+            guard !Task.isCancelled else { return [] }
             guard await !OnlineSessionCache.shared.shouldSkip(host: candidateHost) else { continue }
             var comps = URLComponents(url: embedURL, resolvingAgainstBaseURL: false)
             comps?.scheme = "https"
@@ -47,12 +63,24 @@ enum KodikStreamResolver {
             pageReq.setValue("https://anixart.tv/", forHTTPHeaderField: "Referer")
 
             do {
-                let data = try await boundedHTTPSData(session: session, request: pageReq, limit: 1024 * 1024)
-                if let body = String(data: data, encoding: .utf8), body.contains("vInfo") {
+                let data = try await boundedHTTPSData(session: session, request: pageReq, limit: 1024 * 1024) { status, prefix in
+                    if isRegionDenial(String(decoding: prefix, as: UTF8.self)) { return PlayerError.regionRestricted }
+                    return MediaLocationError.http(status)
+                }
+                let body = String(decoding: data, as: UTF8.self)
+                if isRegionDenial(body) { throw PlayerError.regionRestricted }
+                if body.contains("vInfo") {
                     html = body
                     activeEmbedURL = targetURL
                     break
                 }
+            } catch PlayerError.regionRestricted {
+                DebugDiagnosticsStore.log("Kodik", "stage=embed domain=\(candidateHost) regional restriction")
+                onRegionDenial()
+                return []
+            } catch MediaLocationError.http(let status) where status == 401 || status == 403 || status == 451 {
+                DebugDiagnosticsStore.log("Kodik", "stage=embed domain=\(candidateHost) HTTP \(status)")
+                return []
             } catch {
                 await OnlineSessionCache.shared.recordFailure(host: candidateHost, error: error)
                 DebugDiagnosticsStore.log("Kodik", "stage=embed domain=\(candidateHost) error=\(NetworkFailureKind.classify(error).shortLabel)")
@@ -67,14 +95,15 @@ enum KodikStreamResolver {
         }
 
         let host = activeEmbedURL.host ?? "kodikplayer.com"
-        let endpoints = Array(Set(["https://\(host)/ftor", "https://kodikplayer.com/ftor"]))
+        let endpoints = host == "kodikplayer.com" ? ["https://\(host)/ftor"]
+            : ["https://\(host)/ftor", "https://kodikplayer.com/ftor"]
         var bodyParts = URLComponents()
         bodyParts.queryItems = [
             .init(name: "type", value: vType),
             .init(name: "hash", value: vHash),
             .init(name: "id", value: vId)
         ]
-        let bodyData = Data((bodyParts.percentEncodedQuery ?? "").utf8)
+        let bodyData = Data((bodyParts.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)
 
         for endpoint in endpoints {
             guard let ftorURL = URL(string: endpoint),
@@ -108,7 +137,7 @@ enum KodikStreamResolver {
             }
             if !resolved.isEmpty { return resolved }
         }
-        DebugDiagnosticsStore.log("Kodik", "ftor returned no links for \(embedURL.absoluteString)")
+        DebugDiagnosticsStore.log("Kodik", "stage=ftor domain=\(host) no media links")
         return []
     }
 
@@ -121,9 +150,9 @@ enum KodikStreamResolver {
 }
 
 /// Anixart + Kodik anime stream resolver ported from Compass `bridges/server.js`.
-/// Works without a Kodik API token by querying `api.anixart.tv` and resolving
-/// Kodik player embeds natively.
+/// Queries the Anixart API mirrors and resolves Kodik player embeds natively.
 struct AnixartSource {
+    static let apiHosts = ["api-s.anixsekai.com", "api.anixsekai.com", "api.anixart.tv"]
     struct Release: Decodable, Sendable {
         let id: Int
         let title_ru: String?
@@ -156,38 +185,65 @@ struct AnixartSource {
     ]
 
     func search(queries: [String], season: Int? = nil, kind: MediaKind? = nil) async -> Release? {
-        guard await !OnlineSessionCache.shared.shouldSkip(host: "api.anixart.tv") else { return nil }
         for raw in queries.prefix(3) {
+            guard !Task.isCancelled else { return nil }
             let clean = raw
                 .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)"#, with: " ", options: .regularExpression)
                 .replacingOccurrences(of: "-", with: " ")
                 .replacingOccurrences(of: "_", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else { continue }
-            guard let url = URL(string: "https://api.anixart.tv/search/releases/0") else { continue }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
-            req.httpMethod = "POST"
-            req.httpShouldHandleCookies = false
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": clean, "searchBy": 0])
+            guard !clean.isEmpty, let body = try? JSONSerialization.data(withJSONObject: ["query": clean, "searchBy": 0])
+            else { continue }
 
             struct Response: Decodable { let content: [Release]? }
             do {
-                let data = try await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024)
-                guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
-                      let releases = decoded.content, !releases.isEmpty else { continue }
+                let decoded = try await api(Response.self, path: "search/releases/0", body: body)
+                guard let releases = decoded.content, !releases.isEmpty else { continue }
 
                 if let picked = Self.pickBestRelease(from: releases, queries: queries, season: season, kind: kind) {
                     DebugDiagnosticsStore.log("Anixart", "matched '\(picked.title_ru ?? picked.title_original ?? "\(picked.id)")' (id=\(picked.id), season=\(season ?? 1))")
                     return picked
                 }
             } catch {
-                await OnlineSessionCache.shared.recordFailure(host: "api.anixart.tv", error: error)
                 break
             }
         }
         return nil
+    }
+
+    private func api<Value: Decodable>(_ type: Value.Type, path: String, body: Data? = nil) async throws -> Value {
+        let preferred = await NetworkManager.shared.preferredHost(for: "Anixart")
+        let primary = preferred.flatMap { Self.apiHosts.contains($0) ? $0 : nil } ?? Self.apiHosts[0]
+        let hosts = [primary] + Self.apiHosts.filter { $0 != primary }
+        var lastError: Error = URLError(.cannotConnectToHost)
+        for host in hosts {
+            try Task.checkCancellation()
+            guard await !OnlineSessionCache.shared.shouldSkip(host: host),
+                  let url = URL(string: "https://\(host)/\(path)") else { continue }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
+            request.httpShouldHandleCookies = false
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            if let body {
+                request.httpMethod = "POST"
+                request.httpBody = body
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            }
+            do {
+                let data = try await boundedHTTPSData(session: session, request: request, limit: 1024 * 1024)
+                let value = try JSONDecoder().decode(type, from: data)
+                await OnlineSessionCache.shared.recordSuccess(host: host)
+                await NetworkManager.shared.rememberWorkingHost(host, for: "Anixart")
+                return value
+            } catch MediaLocationError.http(let status) where status == 401 || status == 403 || status == 451 {
+                throw MediaLocationError.http(status)
+            } catch {
+                lastError = error
+                await OnlineSessionCache.shared.recordFailure(host: host, error: error)
+                DebugDiagnosticsStore.log("Anixart", "domain=\(host) error=\(NetworkFailureKind.classify(error).shortLabel)")
+            }
+        }
+        throw lastError
     }
 
     static func pickBestRelease(from releases: [Release], queries: [String], season: Int?, kind: MediaKind?) -> Release? {
@@ -221,11 +277,11 @@ struct AnixartSource {
     }
 
     func resolveStreams(releaseID: Int, episode: Int,
-                        onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }) async -> [MediaLink] {
+                        onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in },
+                        onRegionDenial: @escaping @Sendable () -> Void = {}) async -> [MediaLink] {
         struct TypesResp: Decodable { let types: [Dubber]? }
-        guard let typesURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)"),
-              let typesData = try? await boundedHTTPSData(session: session, url: typesURL),
-              let types = try? JSONDecoder().decode(TypesResp.self, from: typesData).types else { return [] }
+        guard let response = try? await api(TypesResp.self, path: "episode/\(releaseID)"),
+              let types = response.types else { return [] }
 
         let dubbers = types
             .sorted { a, b in
@@ -246,7 +302,7 @@ struct AnixartSource {
         return await withTaskGroup(of: [MediaLink].self) { group in
             for dubber in dubbers {
                 group.addTask {
-                    await resolveDubber(releaseID: releaseID, dubber: dubber, episode: episode)
+                    await resolveDubber(releaseID: releaseID, dubber: dubber, episode: episode, onRegionDenial: onRegionDenial)
                 }
             }
             var all: [MediaLink] = []
@@ -258,24 +314,24 @@ struct AnixartSource {
         }
     }
 
-    private func resolveDubber(releaseID: Int, dubber: Dubber, episode: Int) async -> [MediaLink] {
+    private func resolveDubber(releaseID: Int, dubber: Dubber, episode: Int,
+                               onRegionDenial: @Sendable () -> Void) async -> [MediaLink] {
         struct SourcesResp: Decodable { let sources: [SourceEntry]? }
         struct EpisodesResp: Decodable { let episodes: [EpisodeEntry]? }
 
-        guard let srcURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)"),
-              let srcData = try? await boundedHTTPSData(session: session, url: srcURL),
-              let sources = try? JSONDecoder().decode(SourcesResp.self, from: srcData).sources,
+        let path = "episode/\(releaseID)/\(dubber.id)"
+        guard let sourceResponse = try? await api(SourcesResp.self, path: path),
+              let sources = sourceResponse.sources,
               let kodikSrc = sources.first(where: { $0.name.localizedCaseInsensitiveContains("kodik") }) ?? sources.first,
-              let epsURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)/\(kodikSrc.id)"),
-              let epsData = try? await boundedHTTPSData(session: session, url: epsURL),
-              let episodes = try? JSONDecoder().decode(EpisodesResp.self, from: epsData).episodes,
-              !episodes.isEmpty else { return [] }
+              let episodeResponse = try? await api(EpisodesResp.self, path: "\(path)/\(kodikSrc.id)"),
+              let episodes = episodeResponse.episodes else { return [] }
 
         let epObj = Self.episode(in: episodes, number: episode)
-        guard let rawURL = epObj?.url, rawURL.contains("kodik"),
-              let embedURL = httpsURL(rawURL) else { return [] }
+        guard let rawURL = epObj?.url,
+              let embedURL = httpsURL(rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL),
+              let host = embedURL.host, KodikStreamResolver.isPlayerHost(host) else { return [] }
 
-        return await KodikStreamResolver.resolve(embedURL: embedURL, voice: dubber.name, session: session)
+        return await KodikStreamResolver.resolve(embedURL: embedURL, voice: dubber.name, session: session, onRegionDenial: onRegionDenial)
     }
 
     static func episode(in episodes: [EpisodeEntry], number: Int) -> EpisodeEntry? {

@@ -301,7 +301,8 @@ struct OnlineResolver {
                         group.addTask {
                             await resolveAnixartKodik(
                                 item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp,
-                                onLinks: { continuation.yield(("Kodik", $0, nil)) }
+                                onLinks: { continuation.yield(("Kodik", $0, nil)) },
+                                onRegionDenial: { continuation.yield(("Kodik", [], KodikStreamResolver.regionWarning)) }
                             )
                         }
                     }
@@ -310,7 +311,10 @@ struct OnlineResolver {
                     let token = config.kodikToken.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !token.isEmpty, (isAnime || item.kodik != nil), !titleCandidates.isEmpty {
                         group.addTask {
-                            await resolveKodikAPI(token: token, titles: titleCandidates, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode)
+                            await resolveKodikAPI(
+                                token: token, titles: titleCandidates, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode,
+                                onRegionDenial: { continuation.yield(("Kodik", [], KodikStreamResolver.regionWarning)) }
+                            )
                         }
                     }
 
@@ -320,7 +324,9 @@ struct OnlineResolver {
                         for embed in targetLinks.prefix(4) {
                             if let url = httpsURL(embed.url) {
                                 group.addTask {
-                                    let resolved = await KodikStreamResolver.resolve(embedURL: url, voice: embed.voice, session: session)
+                                    let resolved = await KodikStreamResolver.resolve(embedURL: url, voice: embed.voice, session: session) {
+                                        continuation.yield(("Kodik", [], KodikStreamResolver.regionWarning))
+                                    }
                                     return ("Kodik", resolved, nil)
                                 }
                             }
@@ -503,7 +509,8 @@ struct OnlineResolver {
     }
 
     private func resolveAnixartKodik(item: LibraryItem, titles: [String], season: Int?, episode: Int,
-                                    onLinks: @escaping @Sendable ([MediaLink]) -> Void) async -> (String, [MediaLink], String?) {
+                                    onLinks: @escaping @Sendable ([MediaLink]) -> Void,
+                                    onRegionDenial: @escaping @Sendable () -> Void) async -> (String, [MediaLink], String?) {
         let anixart = AnixartSource(session: session)
         let cacheKey = "\(item.id)|\(season ?? 0)"
         let releaseID: Int
@@ -515,11 +522,12 @@ struct OnlineResolver {
         } else {
             return ("Kodik", [], nil)
         }
-        _ = await anixart.resolveStreams(releaseID: releaseID, episode: episode, onLinks: onLinks)
+        _ = await anixart.resolveStreams(releaseID: releaseID, episode: episode, onLinks: onLinks, onRegionDenial: onRegionDenial)
         return ("Kodik", [], nil)
     }
 
-    private func resolveKodikAPI(token: String, titles: [String], uiSeason: Int?, effectiveSeason: Int?, episode: Int?) async -> (String, [MediaLink], String?) {
+    private func resolveKodikAPI(token: String, titles: [String], uiSeason: Int?, effectiveSeason: Int?, episode: Int?,
+                                 onRegionDenial: @Sendable () -> Void) async -> (String, [MediaLink], String?) {
         let source = KodikSource(session: session, token: token)
         var resolved: [MediaLink] = []
         for q in titles.prefix(2) {
@@ -558,7 +566,10 @@ struct OnlineResolver {
                 }
                 for embed in targetLinks.prefix(2) {
                     if let url = httpsURL(embed.url) {
-                        let batch = await KodikStreamResolver.resolve(embedURL: url, voice: kItem.kodik?.translation?.label ?? embed.voice, session: session)
+                        let batch = await KodikStreamResolver.resolve(
+                            embedURL: url, voice: kItem.kodik?.translation?.label ?? embed.voice,
+                            session: session, onRegionDenial: onRegionDenial
+                        )
                         resolved.append(contentsOf: batch)
                     }
                 }
@@ -577,7 +588,10 @@ struct OnlineResolver {
             }
             return kodik.episodes.filter { Int($0.episode) == episode }.map(\.link)
         }
-        return fallbackSources.filter { $0.url.contains("kodik") }
+        return fallbackSources.filter { link in
+            guard let host = httpsURL(link.url)?.host else { return false }
+            return KodikStreamResolver.isPlayerHost(host)
+        }
     }
 
     // MARK: - HDRezka Resolution & Caching

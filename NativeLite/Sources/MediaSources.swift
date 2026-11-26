@@ -185,12 +185,21 @@ func boundedHTTPSData(session: URLSession, url: URL, limit: Int = 2 * 1024 * 102
 }
 
 func boundedHTTPSData(session: URLSession, request: URLRequest, limit: Int = 2 * 1024 * 1024,
-                      delegate: URLSessionTaskDelegate? = nil) async throws -> Data {
+                       delegate: URLSessionTaskDelegate? = nil,
+                       mapHTTPError: ((Int, Data) -> Error)? = nil) async throws -> Data {
     guard let url = request.url, httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
     let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let http = response as? HTTPURLResponse, let final = http.url,
           httpsURL(final.absoluteString) != nil else { throw MediaLocationError.invalidURL }
-    guard (200...299).contains(http.statusCode) else { throw MediaLocationError.http(http.statusCode) }
+    guard (200...299).contains(http.statusCode) else {
+        guard let mapHTTPError else { throw MediaLocationError.http(http.statusCode) }
+        var prefix = Data()
+        for try await byte in bytes {
+            prefix.append(byte)
+            if prefix.count == 4096 { break }
+        }
+        throw mapHTTPError(http.statusCode, prefix)
+    }
     guard http.expectedContentLength <= Int64(limit) else { throw MediaLocationError.invalidCatalog }
     var body = Data()
     for try await byte in bytes {

@@ -95,14 +95,9 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     static func shouldProxy(url: URL, sourceHint: String?) -> Bool {
-        let host = (url.host ?? "").lowercased()
         let ext = url.pathExtension.lowercased()
-        let hint = (sourceHint ?? "").lowercased()
         let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        if host.contains("libria.fun") || host.contains("anilibria") || host.contains("aniliberty") || hint.contains("anilibria") {
-            return isHLS
-        }
-        return false
+        return isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint)
     }
 
     /// Only a legacy, unsigned AniLibria playlist can use a known alternative

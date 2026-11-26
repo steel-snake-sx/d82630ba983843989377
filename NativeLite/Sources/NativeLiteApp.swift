@@ -912,7 +912,8 @@ private struct LibraryScreen: View {
         do {
             switch try PlaybackLocation(link.url) {
             case .stream(let url):
-                let sourceHint = link.voice ?? link.title
+                // Voice identifies a dub, not the service delivering it.
+                let sourceHint = link.title
                 let launchHeaders = NetworkManager.playbackHeaders(for: url, hint: sourceHint)
                 let mappedAlts: [PlaybackAlternative] = alternatives.enumerated().compactMap { idx, alt in
                     guard case .stream(let altURL)? = try? PlaybackLocation(alt.url) else { return nil }

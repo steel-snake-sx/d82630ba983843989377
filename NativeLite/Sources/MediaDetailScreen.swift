@@ -871,7 +871,7 @@ struct MediaDetailScreen: View {
             guard !Task.isCancelled, request == lookup else { return }
             guard !batch.isEmpty || warning != nil else { continue }
             results += batch
-            if let warning { problems.append(warning) }
+            if let warning, !problems.contains(warning) { problems.append(warning) }
             resolution = Resolution(request: request, variants: results, warnings: problems)
             if let pending = continuation,
                pending.target == request.episodeID,
