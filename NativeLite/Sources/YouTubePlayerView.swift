@@ -767,7 +767,7 @@ struct YouTubePlayerView: View {
             }
             nextCountdown = nil
             nextTask = nil
-            if hasNextEpisode { stepEpisode(next: true, automatically: true) }
+            if autoNext && hasNextEpisode { stepEpisode(next: true, automatically: true) }
         }
     }
 
