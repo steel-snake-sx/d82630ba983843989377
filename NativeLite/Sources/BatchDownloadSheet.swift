@@ -39,6 +39,7 @@ struct BatchDownloadSheet: View {
     let posterURL: String?
     let selection: DownloadVariantSelection
     let variants: [DetailVariant]
+    var watchRecords: [WatchRecord] = []
     let session: URLSession
     let resolveEpisode: (EpisodeNavigation.Episode, PlaybackVariantPreference.Source) async -> [DetailVariant]
     let onCompleteNotice: (String) -> Void
@@ -371,12 +372,16 @@ struct BatchDownloadSheet: View {
     }
 
     private func makeRequest(_ frozen: DetailVariant, resolved: DetailVariant, ep: Episode?) -> DownloadRequest {
-        DownloadRequest(mediaID: item.id, title: item.title, originalTitle: item.originalTitle, posterURL: posterURL,
+        let expected = watchRecords.first {
+            $0.episodeID == ep?.id.historyID && CatalogIdentity.matches($0.item, item)
+        }?.duration
+        return DownloadRequest(mediaID: item.id, title: item.title, originalTitle: item.originalTitle, posterURL: posterURL,
                         kind: item.kind ?? (ep == nil ? .movie : .series), season: ep?.season.flatMap(Int.init),
                         episode: ep?.number.flatMap(Int.init), episodeTitle: ep?.title, sourceName: frozen.group.label,
                         voice: frozen.voice ?? frozen.link.title, quality: frozen.quality ?? "Авто",
                         remoteURL: resolved.link.url, subtitles: resolved.link.nativeSubtitles,
-                        hdRezkaDownload: resolved.link.hdRezkaDownload, historyEpisodeID: ep?.id.historyID)
+                         hdRezkaDownload: resolved.link.hdRezkaDownload, historyEpisodeID: ep?.id.historyID,
+                         expectedDuration: expected)
     }
 
     private func unique<T: Hashable>(_ values: [T]) -> [T] {

@@ -1183,7 +1183,27 @@ private struct LibraryScreen: View {
             return
         }
         streamLaunchTask?.cancel()
+        let previous = UXOfflineHistory.record(for: download, in: history)
+        if download.verifiedDuration == nil || !OfflineMediaIntegrity.durationMatches(download.verifiedDuration ?? 0,
+                                                                                        expected: previous?.duration) {
+            streamLaunchTask = Task {
+                do {
+                    try await DownloadManager.shared.verifyLegacyPlayback(download, at: fileURL, expected: previous?.duration)
+                    guard !Task.isCancelled else { return }
+                    launchOfflineDownload(download, at: fileURL, speed: speed)
+                } catch {
+                    guard !Task.isCancelled, !(error is CancellationError) else { return }
+                    self.error = "Локальное видео не прошло проверку длительности или чтения последних кадров. Файл сохранён."
+                }
+                if !Task.isCancelled { streamLaunchTask = nil }
+            }
+            return
+        }
         streamLaunchTask = nil
+        launchOfflineDownload(download, at: fileURL, speed: speed)
+    }
+
+    private func launchOfflineDownload(_ download: DownloadItem, at fileURL: URL, speed: Int?) {
         let libItem = download.toLibraryItem()
         let epID = UXOfflineHistory.episodeID(for: download, in: history)
 

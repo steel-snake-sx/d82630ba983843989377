@@ -286,6 +286,7 @@ struct MediaDetailScreen: View {
                     posterURL: metadata?.poster ?? item.poster,
                     selection: target,
                     variants: allVariants,
+                    watchRecords: watchRecords,
                     session: session,
                     resolveEpisode: { episode, source in await variants(for: episode, source: source) },
                     onCompleteNotice: { message in queuedAction = { downloadNotice = message } }

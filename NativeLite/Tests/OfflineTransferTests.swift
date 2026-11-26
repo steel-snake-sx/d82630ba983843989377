@@ -36,6 +36,39 @@ final class OfflineTransferTests: XCTestCase {
     }
 
     @MainActor
+    func testCompleteHTTPVideoWithWrongDurationCannotEnterOfflineLibrary() async throws {
+        let server = try OfflineFixtureServer()
+        let root = try await server.start()
+        let (manager, index, mediaID) = makeManager()
+        defer { cleanup(manager, index); server.stop() }
+        var advertisedEpisode = request(root, "ok.mp4", mediaID, episode: 1)
+        advertisedEpisode.expectedDuration = 1_350
+        manager.enqueue([advertisedEpisode])
+        try await until { manager.activeCount == 0 }
+        let item = try XCTUnwrap(manager.items.first)
+        XCTAssertEqual(item.status, .failed)
+        XCTAssertNil(item.localPlaybackURL)
+        XCTAssertNil(item.verifiedDuration)
+        XCTAssertTrue(item.errorMessage?.contains("офлайн") == true)
+    }
+
+    func testLocalHLSRequiresEverySegmentAndDeclaredVODDuration() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let playlistURL = folder.appendingPathComponent("index.m3u8")
+        let playlist = "#EXTM3U\n#EXTINF:4.5,\none.ts\n#EXTINF:2,\ntwo.ts\n#EXT-X-ENDLIST"
+        let segment = Data([42])
+        try segment.write(to: folder.appendingPathComponent("one.ts"))
+        XCTAssertThrowsError(try OfflineMediaIntegrity.hlsDuration(playlist, baseURL: playlistURL))
+        try segment.write(to: folder.appendingPathComponent("two.ts"))
+        XCTAssertEqual(try OfflineMediaIntegrity.hlsDuration(playlist, baseURL: playlistURL), 6.5)
+        XCTAssertThrowsError(try OfflineMediaIntegrity.hlsDuration(
+            playlist.replacingOccurrences(of: "two.ts", with: "https://example.test/two.ts"), baseURL: playlistURL
+        ))
+    }
+
+    @MainActor
     func testRangeResumesAfterConnectionDropAndQueueContinuesOffline() async throws {
         let server = try OfflineFixtureServer()
         let root = try await server.start()
@@ -129,7 +162,9 @@ final class OfflineTransferTests: XCTestCase {
         original.pause(id: id)
         try snapshot.write(to: index, options: .atomic) // Last durable queue state before a process exit.
         server.restoreConnection()
-        let manager = DownloadManager(indexFileURL: index, permitLoopback: true)
+        let manager = DownloadManager(indexFileURL: index, permitLoopback: true, verifyMedia: { url, _ in
+            try OfflineMediaIntegrity.hlsDuration(String(contentsOf: url, encoding: .utf8), baseURL: url)
+        })
         restored = manager
         try await until { manager.activeCount == 0 }
         let item = try XCTUnwrap(manager.items.first)

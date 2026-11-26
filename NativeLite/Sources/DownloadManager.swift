@@ -40,6 +40,7 @@ struct DownloadRequest: Sendable {
     var hdRezkaDownload: HDRezkaDownloadReference? = nil
     var resolveFromSeason: Int? = nil
     var historyEpisodeID: String? = nil
+    var expectedDuration: Double? = nil
 }
 
 struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
@@ -73,6 +74,9 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     var fullTransfer: Bool?
     var usesLocalStaging: Bool?
     var historyEpisodeID: String?
+    var expectedDuration: Double? = nil
+    var referencePlaylist: String? = nil
+    var verifiedDuration: Double? = nil
 
     var isHLS: Bool {
         guard let url = URL(string: remoteURL) else { return false }
@@ -289,6 +293,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private let indexFileURL: URL
     private let maxConcurrent = 2
     private var activeTasks: [UUID: Task<Void, Never>] = [:]
+    private var validationTasks: [UUID: Task<Void, Never>] = [:]
     private var directSessionTasks: [UUID: URLSessionDownloadTask] = [:]
     private var taskIDToItemID: [Int: UUID] = [:]
     private var speedTracker: [UUID: (lastBytes: Int64, lastTime: Date)] = [:]
@@ -331,13 +336,16 @@ final class DownloadManager: NSObject, ObservableObject {
     private let useBackgroundSession: Bool
     private let permitLoopback: Bool
     private let directProtocols: [AnyClass]?
+    private let verifyMedia: @MainActor (URL, Double?) async throws -> Double
 
     init(indexFileURL: URL? = nil, useBackgroundSession: Bool = false, hlsSession: URLSession? = nil,
-         permitLoopback: Bool = false, directProtocols: [AnyClass]? = nil) {
+         permitLoopback: Bool = false, directProtocols: [AnyClass]? = nil,
+         verifyMedia: (@MainActor (URL, Double?) async throws -> Double)? = nil) {
         self.useBackgroundSession = useBackgroundSession
         self.hlsSession = hlsSession ?? NetworkManager.sourceSession
         self.permitLoopback = permitLoopback && !useBackgroundSession
         self.directProtocols = directProtocols
+        self.verifyMedia = verifyMedia ?? { try await OfflineMediaIntegrity.validate($0, expected: $1) }
         let support = StoragePaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.indexFileURL = indexFileURL ?? support.appendingPathComponent("downloads-index-v1.json")
@@ -435,7 +443,10 @@ final class DownloadManager: NSObject, ObservableObject {
                 subtitles: req.subtitles,
                 hdRezkaDownload: req.hdRezkaDownload,
                 resolveFromSeason: req.resolveFromSeason,
-                historyEpisodeID: req.historyEpisodeID
+                historyEpisodeID: req.historyEpisodeID,
+                expectedDuration: req.expectedDuration,
+                referencePlaylist: req.resolveFromSeason == nil && req.hdRezkaDownload?.mp4.isEmpty == false
+                    ? req.remoteURL : nil
             )
             items.insert(newItem, at: 0)
             added += 1
@@ -460,6 +471,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if let task = activeTasks[id] {
             task.cancel()
         }
+        validationTasks[id]?.cancel()
         if let dlTask = directSessionTasks.removeValue(forKey: id) {
             taskIDToItemID.removeValue(forKey: dlTask.taskIdentifier)
             resumedTaskIDs.remove(dlTask.taskIdentifier)
@@ -497,11 +509,24 @@ final class DownloadManager: NSObject, ObservableObject {
         resume(id: id)
     }
 
+    func verifyLegacyPlayback(_ item: DownloadItem, at url: URL, expected: Double?) async throws {
+        if let verified = item.verifiedDuration,
+           OfflineMediaIntegrity.durationMatches(verified, expected: expected) { return }
+        let duration = try await verifyMedia(url, item.expectedDuration ?? expected)
+        try Task.checkCancellation()
+        guard let index = items.firstIndex(where: { $0.id == item.id && $0.localPlaybackURL == url }) else {
+            throw CancellationError()
+        }
+        items[index].verifiedDuration = duration
+        persistIndex(force: true)
+    }
+
     func cancelAndDelete(id: UUID) {
         pausing.remove(id)
         if let task = activeTasks[id] {
             task.cancel()
         }
+        validationTasks[id]?.cancel()
         if let dlTask = directSessionTasks.removeValue(forKey: id) {
             taskIDToItemID.removeValue(forKey: dlTask.taskIdentifier)
             resumedTaskIDs.remove(dlTask.taskIdentifier)
@@ -533,7 +558,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard !recovering else { return }
         retryWakeup?.cancel()
         retryWakeup = nil
-        let running = activeTasks.count + directSessionTasks.count + pausing.count
+        let running = activeTasks.count + validationTasks.count + directSessionTasks.count + pausing.count
         let slots = maxConcurrent - running
         var changed = false
         if !networkAvailable {
@@ -547,7 +572,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard slots > 0 else { return }
         let now = Date()
         let eligible = items.reversed().filter {
-            [.queued, .waitingForNetwork].contains($0.status) && activeTasks[$0.id] == nil
+            [.queued, .waitingForNetwork].contains($0.status) && activeTasks[$0.id] == nil && validationTasks[$0.id] == nil
                 && directSessionTasks[$0.id] == nil && !pausing.contains($0.id)
                 && (!useBackgroundSession || (!$0.isHLS && $0.resolveFromSeason == nil && $0.usesLocalStaging != true)
                     || UIApplication.shared.applicationState != .background)
@@ -555,7 +580,7 @@ final class DownloadManager: NSObject, ObservableObject {
         for item in eligible.filter({ ($0.retryAfter ?? .distantPast) <= now }).prefix(slots) {
             startDownload(item)
         }
-        if activeTasks.count + directSessionTasks.count + pausing.count < maxConcurrent,
+        if activeTasks.count + validationTasks.count + directSessionTasks.count + pausing.count < maxConcurrent,
            let retryAt = eligible.compactMap(\.retryAfter).filter({ $0 > now }).min() {
             let delay = min(3600, max(0.05, retryAt.timeIntervalSinceNow))
             retryWakeup = Task { [weak self] in
@@ -568,7 +593,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func startDownload(_ item: DownloadItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }),
               [.queued, .waitingForNetwork].contains(items[idx].status),
-              activeTasks.count + directSessionTasks.count + pausing.count < maxConcurrent else { return }
+              activeTasks.count + validationTasks.count + directSessionTasks.count + pausing.count < maxConcurrent else { return }
         items[idx].status = .downloading
         items[idx].errorMessage = nil
         items[idx].retryAfter = nil
@@ -591,6 +616,7 @@ final class DownloadManager: NSObject, ObservableObject {
                     )
                     guard let idx = items.firstIndex(where: { $0.id == item.id && $0.status == .downloading }), !Task.isCancelled else { return }
                     items[idx].remoteURL = result.reference.mp4.first ?? result.url
+                    items[idx].referencePlaylist = result.reference.mp4.isEmpty ? nil : result.url
                     items[idx].hdRezkaDownload = result.reference
                     items[idx].subtitles = result.subtitles
                     items[idx].resolveFromSeason = nil
@@ -625,7 +651,7 @@ final class DownloadManager: NSObject, ObservableObject {
             if FileManager.default.fileExists(atPath: final.path) {
                 let size = try OfflineByteCheckpoint.byteCount(at: final)
                 guard size > 0 else { throw OfflineDownloadFailure.invalidResponse("Файл") }
-                markCompleted(id: item.id, relativePath: relative, finalBytes: size)
+                validateFinalDirect(item, url: final, relative: relative, size: size)
                 return
             }
             let checkpoint = try loadCheckpoint(item)
@@ -840,7 +866,10 @@ final class DownloadManager: NSObject, ObservableObject {
             try Data(localPlaylist.utf8).write(to: localPlaylistURL, options: .atomic)
 
             try Task.checkCancellation()
-            markCompleted(id: itemID, relativePath: localPlaylistRel, finalBytes: StorageManager.directorySize(at: folderURL))
+            let duration = try await verifyMedia(localPlaylistURL, item.expectedDuration)
+            try Task.checkCancellation()
+            markCompleted(id: itemID, relativePath: localPlaylistRel,
+                          finalBytes: StorageManager.directorySize(at: folderURL), verifiedDuration: duration)
     }
 
     private func fetchTextWithFallback(url: URL, item: DownloadItem, stage: String) async throws -> (String, URL) {
@@ -1040,7 +1069,7 @@ final class DownloadManager: NSObject, ObservableObject {
         persistIndex(force: false)
     }
 
-    private func markCompleted(id: UUID, relativePath: String, finalBytes: Int64) {
+    private func markCompleted(id: UUID, relativePath: String, finalBytes: Int64, verifiedDuration: Double) {
         activeTasks.removeValue(forKey: id)
         speedTracker.removeValue(forKey: id)
         if let idx = items.firstIndex(where: { $0.id == id }) {
@@ -1053,6 +1082,7 @@ final class DownloadManager: NSObject, ObservableObject {
             items[idx].errorMessage = nil
             items[idx].retryAttempt = nil
             items[idx].retryAfter = nil
+            items[idx].verifiedDuration = verifiedDuration
         }
         persistIndex(force: true)
         StorageManager.shared.refreshUsage()
@@ -1136,7 +1166,53 @@ final class DownloadManager: NSObject, ObservableObject {
         try fm.moveItem(at: file, to: target)
         try? fm.removeItem(at: workDirectory(item))
         try? fm.removeItem(at: resumeDataURL(for: item.id))
-        markCompleted(id: item.id, relativePath: relative, finalBytes: size)
+        validateFinalDirect(item, url: target, relative: relative, size: size)
+    }
+
+    private func validateFinalDirect(_ item: DownloadItem, url: URL, relative: String, size: Int64) {
+        validationTasks[item.id] = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                validationTasks[item.id] = nil
+                scheduleNext()
+            }
+            let background = UIApplication.shared.beginBackgroundTask(withName: "Validate offline video") { [weak self] in
+                Task { @MainActor in
+                    guard let self, let index = self.items.firstIndex(where: { $0.id == item.id && $0.status == .downloading }) else { return }
+                    self.items[index].status = .queued
+                    self.persistIndex(force: true)
+                    self.validationTasks[item.id]?.cancel()
+                }
+            }
+            defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
+            do {
+                let expected = await expectedDirectDuration(for: item)
+                try Task.checkCancellation()
+                let duration = try await verifyMedia(url, expected)
+                try Task.checkCancellation()
+                guard items.contains(where: { $0.id == item.id && $0.status == .downloading }) else { return }
+                markCompleted(id: item.id, relativePath: relative, finalBytes: size, verifiedDuration: duration)
+            } catch {
+                guard !Task.isCancelled, items.contains(where: { $0.id == item.id && $0.status == .downloading }) else { return }
+                try? FileManager.default.removeItem(at: url)
+                await handleFailure(id: item.id, error: error)
+            }
+        }
+    }
+
+    private func expectedDirectDuration(for item: DownloadItem) async -> Double? {
+        if let duration = item.expectedDuration { return duration }
+        guard let raw = item.referencePlaylist, let playlist = mediaURL(raw),
+              playlist.pathExtension.lowercased() == "m3u8",
+              let (contents, location) = try? await fetchTextWithFallback(url: playlist, item: item, stage: "длительность") else { return nil }
+        if !contents.contains("#EXT-X-STREAM-INF:") {
+            return try? OfflineMediaIntegrity.advertisedHLSDuration(contents, baseURL: location)
+        }
+        let variants = HLSOfflinePlaylist.parseMasterVariants(contents, baseURL: location)
+        guard let exact = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality),
+              let (media, mediaURL) = try? await fetchTextWithFallback(url: exact.url, item: item, stage: "длительность качества")
+        else { return nil }
+        return try? OfflineMediaIntegrity.advertisedHLSDuration(media, baseURL: mediaURL)
     }
 
     private func finishDirect(_ item: DownloadItem, response: URLResponse?, file: URL) throws {
