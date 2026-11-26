@@ -198,6 +198,7 @@ private struct LibraryScreen: View {
 
             NavigationStack {
                 settingsRoot
+                    .navigationDestination(for: SettingsRoute.self, destination: settingsDestination)
             }
             .uxTabSurface()
             .tabItem { uxTabLabel("Настройки", "gearshape") }
@@ -275,44 +276,66 @@ private struct LibraryScreen: View {
 
     // MARK: - Settings
 
+    private enum SettingsRoute: Hashable {
+        case preferences, playback, sources, catalogs, storage, appearance, network, privacy, diagnostics, about
+    }
+
     private var settingsRoot: some View {
         UXSettingsPage("Настройки", subtitle: "Персонализируйте просмотр") {
             UXSettingsSection("Просмотр") {
-                settingsLink("Предпочтения просмотра", "Качество, порядок источников", "square.3.layers.3d", UXColor.accent) { QualitySettingsView() }
+                settingsRoute(.preferences, "Предпочтения просмотра", "Качество, порядок источников", "square.3.layers.3d", UXColor.accent)
                 UXRule()
-                settingsLink("Воспроизведение", "Автоплей, жесты, прямые ссылки", "play.fill", .blue) { playbackSettingsView }
+                settingsRoute(.playback, "Воспроизведение", "Автоплей, жесты, прямые ссылки", "play.fill", .blue)
                 UXRule()
-                settingsLink("Источники", "Онлайн, торренты и медиасерверы", "film", .orange) { sourcesSettingsView }
+                settingsRoute(.sources, "Источники", "Онлайн, торренты и медиасерверы", "film", .orange)
                 UXRule()
-                settingsLink("Каталоги", "Метаданные и подборки", "square.3.layers.3d", UXColor.muted) { catalogsSettingsView }
+                settingsRoute(.catalogs, "Каталоги", "Метаданные и подборки", "square.3.layers.3d", UXColor.muted)
             }
             UXSettingsSection("Приложение") {
-                settingsLink("Загрузки и хранилище", "Загрузки, лимиты, очистка кеша", "internaldrive", .teal) {
-                    StorageSettingsView(onOpenDownloads: { selectedTab = 2; showDownloads = true })
-                }
+                settingsRoute(.storage, "Загрузки и хранилище", "Загрузки, лимиты, очистка кеша", "internaldrive", .teal)
                 UXRule()
-                settingsLink("Оформление", "Тема и акцент", "sun.max", .orange) { appearanceSettingsView }
+                settingsRoute(.appearance, "Оформление", "Тема и акцент", "sun.max", .orange)
                 UXRule()
-                settingsLink("Сеть", "DNS и диагностика", "globe", .teal) {
-                    NetworkSettingsView(session: Self.session)
-                }
+                settingsRoute(.network, "Сеть", "DNS и диагностика", "globe", .teal)
                 UXRule()
-                settingsLink("Конфиденциальность", "История поиска и просмотра", "bookmark", UXColor.muted) { privacySettingsView }
+                settingsRoute(.privacy, "Конфиденциальность", "История поиска и просмотра", "bookmark", UXColor.muted)
             }
             UXSettingsSection("Поддержка") {
-                settingsLink("Диагностика", "Расширенные сведения", "terminal", UXColor.muted) { debugSettingsView }
+                settingsRoute(.diagnostics, "Диагностика", "Расширенные сведения", "terminal", UXColor.muted)
                 UXRule()
-                settingsLink("О приложении", versionLabel, "info.circle", UXColor.muted) {
-                    UXSettingsPage("О приложении", subtitle: versionLabel) {
-                        UXSettingsSection("iLampa") {
-                            UXRowLabel(title: "Нативный плеер", subtitle: "KSPlayer · AVPlayer / FFmpeg", icon: "play.rectangle")
-                        }
-                    }
-                    .uxSubnavigation("О приложении", back: "Настройки")
-                }
+                settingsRoute(.about, "О приложении", versionLabel, "info.circle", UXColor.muted)
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    private func settingsRoute(_ route: SettingsRoute, _ title: String, _ subtitle: String,
+                               _ icon: String, _ color: Color) -> some View {
+        NavigationLink(value: route) {
+            UXRowLabel(title: title, subtitle: subtitle, icon: icon, iconColor: color, chevron: true)
+        }.buttonStyle(.plain)
+    }
+
+    // Keep unopened settings out of the root view's layout and generic view tree.
+    private func settingsDestination(_ route: SettingsRoute) -> AnyView {
+        switch route {
+        case .preferences: return AnyView(QualitySettingsView())
+        case .playback: return AnyView(playbackSettingsView)
+        case .sources: return AnyView(sourcesSettingsView)
+        case .catalogs: return AnyView(catalogsSettingsView)
+        case .storage:
+            return AnyView(StorageSettingsView(onOpenDownloads: { selectedTab = 2; showDownloads = true }))
+        case .appearance: return AnyView(appearanceSettingsView)
+        case .network: return AnyView(NetworkSettingsView(session: Self.session))
+        case .privacy: return AnyView(privacySettingsView)
+        case .diagnostics: return AnyView(debugSettingsView)
+        case .about:
+            return AnyView(UXSettingsPage("О приложении", subtitle: versionLabel) {
+                UXSettingsSection("iLampa") {
+                    UXRowLabel(title: "Нативный плеер", subtitle: "KSPlayer · AVPlayer / FFmpeg", icon: "play.rectangle")
+                }
+            }.uxSubnavigation("О приложении", back: "Настройки"))
+        }
     }
 
     private var versionLabel: String {
