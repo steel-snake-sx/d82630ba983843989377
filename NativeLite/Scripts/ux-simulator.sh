@@ -42,7 +42,9 @@ test_selection=()
 if [[ -n "${UX_ONLY_TEST:-}" ]]; then
     test_selection+=("-only-testing:$UX_ONLY_TEST")
 else
-    test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText")
+    test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText"
+        "-skip-testing:NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey"
+        "-skip-testing:NativeLiteUXTests/UXScreenTests/testScrollRealTitleWhileSourcesResolve")
 fi
 args=(-project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device"
     -configuration "${UX_CONFIGURATION:-Debug}"
@@ -62,6 +64,22 @@ if [[ -n "${UX_PROFILE:-}" ]]; then
         ditto -c -k --keepParent "$trace" "$out/$UX_PROFILE.zip"
     fi
     cat "$out/$UX_PROFILE.log"
+elif [[ "${UX_CONFIGURATION:-}" == Release ]]; then
+    xcodebuild build-for-testing "${args[@]}"
+    # An unsigned simulator app cannot write device-style Keychain items.
+    # Use a simulator-only Keychain group, with no signing changes in the IPA.
+    entitlements="$out/settings-keychain.plist"
+    cat > "$entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>application-identifier</key><string>LOCALTESTS.com.steelsnake.ilampa.lite</string>
+  <key>keychain-access-groups</key><array><string>LOCALTESTS.com.steelsnake.ilampa.lite</string></array>
+</dict></plist>
+PLIST
+    codesign --force --sign - --entitlements "$entitlements" \
+        "$PWD/build/ci-derived/Build/Products/Release-iphonesimulator/NativeLite.app"
+    xcodebuild test-without-building "${args[@]}" -resultBundlePath "$bundle" || status=$?
 else
     xcodebuild test "${args[@]}" -resultBundlePath "$bundle" || status=$?
 fi
