@@ -83,7 +83,7 @@ final class UXScreenTests: XCTestCase {
         capture("11-appearance-light")
     }
 
-    func testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey() {
+    func testSettingsSurviveRelaunchWithSavedPreferences() {
         let app = XCUIApplication()
         tabAfterLaunch(in: app)
         let settings = app.staticTexts["Персонализируйте просмотр"]
@@ -97,6 +97,26 @@ final class UXScreenTests: XCTestCase {
         XCTAssertEqual(rotation.value as? String, "0")
         app.buttons["ux-navigation-back"].tap()
 
+        app.terminate()
+        tabAfterLaunch(in: app)
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        tab("Моё", in: app)
+        tab("Настройки", in: app)
+        XCTAssertTrue(settings.exists)
+        app.staticTexts["Оформление"].tap()
+        XCTAssertTrue(rotation.waitForExistence(timeout: 6))
+        XCTAssertEqual(rotation.value as? String, "0")
+        app.buttons["ux-navigation-back"].tap()
+        let network = app.staticTexts["Сеть"].firstMatch
+        if !network.isHittable { app.swipeUp() }
+        network.tap()
+        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Сеть")
+        capture("23-settings-after-relaunch")
+    }
+
+    func testSettingsSurviveRelaunchWithSavedAPIKey() {
+        let app = XCUIApplication()
+        tabAfterLaunch(in: app)
         app.staticTexts["Каталоги"].tap()
         let key = app.secureTextFields["Read Access Token"]
         if !key.isHittable { app.swipeUp() }
@@ -111,18 +131,10 @@ final class UXScreenTests: XCTestCase {
 
         app.terminate()
         tabAfterLaunch(in: app)
-        XCTAssertTrue(settings.waitForExistence(timeout: 8))
-        tab("Моё", in: app)
-        tab("Настройки", in: app)
-        XCTAssertTrue(settings.exists)
-        app.staticTexts["Оформление"].tap()
-        XCTAssertTrue(rotation.waitForExistence(timeout: 6))
-        XCTAssertEqual(rotation.value as? String, "0")
-        app.buttons["ux-navigation-back"].tap()
         app.staticTexts["Каталоги"].tap()
         if !remove.isHittable { app.swipeUp() }
         XCTAssertTrue(remove.isHittable)
-        capture("23-settings-saved-credentials")
+        capture("26-settings-saved-credentials")
     }
 
     private func tabAfterLaunch(in app: XCUIApplication) {

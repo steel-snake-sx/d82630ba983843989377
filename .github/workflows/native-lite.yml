@@ -103,7 +103,15 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-alpha-') }}
         env:
           UX_CONFIGURATION: Release
-          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey
+          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferences
+        run: bash Scripts/ux-simulator.sh
+      - name: Check saved API key using Xcode simulator signing
+        if: startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-keychain-')
+        env:
+          UX_CONFIGURATION: Release
+          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedAPIKey
+          UX_KEYCHAIN_TEST: '1'
+          UX_RUN_DIRECTORY: keychain
         run: bash Scripts/ux-simulator.sh
       - name: Check autoplay on real episode media
         id: alpha_autoplay

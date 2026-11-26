@@ -43,14 +43,19 @@ if [[ -n "${UX_ONLY_TEST:-}" ]]; then
     test_selection+=("-only-testing:$UX_ONLY_TEST")
 else
     test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText"
-        "-skip-testing:NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey"
+        "-skip-testing:NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferences"
+        "-skip-testing:NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedAPIKey"
         "-skip-testing:NativeLiteUXTests/UXScreenTests/testScrollRealTitleWhileSourcesResolve"
         "-skip-testing:NativeLiteUXTests/UXScreenTests/testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed")
+fi
+signing_args=(CODE_SIGNING_ALLOWED=NO)
+if [[ "${UX_KEYCHAIN_TEST:-0}" == 1 ]]; then
+    signing_args=(CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual)
 fi
 args=(-project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device"
     -configuration "${UX_CONFIGURATION:-Debug}"
     -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
-    ${test_selection[@]+"${test_selection[@]}"} CODE_SIGNING_ALLOWED=NO)
+    ${test_selection[@]+"${test_selection[@]}"} "${signing_args[@]}")
 if [[ -n "${UX_PROFILE:-}" ]]; then
     xcodebuild build-for-testing "${args[@]}"
     trace="$out/$UX_PROFILE.trace"
@@ -81,22 +86,6 @@ PY
         ditto -c -k --keepParent "$trace" "$out/$UX_PROFILE.zip"
     fi
     cat "$out/$UX_PROFILE.log"
-elif [[ "${UX_CONFIGURATION:-}" == Release ]]; then
-    xcodebuild build-for-testing "${args[@]}"
-    # An unsigned simulator app cannot write device-style Keychain items.
-    # Use a simulator-only Keychain group, with no signing changes in the IPA.
-    entitlements="$out/settings-keychain.plist"
-    cat > "$entitlements" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>application-identifier</key><string>LOCALTESTS.com.steelsnake.ilampa.lite</string>
-  <key>keychain-access-groups</key><array><string>LOCALTESTS.com.steelsnake.ilampa.lite</string></array>
-</dict></plist>
-PLIST
-    codesign --force --sign - --entitlements "$entitlements" \
-        "$PWD/build/ci-derived/Build/Products/Release-iphonesimulator/NativeLite.app"
-    xcodebuild test-without-building "${args[@]}" -resultBundlePath "$bundle" || status=$?
 else
     xcodebuild test "${args[@]}" -resultBundlePath "$bundle" || status=$?
 fi
