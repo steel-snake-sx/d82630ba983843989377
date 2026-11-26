@@ -630,7 +630,7 @@ struct YouTubePlayerView: View {
                 }
             }
 
-            ForEach(activeSubtitles) { sub in
+            ForEach(activeSubtitles, id: \.self) { sub in
                 Button {
                     coordinator.subtitleModel.selectedSubtitleInfo = nil
                     selectedExternalSub = sub
