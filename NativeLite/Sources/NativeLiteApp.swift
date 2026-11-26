@@ -110,7 +110,8 @@ private struct LibraryScreen: View {
             filmixEnabled: filmixEnabled,
             filmixToken: filmixToken,
             anixartKodikEnabled: anixartKodikEnabled,
-            aniLibriaEnabled: aniLibriaEnabled
+            aniLibriaEnabled: aniLibriaEnabled,
+            kodikToken: kodikToken
         )
     }
 
@@ -156,7 +157,8 @@ private struct LibraryScreen: View {
                     artwork: artwork(for:),
                     removeSaved: removeSaved,
                     removeHistory: removeHistory,
-                    clearHistory: { historyData = Data() }
+                    clearHistory: { historyData = Data() },
+                    playOffline: playOfflineDownload
                 ) { item, episode in
                     detail(item, episode: episode)
                 }
@@ -248,6 +250,13 @@ private struct LibraryScreen: View {
                     settingsRow(icon: "play.fill", color: .blue,
                                 title: "Воспроизведение", subtitle: "Прямая ссылка и .torrent файлы")
                 }
+
+                NavigationLink {
+                    QualitySettingsView()
+                } label: {
+                    settingsRow(icon: "sparkles.tv", color: .purple,
+                                title: "Отображаемое качество", subtitle: "Фильтр разрешений и дедупликация")
+                }
             }
 
             Section("ПРИЛОЖЕНИЕ") {
@@ -256,6 +265,13 @@ private struct LibraryScreen: View {
                 } label: {
                     settingsRow(icon: "film.stack", color: .secondary,
                                 title: "Каталоги", subtitle: "TMDB, Shikimori, AniLibria, Cinemeta")
+                }
+
+                NavigationLink {
+                    StorageSettingsView()
+                } label: {
+                    settingsRow(icon: "internaldrive", color: .teal,
+                                title: "Хранилище", subtitle: "Загрузки, лимиты, очистка кеша")
                 }
 
                 Picker("Оформление", selection: $appearance) {
@@ -829,6 +845,34 @@ private struct LibraryScreen: View {
             DebugDiagnosticsStore.log(name, "Catalog batch error: \(message)")
             return CatalogBatch(rank: rank, items: [], failure: "\(name): \(message)")
         }
+    }
+
+    private func playOfflineDownload(_ download: DownloadItem) {
+        guard let fileURL = download.localPlaybackURL else {
+            error = "Локальный файл загрузки не найден."
+            return
+        }
+        let libItem = download.toLibraryItem()
+        let epID = download.episode.map { "offline-\(download.season ?? 1)-\($0)" }
+        let context = WatchContext(
+            item: libItem,
+            episodeID: epID,
+            episodeLabel: download.episodeDisplayLabel,
+            declaredQuality: download.quality
+        )
+        let record = matchingHistory(for: libItem, episodeID: epID)
+        let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
+        playback = PlayerLaunchItem(
+            url: fileURL,
+            title: download.title,
+            subtitle: download.episodeDisplayLabel ?? download.metadataSummary,
+            position: position,
+            context: context,
+            subtitles: download.subtitles,
+            alternatives: [],
+            currentVoice: download.voice,
+            currentQuality: download.quality
+        )
     }
 
     private func play(_ link: MediaLink, _ context: WatchContext?, _ alternatives: [MediaLink] = []) {

@@ -31,6 +31,25 @@ final class TorrentScratchSpace: @unchecked Sendable {
         try? FileManager.default.removeItem(at: scratch)
     }
 
+    /// Removes all inactive torrent scratch folders immediately (used by Storage Manager).
+    func clearIdleCaches(in caches: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        let manager = FileManager.default
+        let root = caches.appendingPathComponent("NativeLiteTorrent", isDirectory: true)
+        for directory in [root, caches] {
+            guard let children = try? manager.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for entry in children where entry.lastPathComponent.hasPrefix("Torrent-") {
+                guard !active.contains(entry.standardizedFileURL.path) else { continue }
+                try? manager.removeItem(at: entry)
+            }
+        }
+    }
+
     private func sweep(_ root: URL, now: Date) {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]

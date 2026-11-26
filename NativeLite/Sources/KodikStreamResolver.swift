@@ -60,6 +60,7 @@ enum KodikStreamResolver {
             req.httpBody = bodyData
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             req.setValue(embedURL.absoluteString, forHTTPHeaderField: "Referer")
+            req.setValue("https://\(host)", forHTTPHeaderField: "Origin")
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
             guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 512 * 1024),
@@ -81,6 +82,7 @@ enum KodikStreamResolver {
             }
             if !resolved.isEmpty { return resolved }
         }
+        DebugDiagnosticsStore.log("Kodik", "ftor returned no links for \(embedURL.absoluteString)")
         return []
     }
 
@@ -127,9 +129,11 @@ struct AnixartSource {
         "AniMedia", "АниМедиа", "AniStar", "АниСтар", "Amazing Dubbing", "2x2"
     ]
 
-    func search(queries: [String]) async -> Release? {
-        for raw in queries {
-            let clean = raw.replacingOccurrences(of: "-", with: " ")
+    func search(queries: [String], season: Int? = nil, kind: MediaKind? = nil) async -> Release? {
+        for raw in queries.prefix(4) {
+            let clean = raw
+                .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)"#, with: " ", options: .regularExpression)
+                .replacingOccurrences(of: "-", with: " ")
                 .replacingOccurrences(of: "_", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
@@ -145,16 +149,45 @@ struct AnixartSource {
                   let decoded = try? JSONDecoder().decode(Response.self, from: data),
                   let releases = decoded.content, !releases.isEmpty else { continue }
 
-            if let series = releases.first(where: {
-                ($0.episodes_total ?? 0) > 3 &&
-                $0.title_ru?.contains("Фильм") != true &&
-                $0.title_ru?.contains("Рекап") != true
-            }) {
-                return series
+            if let picked = Self.pickBestRelease(from: releases, queries: queries, season: season, kind: kind) {
+                DebugDiagnosticsStore.log("Anixart", "matched '\(picked.title_ru ?? picked.title_original ?? "\(picked.id)")' (id=\(picked.id), season=\(season ?? 1))")
+                return picked
             }
-            return releases[0]
         }
         return nil
+    }
+
+    static func pickBestRelease(from releases: [Release], queries: [String], season: Int?, kind: MediaKind?) -> Release? {
+        let targetSeason = season ?? 1
+        var best: (score: Double, release: Release)?
+        for r in releases {
+            let names = [r.title_ru, r.title_original].compactMap { $0 }
+            let titleScore = names.map { TitleMatching.similarityScore(candidate: $0, queries: queries) }.max() ?? 0
+            guard titleScore >= 0.65 else { continue }
+
+            var score = titleScore * 10
+            let titleRu = r.title_ru ?? ""
+            let isRecapOrExtra = titleRu.localizedCaseInsensitiveContains("Рекап")
+                || titleRu.localizedCaseInsensitiveContains("Магия")
+                || titleRu.localizedCaseInsensitiveContains("Спешл")
+            if isRecapOrExtra { score -= 5 }
+            if kind != .movie && titleRu.localizedCaseInsensitiveContains("Фильм") { score -= 4 }
+            if (r.episodes_total ?? 0) > 3 && kind != .movie { score += 2.5 }
+
+            let detectedSeason = names.compactMap(TitleMatching.extractedSeason).first
+            if targetSeason > 1 {
+                if detectedSeason == targetSeason { score += 5 }
+                else if detectedSeason == nil || detectedSeason == 1 { score -= 2.5 }
+            } else {
+                if detectedSeason == nil || detectedSeason == 1 { score += 2 }
+                else { score -= 3.5 }
+            }
+
+            if best == nil || score > best!.score {
+                best = (score, r)
+            }
+        }
+        return best?.release
     }
 
     func resolveStreams(releaseID: Int, episode: Int) async -> [MediaLink] {
@@ -164,8 +197,10 @@ struct AnixartSource {
               let types = try? JSONDecoder().decode(TypesResp.self, from: typesData).types else { return [] }
 
         let dubbers = types
-            .filter { !$0.name.localizedCaseInsensitiveContains("Субтитры") }
             .sorted { a, b in
+                let aSub = a.name.localizedCaseInsensitiveContains("Субтитры")
+                let bSub = b.name.localizedCaseInsensitiveContains("Субтитры")
+                if aSub != bSub { return !aSub }
                 let ia = Self.priorityDubbers.firstIndex { a.name.localizedCaseInsensitiveContains($0) }
                 let ib = Self.priorityDubbers.firstIndex { b.name.localizedCaseInsensitiveContains($0) }
                 switch (ia, ib) {
@@ -175,7 +210,7 @@ struct AnixartSource {
                 case (nil, nil): return false
                 }
             }
-            .prefix(5)
+            .prefix(6)
 
         return await withTaskGroup(of: [MediaLink].self) { group in
             for dubber in dubbers {
@@ -195,8 +230,9 @@ struct AnixartSource {
 
         guard let srcURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)"),
               let srcData = try? await boundedHTTPSData(session: session, url: srcURL),
-              let firstSrc = try? JSONDecoder().decode(SourcesResp.self, from: srcData).sources?.first,
-              let epsURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)/\(firstSrc.id)"),
+              let sources = try? JSONDecoder().decode(SourcesResp.self, from: srcData).sources,
+              let kodikSrc = sources.first(where: { $0.name.localizedCaseInsensitiveContains("kodik") }) ?? sources.first,
+              let epsURL = URL(string: "https://api.anixart.tv/episode/\(releaseID)/\(dubber.id)/\(kodikSrc.id)"),
               let epsData = try? await boundedHTTPSData(session: session, url: epsURL),
               let episodes = try? JSONDecoder().decode(EpisodesResp.self, from: epsData).episodes,
               !episodes.isEmpty else { return [] }

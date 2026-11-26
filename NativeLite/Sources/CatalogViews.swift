@@ -338,13 +338,16 @@ struct LiteMyLibraryScreen<Detail: View>: View {
     let removeSaved: (IndexSet) -> Void
     let removeHistory: (IndexSet) -> Void
     let clearHistory: () -> Void
+    let playOffline: (DownloadItem) -> Void
     let detail: (LibraryItem, String?) -> Detail
 
+    @ObservedObject private var downloads = DownloadManager.shared
     @State private var showClearAlert = false
 
     init(saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
          removeSaved: @escaping (IndexSet) -> Void, removeHistory: @escaping (IndexSet) -> Void,
          clearHistory: @escaping () -> Void = {},
+         playOffline: @escaping (DownloadItem) -> Void = { _ in },
          @ViewBuilder detail: @escaping (LibraryItem, String?) -> Detail) {
         self.saved = saved
         self.history = history
@@ -352,11 +355,33 @@ struct LiteMyLibraryScreen<Detail: View>: View {
         self.removeSaved = removeSaved
         self.removeHistory = removeHistory
         self.clearHistory = clearHistory
+        self.playOffline = playOffline
         self.detail = detail
     }
 
     var body: some View {
         List {
+            Section {
+                NavigationLink {
+                    DownloadsView(playOffline: playOffline)
+                } label: {
+                    HStack {
+                        Label("Загрузки", systemImage: "arrow.down.circle.fill")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if downloads.activeCount > 0 {
+                            Text("\(downloads.activeCount) акт.")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.blue)
+                        } else if downloads.completedCount > 0 {
+                            Text("\(downloads.completedCount)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
             let resumable = history.filter(\.canResume)
             if !resumable.isEmpty {
                 Section {

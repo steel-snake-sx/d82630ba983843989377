@@ -21,6 +21,7 @@ struct MediaDetailScreen: View {
     private typealias Track = EpisodeNavigation.Track
     private typealias Season = EpisodeNavigation.Season
 
+    @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
     @State private var metadata: StremioMetadata?
     @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
@@ -33,6 +34,8 @@ struct MediaDetailScreen: View {
     @State private var continuation: Continuation?
     @State private var unavailableContinuation: Episode.ID?
     @State private var showingHistoryChoice = true
+    @State private var downloadTarget: DownloadVariantSelection?
+    @State private var downloadNotice: String?
 
     private enum VariantSource: Hashable {
         case catalog
@@ -97,8 +100,8 @@ struct MediaDetailScreen: View {
             stremioID != nil || personalID != nil || publicMedia || catalog
                 || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled
                 || onlineConfig.hdRezkaEnabled || onlineConfig.filmixEnabled
-                || (onlineConfig.anixartKodikEnabled && episodeID != nil)
-                || imdbID != nil
+                || onlineConfig.anixartKodikEnabled || onlineConfig.aniLibriaEnabled
+                || !onlineConfig.kodikToken.isEmpty || imdbID != nil
         }
     }
 
@@ -164,6 +167,27 @@ struct MediaDetailScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadDetails() }
         .task(id: request) { await refresh(request) }
+        .sheet(item: $downloadTarget) { target in
+            BatchDownloadSheet(
+                item: item,
+                posterURL: metadata?.poster ?? item.poster,
+                selection: target,
+                imdbID: resolvedIMDbID,
+                onlineConfig: onlineConfig,
+                session: session,
+                onCompleteNotice: { message in
+                    downloadNotice = message
+                }
+            )
+        }
+        .alert("Загрузки", isPresented: Binding(
+            get: { downloadNotice != nil },
+            set: { if !$0 { downloadNotice = nil } }
+        )) {
+            Button("OK") { downloadNotice = nil }
+        } message: {
+            Text(downloadNotice ?? "")
+        }
     }
 
     @ViewBuilder private var episodeSelector: some View {
@@ -332,7 +356,17 @@ struct MediaDetailScreen: View {
             ? episode.map { entry in entry.links.map { Variant(source: .track(entry.id.track), link: $0) } } ?? []
             : catalogVariants + movieVariants
         var seen = Set<Variant>()
-        let variants = (local + (current?.variants ?? [])).filter { seen.insert($0).inserted }
+        let allVariants = (local + (current?.variants ?? [])).filter { seen.insert($0).inserted }
+        let qualitySettings = (try? JSONDecoder().decode(DisplayQualitySettings.self, from: qualityFilterData))
+            ?? DisplayQualitySettings.load()
+        let variants = DisplayQualityFilter.apply(
+            allVariants,
+            settings: qualitySettings,
+            source: { $0.source.label },
+            voice: { $0.voice },
+            quality: { $0.quality },
+            url: { $0.link.url }
+        )
         let sources = unique(variants.map(\.source))
         let duplicateLabels = Dictionary(grouping: sources, by: \.label)
         let sourceLabels = Dictionary(uniqueKeysWithValues: sources.enumerated().map { index, source in
@@ -353,9 +387,9 @@ struct MediaDetailScreen: View {
                     .id("episode-continuation-options")
             }
             if !busy, let savedChoice {
-                if let match = savedChoice.uniqueMatch(in: variants, identifiedBy: { $0.preference }) {
+                if let match = savedChoice.uniqueMatch(in: allVariants, identifiedBy: { $0.preference }) {
                     Button {
-                        playSelected(match, for: episode, among: variants)
+                        playSelected(match, for: episode, among: allVariants)
                     } label: {
                         Label("Открыть сохранённый вариант", systemImage: "play.circle")
                     }
@@ -375,15 +409,54 @@ struct MediaDetailScreen: View {
                 Button("Сбросить фильтры") { filters = Filters() }
             }
             ForEach(visible) { variant in
-                StreamRow(link: variant.link, sourceLabel: sourceLabels[variant.source] ?? variant.source.label,
-                          session: session) { _ in
-                    playSelected(variant, for: episode, among: variants)
+                let label = sourceLabels[variant.source] ?? variant.source.label
+                let isDownloadable = isStreamDownloadable(variant.link)
+                StreamRow(
+                    link: variant.link,
+                    sourceLabel: label,
+                    session: session,
+                    onDownload: isDownloadable ? {
+                        prepareDownload(variant: variant, sourceLabel: label, episode: episode)
+                    } : nil
+                ) { _ in
+                    playSelected(variant, for: episode, among: allVariants)
                 }
             }
             ForEach(Array((detailWarnings + (current?.warnings ?? [])).enumerated()), id: \.offset) { entry in
                 Text(entry.element).font(.footnote).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func isStreamDownloadable(_ link: MediaLink) -> Bool {
+        guard link.opensExternally != true else { return false }
+        guard case .stream? = try? PlaybackLocation(link.url) else { return false }
+        return true
+    }
+
+    private func prepareDownload(variant: Variant, sourceLabel: String, episode: Episode?) {
+        let seasonEpisodes: [Episode] = {
+            guard let track = selection.track else { return [] }
+            let seasons = navigation.seasons(for: track)
+            if let s = seasons.first(where: { $0.id == selection.season }) {
+                return s.episodes
+            }
+            return seasons.first?.episodes ?? []
+        }()
+        let voiceLabel = variant.voice ?? variant.link.title
+        let qualityLabel = variant.quality ?? "Авто"
+        let epNum = episode.flatMap { $0.number.flatMap(Int.init) }
+        let sNum = episode.flatMap { $0.season.flatMap(Int.init) } ?? selection.season?.number
+        downloadTarget = DownloadVariantSelection(
+            sourceName: sourceLabel,
+            voice: voiceLabel,
+            quality: qualityLabel,
+            link: variant.link,
+            seasonNumber: sNum,
+            currentEpisodeNumber: epNum,
+            episodeTitle: episode?.title,
+            seasonEpisodes: seasonEpisodes
+        )
     }
 
     private var catalogVariants: [Variant] {
@@ -439,9 +512,26 @@ struct MediaDetailScreen: View {
                                 variant: preference, declaredQuality: variant.quality)
         }
         let neighbors = navigation.neighbors(of: episode.id)
+        let choices: [PlayerEpisodeChoice] = {
+            guard let track = selection.track,
+                  let season = navigation.seasons(for: track).first(where: { $0.id == selection.season })
+                    ?? navigation.seasons(for: track).first else {
+                return []
+            }
+            return season.episodes.compactMap { ep in
+                guard let action = step(to: ep.id, from: episode.id, preference: preference) else { return nil }
+                return PlayerEpisodeChoice(
+                    id: ep.id.historyID,
+                    label: ep.label,
+                    isCurrent: ep.id == episode.id,
+                    select: action
+                )
+            }
+        }()
         return WatchContext(item: item, episodeID: episode.id.historyID, episodeLabel: episode.historyLabel,
                             previousEpisode: step(to: neighbors.previous, from: episode.id, preference: preference),
                             nextEpisode: step(to: neighbors.next, from: episode.id, preference: preference),
+                            episodeChoices: choices,
                             variant: preference, declaredQuality: variant.quality)
     }
 
@@ -719,42 +809,57 @@ private struct StreamRow: View {
     let link: MediaLink
     let sourceLabel: String
     let session: URLSession
+    var onDownload: (() -> Void)? = nil
     let play: (MediaLink) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if link.opensExternally == true {
-                if let url = httpsURL(link.url) {
-                    Link("\(link.title) ↗", destination: url)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                if link.opensExternally == true {
+                    if let url = httpsURL(link.url) {
+                        Link("\(link.title) ↗", destination: url)
+                    } else {
+                        Text("Ссылка недоступна").foregroundStyle(.secondary)
+                    }
+                } else if case .torrent? = try? PlaybackLocation(link.url) {
+                    #if NATIVE_TORRENT
+                    Button { play(link) } label: {
+                        Label(displayTitle, systemImage: "arrow.down.circle")
+                    }
+                    .accessibilityLabel(playbackLabel)
+                    #else
+                    Text(displayTitle).foregroundStyle(.secondary)
+                    #endif
                 } else {
-                    Text("Ссылка недоступна").foregroundStyle(.secondary)
+                    Button { play(link) } label: {
+                        Label(displayTitle, systemImage: "play.fill")
+                    }
+                    .accessibilityLabel(playbackLabel)
                 }
-            } else if case .torrent? = try? PlaybackLocation(link.url) {
-                #if NATIVE_TORRENT
-                Button { play(link) } label: {
-                    Label(displayTitle, systemImage: "arrow.down.circle")
+                HStack(spacing: 8) {
+                    Text(sourceLabel)
+                    if let quality = StreamQuality.declaredLabel(for: link) {
+                        Text("• \(quality)")
+                    }
+                    if !link.nativeSubtitles.isEmpty {
+                        Label("\(link.nativeSubtitles.count)", systemImage: "captions.bubble")
+                    }
                 }
-                .accessibilityLabel(playbackLabel)
-                #else
-                Text(displayTitle).foregroundStyle(.secondary)
-                #endif
-            } else {
-                Button { play(link) } label: {
-                    Label(displayTitle, systemImage: "play.fill")
-                }
-                .accessibilityLabel(playbackLabel)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            HStack(spacing: 8) {
-                Text(sourceLabel)
-                if let quality = StreamQuality.declaredLabel(for: link) {
-                    Text("• \(quality)")
+            Spacer()
+            if let onDownload {
+                Button {
+                    onDownload()
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
                 }
-                if !link.nativeSubtitles.isEmpty {
-                    Label("\(link.nativeSubtitles.count)", systemImage: "captions.bubble")
-                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Скачать \(displayTitle)")
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
         }
     }
 

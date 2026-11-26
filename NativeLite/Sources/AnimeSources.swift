@@ -136,6 +136,18 @@ struct AniLibriaSource {
     let session: URLSession
     private static let root = "https://anilibria.top"
 
+    struct SearchRelease: Decodable, Sendable {
+        struct Name: Decodable, Sendable { let main: String?; let english: String? }
+        struct Kind: Decodable, Sendable { let value: String? }
+        let id: Int
+        let year: Int?
+        let name: Name
+        let type: Kind?
+        let episodes_total: Int?
+        let is_blocked_by_geo: Bool?
+        let is_blocked_by_copyrights: Bool?
+    }
+
     func load(query: String) async throws -> [LibraryItem] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = text.isEmpty ? "anime/releases/latest" : "app/search/releases"
@@ -144,6 +156,76 @@ struct AniLibriaSource {
             : [.init(name: "query", value: String(text.prefix(120)))]
         parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return try Self.decodeCatalog(await boundedHTTPSData(session: session, url: parts.url!))
+    }
+
+    func searchReleases(query: String) async -> [SearchRelease] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+        var parts = URLComponents(string: "\(Self.root)/api/v1/app/search/releases")!
+        parts.queryItems = [.init(name: "query", value: String(text.prefix(120)))]
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = parts.url,
+              let data = try? await boundedHTTPSData(session: session, url: url),
+              let releases = try? JSONDecoder().decode([SearchRelease].self, from: data) else {
+            return []
+        }
+        return releases.filter { $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true }
+    }
+
+    func findBestRelease(queries: [String], year: Int?, season: Int?, kind: MediaKind?) async -> SearchRelease? {
+        for raw in queries.prefix(4) {
+            let candidates = await searchReleases(query: raw)
+            guard !candidates.isEmpty else { continue }
+            if let best = Self.pickBestRelease(from: candidates, queries: queries, year: year, season: season, kind: kind) {
+                return best
+            }
+        }
+        return nil
+    }
+
+    static func pickBestRelease(from releases: [SearchRelease], queries: [String], year: Int?,
+                                season: Int?, kind: MediaKind?) -> SearchRelease? {
+        let targetSeason = season ?? 1
+        var best: (score: Double, release: SearchRelease)?
+        for r in releases {
+            let names = [r.name.main, r.name.english].compactMap { $0 }
+            let titleScore = names.map { TitleMatching.similarityScore(candidate: $0, queries: queries) }.max() ?? 0
+            // Require substantial word overlap so "Чёрный призыватель" never matches "Чёрный клевер".
+            guard titleScore >= 0.72 else { continue }
+
+            var score = titleScore * 10
+            let releaseKind = animeKind(r.type?.value)
+            if kind == .movie {
+                if releaseKind == .movie { score += 3 }
+            } else if releaseKind == .series {
+                score += 3
+            } else if releaseKind == .special {
+                score -= 2
+            }
+
+            let titleSeason = names.compactMap(TitleMatching.extractedSeason).first
+            if targetSeason > 1 {
+                if titleSeason == targetSeason {
+                    score += 5
+                } else if titleSeason == nil || titleSeason == 1 {
+                    score -= 3
+                }
+            } else {
+                if titleSeason == nil || titleSeason == 1 {
+                    score += 2
+                } else {
+                    score -= 4
+                }
+            }
+
+            if targetSeason == 1, let year, let ry = r.year, abs(year - ry) <= 1 {
+                score += 1.5
+            }
+            if best == nil || score > best!.score {
+                best = (score, r)
+            }
+        }
+        return best?.release
     }
 
     func episodes(for release: Int) async throws -> [Episode] {

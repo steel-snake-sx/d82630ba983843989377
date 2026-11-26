@@ -61,6 +61,7 @@ struct YouTubePlayerView: View {
     @State private var selectedExternalSub: ExternalSubtitle?
     @State private var externalSubText: String?
     @State private var showSettingsSheet = false
+    @State private var showEpisodesSheet = false
 
     private enum SeekDirection {
         case backward, forward
@@ -92,8 +93,9 @@ struct YouTubePlayerView: View {
 
         let ext = url.pathExtension.lowercased()
         let isLocalTorrent = url.host == "127.0.0.1" || url.host == "localhost"
+        let isLocalHLS = url.isFileURL && ext == "m3u8"
         let nativeAppleContainers: Set<String> = ["m3u8", "mp4", "m4v", "mov"]
-        if !isLocalTorrent && nativeAppleContainers.contains(ext) {
+        if !isLocalTorrent && !isLocalHLS && nativeAppleContainers.contains(ext) {
             KSOptions.firstPlayerType = KSAVPlayer.self
             KSOptions.secondPlayerType = KSMEPlayer.self
         } else {
@@ -251,6 +253,9 @@ struct YouTubePlayerView: View {
         .sheet(isPresented: $showSettingsSheet) {
             settingsSheet
         }
+        .sheet(isPresented: $showEpisodesSheet) {
+            episodesSheet
+        }
     }
 
     // MARK: - Controls Overlay
@@ -303,6 +308,17 @@ struct YouTubePlayerView: View {
                         .font(.system(size: 16, weight: .medium))
                         .frame(width: 38, height: 38)
                         .background(.black.opacity(0.45), in: Circle())
+                }
+
+                if let choices = item.context?.episodeChoices, choices.count > 1 {
+                    Button {
+                        showEpisodesSheet = true
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 16, weight: .medium))
+                            .frame(width: 38, height: 38)
+                            .background(.black.opacity(0.45), in: Circle())
+                    }
                 }
 
                 Button {
@@ -527,6 +543,36 @@ struct YouTubePlayerView: View {
             let v = alt.voice ?? alt.title
             return seen.insert(v).inserted
         }
+    }
+
+    private var episodesSheet: some View {
+        let choices = item.context?.episodeChoices ?? []
+        return NavigationStack {
+            List(choices) { choice in
+                Button {
+                    showEpisodesSheet = false
+                    if !choice.isCurrent {
+                        switchToEpisode(choice.select)
+                    }
+                } label: {
+                    HStack {
+                        Text(choice.label).foregroundStyle(.primary)
+                        Spacer()
+                        if choice.isCurrent {
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Серии")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Готово") { showEpisodesSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 
     private var settingsSheet: some View {
