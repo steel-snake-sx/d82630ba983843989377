@@ -3,6 +3,8 @@ import XCTest
 @testable import NativeLite
 
 final class UXLibraryTests: XCTestCase {
+    private typealias LibraryItem = NativeLite.LibraryItem
+
     func testLegacySearchHistoryMigratesWithoutResettingPrivacyOrOtherData() throws {
         let suite = "ux-library-tests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

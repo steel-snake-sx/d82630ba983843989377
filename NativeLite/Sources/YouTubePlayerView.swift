@@ -81,6 +81,26 @@ struct YouTubePlayerView: View {
     }
 
     var body: some View {
+        playerEvents
+            .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
+            .sheet(item: $sheet) { panel in
+                panelView(panel).presentationCompactAdaptation(.none)
+            }
+            .alert("Не удалось открыть выбранный поток", isPresented: switchFailed) {
+                Button("Вернуться к прежнему", role: .cancel) { playback.continueCurrent() }
+            } message: {
+                Text("Исходный поток остался доступен.")
+            }
+    }
+
+    private var switchFailed: Binding<Bool> {
+        Binding(
+            get: { playback.failure == .selection },
+            set: { if !$0 { playback.continueCurrent() } }
+        )
+    }
+
+    private var playerCanvas: some View {
         GeometryReader { geometry in
             let turns = rotation.quarterTurns
             let swapsAxes = abs(turns) % 2 == 1
@@ -100,74 +120,74 @@ struct YouTubePlayerView: View {
             .rotationEffect(.degrees(Double(turns) * 90))
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .background(.black.ignoresSafeArea())
+        .background(Color.black.ignoresSafeArea())
         .background(PlayerSceneProbe { rotation.attach(to: $0) }.allowsHitTesting(false))
         .statusBarHidden(true)
         .persistentSystemOverlays(rotation.direction.isLandscape ? .hidden : .visible)
-        .onAppear {
-            rotation.start()
-            let reportVariantProgress = self.reportVariantProgress
-            let reportProgress = self.reportProgress
-            playback.onProgress = { [weak playback] time, duration in
-                if let reportVariantProgress { reportVariantProgress(time, duration, playback?.continuityPreference) }
-                else { reportProgress(time, duration) }
+    }
+
+    private var playbackLifecycle: some View {
+        playerCanvas
+            .onAppear(perform: startPlayback)
+            .onDisappear(perform: stopPlayback)
+            .onChange(of: scenePhase) { _, phase in
+                guard phase != .active else { return }
+                playback.captureProgress()
+                if phase == .background {
+                    cancelCountdown()
+                    playback.cancelSwitch()
+                    if playback.requiresForeground && !playback.isUsingOrStartingPiP { dismiss() }
+                }
             }
-            playback.onEnded = {
-                reachedEnd = true
-                showControls()
-                startCountdown()
+    }
+
+    private var playerEvents: some View {
+        playbackLifecycle
+            .onChange(of: playback.isPlaying) { _, playing in
+                if playing { scheduleHide() }
+                else if !screenLocked { showControls() }
             }
-            playback.start()
-        }
-        .onDisappear {
-            hideTask?.cancel()
-            feedbackTask?.cancel()
-            nextTask?.cancel()
-            rotation.stop()
-            playback.close()
-        }
-        .onChange(of: scenePhase) { _, phase in
-            guard phase != .active else { return }
-            playback.captureProgress()
-            if phase == .background {
-                cancelCountdown()
-                playback.cancelSwitch()
-                if playback.requiresForeground && !playback.isUsingOrStartingPiP { dismiss() }
+            .onChange(of: voiceOver) { _, enabled in
+                if enabled { showControls() } else { scheduleHide() }
             }
+            .onChange(of: playback.isSwitching) { _, switching in
+                if switching { cancelCountdown(); showControls() }
+                else { scheduleHide() }
+            }
+            .onChange(of: autoNext) { _, enabled in
+                if enabled { startCountdown() } else { cancelCountdown() }
+            }
+            .onChange(of: playback.continuityPreference) {
+                if canStepAutomatically { startCountdown() } else { suspendCountdown() }
+            }
+            .onChange(of: sheet) { _, value in
+                if value == nil { scheduleHide(); startCountdown() }
+                else { hideTask?.cancel(); suspendCountdown() }
+            }
+    }
+
+    private func startPlayback() {
+        rotation.start()
+        let reportVariantProgress = self.reportVariantProgress
+        let reportProgress = self.reportProgress
+        playback.onProgress = { [weak playback] time, duration in
+            if let reportVariantProgress { reportVariantProgress(time, duration, playback?.continuityPreference) }
+            else { reportProgress(time, duration) }
         }
-        .onChange(of: playback.isPlaying) { _, playing in
-            if playing { scheduleHide() }
-            else if !screenLocked { showControls() }
+        playback.onEnded = {
+            reachedEnd = true
+            showControls()
+            startCountdown()
         }
-        .onChange(of: voiceOver) { _, enabled in
-            if enabled { showControls() } else { scheduleHide() }
-        }
-        .onChange(of: playback.isSwitching) { _, switching in
-            if switching { cancelCountdown(); showControls() }
-            else { scheduleHide() }
-        }
-        .onChange(of: autoNext) { _, enabled in
-            if enabled { startCountdown() } else { cancelCountdown() }
-        }
-        .onChange(of: playback.continuityPreference) {
-            if canStepAutomatically { startCountdown() } else { suspendCountdown() }
-        }
-        .onChange(of: sheet) { _, value in
-            if value == nil { scheduleHide(); startCountdown() }
-            else { hideTask?.cancel(); suspendCountdown() }
-        }
-        .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
-        .sheet(item: $sheet) { panel in
-            panelView(panel).presentationCompactAdaptation(.none)
-        }
-        .alert("Не удалось открыть выбранный поток", isPresented: Binding(
-            get: { playback.failure == .selection },
-            set: { if !$0 { playback.continueCurrent() } }
-        )) {
-            Button("Вернуться к прежнему", role: .cancel) { playback.continueCurrent() }
-        } message: {
-            Text("Исходный поток остался доступен.")
-        }
+        playback.start()
+    }
+
+    private func stopPlayback() {
+        hideTask?.cancel()
+        feedbackTask?.cancel()
+        nextTask?.cancel()
+        rotation.stop()
+        playback.close()
     }
 
     private func stage(size: CGSize, landscape: Bool) -> some View {
