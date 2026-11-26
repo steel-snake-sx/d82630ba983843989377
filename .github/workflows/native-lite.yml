@@ -96,6 +96,7 @@ jobs:
           path: |
             NativeLite/build/ux-review/*.log
             NativeLite/build/ux-review/*.xml
+            NativeLite/build/ux-review/*.xml.gz
             NativeLite/build/ux-review/*.zip
       - name: Check Settings in Release on iOS 18
         id: alpha_settings

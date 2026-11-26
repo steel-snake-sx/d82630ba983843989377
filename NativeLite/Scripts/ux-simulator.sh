@@ -61,6 +61,22 @@ if [[ -n "${UX_PROFILE:-}" ]]; then
     wait "$profiler" || true
     if [[ -d "$trace" ]]; then
         xcrun xctrace export --input "$trace" --toc --output "$out/$UX_PROFILE.xml" || true
+        schemas=$(python3 - "$out/$UX_PROFILE.xml" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+for schema in sorted({table.get("schema", "") for table in ET.parse(sys.argv[1]).iter("table")}):
+    if schema in {"time-profile", "potential-hangs", "os-signpost"} or "swiftui" in schema.lower():
+        print(schema)
+PY
+        )
+        fetch_status=0
+        while IFS= read -r schema; do
+            [[ -n "$schema" ]] || continue
+            xcrun xctrace export --input "$trace" --xpath "/trace-toc/run[@number='1']/data/table[@schema='$schema']" \
+                | gzip >"$out/$UX_PROFILE-$schema.xml.gz" || fetch_status=$?
+        done <<< "$schemas"
+        if [[ "$fetch_status" != 0 ]]; then echo "Could not export one or more trace tables ($fetch_status)"; fi
         ditto -c -k --keepParent "$trace" "$out/$UX_PROFILE.zip"
     fi
     cat "$out/$UX_PROFILE.log"
