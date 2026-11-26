@@ -515,7 +515,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func verifyLegacyPlayback(_ item: DownloadItem, at url: URL, expected: Double?) async throws {
         if let verified = item.verifiedDuration,
            OfflineMediaIntegrity.durationMatches(verified, expected: expected) { return }
-        let duration = try await verifyMedia(url, item.expectedDuration ?? expected)
+        let duration = try await verifyMedia(url, expected ?? item.expectedDuration)
         try Task.checkCancellation()
         guard let index = items.firstIndex(where: { $0.id == item.id && $0.localPlaybackURL == url }) else {
             throw CancellationError()
