@@ -60,6 +60,7 @@ struct PlayerScrubber: View {
         .frame(height: hitHeight)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Позиция воспроизведения")
+        .accessibilityIdentifier("ux-player-scrubber")
         .accessibilityValue("\(playerClock(time)) из \(playerClock(times.duration))")
         .accessibilityAdjustableAction { direction in
             guard canSeek else { return }

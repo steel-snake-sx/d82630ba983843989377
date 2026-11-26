@@ -184,6 +184,35 @@ final class UXScreenTests: XCTestCase {
         capture("17-download-range")
     }
 
+    func testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed() {
+        let app = launch(theme: "dark", extraArguments: ["-auto_next_episode", "YES", "-auto_next_duration", "1"])
+        let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
+        XCTAssertTrue(series.waitForExistence(timeout: 20))
+        series.tap()
+        let play = app.buttons["ux-detail-play"]
+        let playable = expectation(for: NSPredicate { _, _ in play.isHittable && play.isEnabled }, evaluatedWith: nil)
+        wait(for: [playable], timeout: 12)
+        play.tap()
+        let scrubber = app.descendants(matching: .any)["ux-player-scrubber"].firstMatch
+        let seekable = expectation(for: NSPredicate { _, _ in
+            scrubber.isHittable && (scrubber.value as? String)?.hasSuffix("из 0:00") == false
+        }, evaluatedWith: nil)
+        wait(for: [seekable], timeout: 25)
+        let faster = app.buttons["ux-speed-rail-plus"]
+        if !faster.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.45)).tap() }
+        faster.tap()
+        scrubber.coordinate(withNormalizedOffset: .init(dx: 0.998, dy: 0.5)).tap()
+
+        let second = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 25))
+        let rate = app.buttons["ux-speed-rail-value"]
+        if !rate.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.45)).tap() }
+        XCTAssertTrue(rate.waitForExistence(timeout: 6))
+        XCTAssertTrue(rate.label.contains("25"))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch.exists)
+        capture("25-player-auto-next")
+    }
+
     func testManualLandscapeAndSpeed() {
         let app = launch(theme: "dark")
         tab("Настройки", in: app)
@@ -229,7 +258,7 @@ final class UXScreenTests: XCTestCase {
         capture("18-player-opposite-landscape")
     }
 
-    private func launch(theme: String, largeText: Bool = false) -> XCUIApplication {
+    private func launch(theme: String, largeText: Bool = false, extraArguments: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         // Public Blender catalog and real Sintel media, with unrelated catalog
         // providers disabled to keep screenshot tests independent of credentials.
@@ -246,6 +275,7 @@ final class UXScreenTests: XCTestCase {
         if largeText {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"]
         }
+        app.launchArguments += extraArguments
         app.launch()
         return app
     }

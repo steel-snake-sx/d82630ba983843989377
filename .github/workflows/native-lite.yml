@@ -105,6 +105,12 @@ jobs:
           UX_CONFIGURATION: Release
           UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey
         run: bash Scripts/ux-simulator.sh
+      - name: Check autoplay on real episode media
+        if: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-autoplay-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-alpha-stable-') }}
+        env:
+          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed
+          UX_RUN_DIRECTORY: autoplay
+        run: bash Scripts/ux-simulator.sh
       - name: Capture narrow navigation with large text on iOS 18
         if: ${{ !cancelled() && steps.project.outcome == 'success' && startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') }}
         env:

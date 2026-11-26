@@ -34,8 +34,8 @@ xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wi
     --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState discharging --batteryLevel 100
 
 out="$PWD/build/ux-review"
-bundle="$out/NativeLiteUX${UX_SMALL_PHONE:+-small}${UX_CONFIGURATION:+-$UX_CONFIGURATION}.xcresult"
-screens="$out/screens/$model${UX_CONFIGURATION:+-$UX_CONFIGURATION}"
+bundle="$out/NativeLiteUX${UX_SMALL_PHONE:+-small}${UX_CONFIGURATION:+-$UX_CONFIGURATION}${UX_RUN_DIRECTORY:+-$UX_RUN_DIRECTORY}.xcresult"
+screens="$out/screens/$model${UX_CONFIGURATION:+-$UX_CONFIGURATION}${UX_RUN_DIRECTORY:+-$UX_RUN_DIRECTORY}"
 mkdir -p "$screens"
 status=0
 test_selection=()
@@ -44,7 +44,8 @@ if [[ -n "${UX_ONLY_TEST:-}" ]]; then
 else
     test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText"
         "-skip-testing:NativeLiteUXTests/UXScreenTests/testSettingsSurviveRelaunchWithSavedPreferencesAndAPIKey"
-        "-skip-testing:NativeLiteUXTests/UXScreenTests/testScrollRealTitleWhileSourcesResolve")
+        "-skip-testing:NativeLiteUXTests/UXScreenTests/testScrollRealTitleWhileSourcesResolve"
+        "-skip-testing:NativeLiteUXTests/UXScreenTests/testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed")
 fi
 args=(-project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device"
     -configuration "${UX_CONFIGURATION:-Debug}"

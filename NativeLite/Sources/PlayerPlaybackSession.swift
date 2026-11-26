@@ -94,7 +94,6 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     @Published private(set) var times = Times()
     @Published private(set) var variant: PlaybackAlternative
-    @Published private(set) var hasSwitched = false
     @Published private(set) var videoView: UIView?
     @Published private(set) var isPlaying = false
     @Published private(set) var isBuffering = true
@@ -430,7 +429,6 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         active = lane
         candidate = nil
         variant = lane.variant
-        hasSwitched = true
         failure = nil
         isSwitching = false
         if awaitingResumeTick != nil { awaitingResumeTick = time }
