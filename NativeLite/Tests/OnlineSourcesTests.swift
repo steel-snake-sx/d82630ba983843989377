@@ -301,6 +301,25 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertEqual(nodes.first?.rawLink, link)
     }
 
+    func testSavedXrayNodesRestoreFromOldKeychainPayloadWithoutChangingIdentity() throws {
+        let uuid = UUID()
+        let oldPayload = """
+        [{"id":"\(uuid.uuidString)","name":"Saved","rawLink":"vless://sample@example.test:443",
+        "scheme":"vless","transport":"xhttp","security":"tls","host":"example.test","port":"443","latencyMs":142}]
+        """
+        let legacy = Data(oldPayload.utf8).base64EncodedString()
+        let restored = XrayCoreService.restoreNodes(file: Data("broken file".utf8), legacy: { legacy })
+        XCTAssertEqual(restored.nodes.first?.id, uuid)
+        XCTAssertEqual(restored.nodes.first?.connectLatencyMs, 142)
+        XCTAssertEqual(restored.nodes.first?.rawLink, "vless://sample@example.test:443")
+        let persisted = XrayCoreService.restoreNodes(file: try XCTUnwrap(restored.migration), legacy: {
+            XCTFail("An existing migrated file should avoid loading legacy secrets again")
+            return nil
+        })
+        XCTAssertEqual(persisted.nodes, restored.nodes)
+        XCTAssertNil(persisted.migration)
+    }
+
     func testXraySubscriptionXHTTPAndTCPValidation() throws {
         let vlessXHTTP = "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption=none&security=reality&sni=www.yahoo.com&fp=chrome&pbk=4mN7X8k9rQ0yP2wS5tU7vW9xY1zA3bC5dE7fG9hJ1kM&sid=ab12&type=xhttp&path=%2Fxhttp&mode=auto#NL%20XHTTP"
         let vlessTCP = "vless://22222222-2222-4222-8222-222222222222@example.org:443?encryption=none&security=tls&sni=example.org&type=tcp&flow=xtls-rprx-vision#FI%20TCP"

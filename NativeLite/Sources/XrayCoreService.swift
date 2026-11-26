@@ -192,24 +192,26 @@ final class XrayCoreService: ObservableObject {
             .flatMap(XrayRoutingMode.init(rawValue:)) ?? .smart
         self.subscriptionURL = AddonSettings.load(StorageKeys.keychainSubscriptionAccount).first ?? ""
 
-        if let data = try? Data(contentsOf: Self.nodesFileURL),
-           let decoded = try? JSONDecoder().decode([XrayNode].self, from: data) {
-            self.nodes = decoded
-        } else if let encodedNodes = AddonSettings.load(StorageKeys.keychainNodesAccount).first,
-                  let data = Data(base64Encoded: encodedNodes),
-                  let decoded = try? JSONDecoder().decode([XrayNode].self, from: data) {
-            self.nodes = decoded
-            if let encoded = try? JSONEncoder().encode(decoded) {
-                try? encoded.write(to: Self.nodesFileURL, options: .atomic)
-            }
-        } else {
-            self.nodes = []
+        let restored = Self.restoreNodes(file: try? Data(contentsOf: Self.nodesFileURL), legacy: {
+            AddonSettings.load(StorageKeys.keychainNodesAccount).first
+        })
+        self.nodes = restored.nodes
+        if let migrated = restored.migration {
+            try? migrated.write(to: Self.nodesFileURL, options: .atomic)
         }
 
         self.selectedNodeID = defaults.string(forKey: StorageKeys.selectedNodeID).flatMap(UUID.init(uuidString:))
             ?? nodes.first?.id
         self.xrayVersionText = (try? Self.fetchXrayVersion()) ?? ""
         syncNetworkManager()
+    }
+
+    nonisolated static func restoreNodes(file: Data?, legacy: () -> String?) -> (nodes: [XrayNode], migration: Data?) {
+        let decoder = JSONDecoder()
+        if let file, let nodes = try? decoder.decode([XrayNode].self, from: file) { return (nodes, nil) }
+        guard let legacy = legacy(), let data = Data(base64Encoded: legacy),
+              let nodes = try? decoder.decode([XrayNode].self, from: data) else { return ([], nil) }
+        return (nodes, try? JSONEncoder().encode(nodes))
     }
 
     func autoStartIfNeeded() async {
