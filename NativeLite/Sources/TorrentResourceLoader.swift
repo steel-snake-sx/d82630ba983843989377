@@ -13,12 +13,13 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     }
 
     enum Failure: LocalizedError {
-        case invalid, noMetadata, unsupported, space, noData
+        case invalid, noMetadata, noPeers, unsupported, space, noData
 
         var errorDescription: String? {
             switch self {
             case .invalid: return "Не удалось открыть раздачу."
             case .noMetadata: return "Не удалось дождаться списка файлов от пиров."
+            case .noPeers: return "За время поиска не удалось подключиться ни к одному пиру раздачи."
             case .unsupported: return "Не найден выбранный видеофайл в раздаче."
             case .space: return "Недостаточно места для временных данных раздачи."
             case .noData: return "Пиры не успели передать запрошенную часть видео."
@@ -39,6 +40,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     }
 
     private let scratch: URL
+    private let metadataKey: String?
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent", qos: .userInitiated)
     // Only the queue uses/deletes the C handle. The lock lets `close` signal
     // the C atomic cancellation flag from another thread without a use-after-free.
@@ -52,9 +54,10 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     private var pumping = false
     private var buffer = Data()
 
-    private init(handle: OpaquePointer, scratch: URL) {
+    private init(handle: OpaquePointer, scratch: URL, metadataKey: String?) {
         self.handle = handle
         self.scratch = scratch
+        self.metadataKey = metadataKey
     }
 
     deinit {
@@ -65,12 +68,15 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     static func open(_ url: URL, session: URLSession) async throws -> TorrentResourceLoader {
         let metadata: Data?
         let magnet: String?
+        let metadataKey: String?
         if url.isFileURL {
             metadata = try await background { try TorrentMetainfo.readImported(url) }
             magnet = nil
+            metadataKey = nil
         } else if let normalized = TorrentMetainfo.magnetURI(url) {
             metadata = nil
             magnet = normalized
+            metadataKey = TorrentMetainfo.cacheKey(for: normalized)
         } else {
             guard url.pathExtension.lowercased() == "torrent", httpsURL(url.absoluteString) != nil else {
                 throw Failure.invalid
@@ -78,6 +84,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
             metadata = try await boundedHTTPSData(session: session, url: url, limit: TorrentMetainfo.limit,
                                                   delegate: HTTPSRedirect())
             magnet = nil
+            metadataKey = nil
         }
         try Task.checkCancellation()
         let loader = try await background {
@@ -90,13 +97,19 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                         lite_torrent_metainfo(data.baseAddress, data.count, path)
                     }
                 }
-                return magnet?.withCString { lite_torrent_magnet($0, path) } ?? nil
+                return magnet?.withCString { uri in
+                    if let metadataKey, let cached = try? TorrentMetainfo.readRegularFile(Self.cachedMetainfo(metadataKey)),
+                       let restored = cached.withUnsafeBytes({ lite_torrent_cached_magnet(uri, $0.baseAddress, $0.count, path) }) {
+                        return restored
+                    }
+                    return lite_torrent_magnet(uri, path)
+                }
             }
             guard let handle else {
                 TorrentScratchSpace.shared.remove(scratch)
                 throw Failure.invalid
             }
-            return TorrentResourceLoader(handle: handle, scratch: scratch)
+            return TorrentResourceLoader(handle: handle, scratch: scratch, metadataKey: metadataKey)
         }
         if Task.isCancelled {
             loader.close()
@@ -114,16 +127,23 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     }
 
     func files() async throws -> [File] {
-        let end = ContinuousClock.now.advanced(by: .seconds(60))
+        let end = ContinuousClock.now.advanced(by: .seconds(25))
+        var reachedPeer = false
         while ContinuousClock.now < end {
             try Task.checkCancellation()
-            if let result = try await filesIfAvailable() { return result }
+            let snapshot = try await discoverySnapshot()
+            if let result = snapshot.files {
+                DebugDiagnosticsStore.log("Торренты", "metadata=ready playableFiles=\(result.count)")
+                return result
+            }
+            reachedPeer = reachedPeer || snapshot.peers > 0
             try await Task.sleep(for: .milliseconds(300))
         }
-        throw Failure.noMetadata
+        DebugDiagnosticsStore.log("Торренты", "metadata=timeout connectedPeer=\(reachedPeer)")
+        throw reachedPeer ? Failure.noMetadata : Failure.noPeers
     }
 
-    private func filesIfAvailable() async throws -> [File]? {
+    private func discoverySnapshot() async throws -> (files: [File]?, peers: Int32) {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 guard let handle = self.activeHandle else {
@@ -136,7 +156,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     return
                 }
                 guard count > 0 else {
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: (nil, lite_torrent_peer_count(handle)))
                     return
                 }
                 let files: [File] = (0..<count).compactMap { index in
@@ -149,9 +169,39 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     let label = name.withUnsafeBufferPointer { String(validatingCString: $0.baseAddress!) } ?? "Видео"
                     return File(id: index, name: label, bytes: size)
                 }
-                continuation.resume(returning: files)
+                if !files.isEmpty, let metadataKey = self.metadataKey {
+                    let size = lite_torrent_copy_metadata(handle, nil, 0)
+                    if size > 0 {
+                        var metadata = Data(count: Int(size))
+                        if metadata.withUnsafeMutableBytes({ lite_torrent_copy_metadata(handle, $0.baseAddress, $0.count) }) == size {
+                            Self.cache(metadata, key: metadataKey)
+                        }
+                    }
+                }
+                continuation.resume(returning: (files, 0))
             }
         }
+    }
+
+    private static let metadataDirectory = StoragePaths.torrentCacheRoot
+        .appendingPathComponent(TorrentScratchSpace.metainfoFolder, isDirectory: true)
+
+    private static func cachedMetainfo(_ key: String) -> URL {
+        metadataDirectory.appendingPathComponent(key).appendingPathExtension("torrent")
+    }
+
+    private static func cache(_ metadata: Data, key: String) {
+        let fm = FileManager.default
+        let path = cachedMetainfo(key)
+        try? fm.createDirectory(at: metadataDirectory, withIntermediateDirectories: true)
+        try? metadata.write(to: path, options: .atomic)
+        let files = (try? fm.contentsOfDirectory(at: metadataDirectory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let newest = files.sorted {
+            let left = try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let right = try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            return (left ?? .distantPast) > (right ?? .distantPast)
+        }
+        for old in newest.dropFirst(8) { try? fm.removeItem(at: old) }
     }
 
     func makeAsset(for file: File) async throws -> AVURLAsset {

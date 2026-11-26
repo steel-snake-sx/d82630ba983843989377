@@ -13,12 +13,17 @@ typedef struct lite_torrent lite_torrent;
 // Except for cancel, callers serialize all operations on the same session.
 // The caller owns an empty private scratch directory and removes it after close.
 lite_torrent *lite_torrent_magnet(const char *uri, const char *scratch);
+lite_torrent *lite_torrent_cached_magnet(const char *uri, const void *data, size_t size, const char *scratch);
 lite_torrent *lite_torrent_metainfo(const void *data, size_t size, const char *scratch);
 void lite_torrent_cancel(lite_torrent *torrent);
 void lite_torrent_close(lite_torrent *torrent);
 
 // Zero means metadata is still arriving. Negative results are errors.
 int32_t lite_torrent_file_count(lite_torrent *torrent);
+// Snapshot of native discovery, without reporting tracker links or peer addresses.
+int32_t lite_torrent_peer_count(lite_torrent *torrent);
+// Copy verified metainfo (no trackers/web seeds), or return the required buffer size.
+int32_t lite_torrent_copy_metadata(lite_torrent *torrent, void *out, size_t capacity);
 // Returns 1 for an eligible A/V file, 0 for an unsupported file, or -1 on error.
 int32_t lite_torrent_file(lite_torrent *torrent, int32_t index, char *name, size_t capacity, int64_t *size);
 int32_t lite_torrent_select(lite_torrent *torrent, int32_t index);

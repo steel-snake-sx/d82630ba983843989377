@@ -10,6 +10,7 @@ struct TorrentPicker: View {
     @State private var selecting: Int32?
     @State private var problem: String?
     @State private var handedOff = false
+    @State private var attempt = 0
 
     let url: URL
     let preferredIndex: Int?
@@ -21,6 +22,12 @@ struct TorrentPicker: View {
             List {
                 if let problem {
                     Text(problem).foregroundStyle(.secondary)
+                    Button("Повторить") {
+                        problem = nil
+                        selecting = nil
+                        files = []
+                        attempt += 1
+                    }
                 } else if selecting != nil {
                     ProgressView("Подготавливаю видео…")
                 } else if files.isEmpty {
@@ -50,7 +57,7 @@ struct TorrentPicker: View {
                 }
             }
         }
-        .task {
+        .task(id: attempt) {
             do {
                 let loader = try await TorrentResourceLoader.open(url, session: session)
                 guard !Task.isCancelled else { loader.close(); return }
@@ -72,6 +79,7 @@ struct TorrentPicker: View {
                 }
             } catch {
                 engine?.close()
+                engine = nil
                 if !Task.isCancelled { problem = torrentMessage(error) }
             }
         }
@@ -90,6 +98,7 @@ struct TorrentPicker: View {
                 dismiss()
             } catch {
                 engine.close()
+                self.engine = nil
                 if !Task.isCancelled { problem = torrentMessage(error) }
             }
         }

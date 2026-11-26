@@ -47,6 +47,12 @@ enum TorrentMetainfo {
         return parts.url?.absoluteString
     }
 
+    static func cacheKey(for magnet: String) -> String? {
+        let hashes = URLComponents(string: magnet)?.queryItems?
+            .filter { $0.name == "xt" }.compactMap { $0.value?.lowercased() }.sorted() ?? []
+        return hashes.isEmpty ? nil : PlaybackVariantPreference.digest(hashes.joined(separator: "|"))
+    }
+
     #if NATIVE_TORRENT
     /// Only the system file import supplies a local URL to open. The scope is
     /// held during coordinated reading only, never during torrent playback.

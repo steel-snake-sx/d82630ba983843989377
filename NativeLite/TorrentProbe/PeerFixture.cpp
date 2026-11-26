@@ -118,6 +118,21 @@ void exercise(fs::path const &root)
         files = lite_torrent_file_count(client.get());
     }
     expect(files == 3, "fetch three file entries from the peer");
+    expect(lite_torrent_peer_count(client.get()) >= 0, "report native peer state");
+    auto const metadata_size = lite_torrent_copy_metadata(client.get(), nullptr, 0);
+    expect(metadata_size > 0, "export matched metadata without downloading the video");
+    std::vector<char> metadata(static_cast<size_t>(metadata_size));
+    expect(lite_torrent_copy_metadata(client.get(), metadata.data(), metadata.size()) == metadata_size,
+           "export complete metainfo bytes");
+    {
+        auto const cache_path = root / "cached";
+        fs::create_directory(cache_path);
+        Session cached(lite_torrent_cached_magnet(magnet.c_str(), metadata.data(), metadata.size(), cache_path.c_str()), lite_torrent_close);
+        expect(cached && lite_torrent_file_count(cached.get()) == 3, "open cached magnet metadata without a peer");
+        auto const unrelated = "magnet:?xt=urn:btih:01234567890abcdef01234567890abcdef012345";
+        Session wrong(lite_torrent_cached_magnet(unrelated, metadata.data(), metadata.size(), cache_path.c_str()), lite_torrent_close);
+        expect(!wrong, "never use cached metadata for a different magnet");
+    }
     std::array<char, 1024> name{};
     std::int64_t size = 0;
     expect(lite_torrent_file(client.get(), 0, name.data(), name.size(), &size) == 0, "skip non-video");

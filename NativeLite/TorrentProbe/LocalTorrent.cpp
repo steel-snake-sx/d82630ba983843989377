@@ -4,6 +4,7 @@
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/session.hpp>
+#include <libtorrent/write_resume_data.hpp>
 
 #include <algorithm>
 #include <array>
@@ -91,6 +92,7 @@ std::unique_ptr<lite_torrent> open(lt::add_torrent_params params, const char *sc
     settings.set_bool(lt::settings_pack::enable_incoming_utp, false);
     settings.set_bool(lt::settings_pack::ssrf_mitigation, true);
     settings.set_int(lt::settings_pack::connections_limit, 35);
+    settings.set_bool(lt::settings_pack::enable_dht, true);
     settings.set_int(lt::settings_pack::upload_rate_limit, 512 * 1024);
     settings.set_int(lt::settings_pack::max_metadata_size, metadata_limit);
     auto const alerts = lt::alert_category::error | lt::alert_category::storage;
@@ -199,6 +201,25 @@ extern "C" lite_torrent *lite_torrent_metainfo(const void *data, size_t size, co
     } catch (...) { return nullptr; }
 }
 
+extern "C" lite_torrent *lite_torrent_cached_magnet(const char *uri, const void *data, size_t size, const char *scratch)
+{
+    try {
+        if (!uri || std::strlen(uri) > 8192 || !data || size == 0 || size > metadata_limit) return nullptr;
+        lt::error_code error;
+        auto params = lt::parse_magnet_uri(uri, error);
+        if (error) return nullptr;
+        lt::load_torrent_limits limits;
+        limits.max_buffer_size = metadata_limit;
+        auto cached = lt::load_torrent_buffer({static_cast<char const *>(data), static_cast<ptrdiff_t>(size)}, error, limits);
+        if (error || !cached.ti
+            || (params.info_hashes.has_v1() && params.info_hashes.v1 != cached.info_hashes.v1)
+            || (params.info_hashes.has_v2() && params.info_hashes.v2 != cached.info_hashes.v2)) return nullptr;
+        params.ti = std::move(cached.ti);
+        params.info_hashes = cached.info_hashes;
+        return open(std::move(params), scratch).release();
+    } catch (...) { return nullptr; }
+}
+
 extern "C" void lite_torrent_cancel(lite_torrent *torrent)
 {
     if (torrent) torrent->cancelled = true;
@@ -215,6 +236,27 @@ extern "C" int32_t lite_torrent_file_count(lite_torrent *torrent)
     catch (...) { return -1; }
 }
 
+extern "C" int32_t lite_torrent_peer_count(lite_torrent *torrent)
+{
+    try {
+        if (!torrent || torrent->failed || torrent->cancelled) return -1;
+        return torrent->handle.status({}).num_peers;
+    } catch (...) { return -1; }
+}
+
+extern "C" int32_t lite_torrent_copy_metadata(lite_torrent *torrent, void *out, size_t capacity)
+{
+    try {
+        if (!torrent || !torrent->info || torrent->failed || torrent->cancelled) return -1;
+        lt::add_torrent_params params;
+        params.ti = std::make_shared<lt::torrent_info>(*torrent->info);
+        params.info_hashes = params.ti->info_hashes();
+        auto metadata = lt::write_torrent_file_buf(params, lt::write_flags::allow_missing_piece_layer);
+        if (metadata.empty() || metadata.size() > metadata_limit) return -1;
+        if (out && capacity >= metadata.size()) std::memcpy(out, metadata.data(), metadata.size());
+        return static_cast<int32_t>(metadata.size());
+    } catch (...) { return -1; }
+}
 extern "C" int32_t lite_torrent_file(lite_torrent *torrent, int32_t index, char *name, size_t capacity, int64_t *size)
 {
     try {

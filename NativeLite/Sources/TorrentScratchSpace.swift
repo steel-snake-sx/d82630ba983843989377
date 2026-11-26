@@ -5,6 +5,7 @@ import Foundation
 final class TorrentScratchSpace: @unchecked Sendable {
     static let shared = TorrentScratchSpace()
     static let maximumAge: TimeInterval = 24 * 60 * 60
+    static let metainfoFolder = "metainfo"
 
     private let lock = NSLock()
     private var active = Set<String>()
@@ -37,6 +38,7 @@ final class TorrentScratchSpace: @unchecked Sendable {
         defer { lock.unlock() }
         let manager = FileManager.default
         let root = caches.appendingPathComponent("NativeLiteTorrent", isDirectory: true)
+        try? manager.removeItem(at: root.appendingPathComponent(Self.metainfoFolder, isDirectory: true))
         for directory in [root, caches] {
             guard let children = try? manager.contentsOfDirectory(
                 at: directory,
