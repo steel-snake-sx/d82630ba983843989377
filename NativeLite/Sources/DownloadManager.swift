@@ -462,7 +462,8 @@ final class DownloadManager: NSObject, ObservableObject {
 
         if item.isHLS {
             let task = Task { [weak self] in
-                await self?.runHLSDownload(itemID: item.id)
+                guard let self else { return }
+                await self.runHLSDownload(itemID: item.id)
             }
             activeTasks[item.id] = task
         } else {
