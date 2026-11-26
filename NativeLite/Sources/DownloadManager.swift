@@ -86,7 +86,10 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     var localPlaybackURL: URL? {
         guard status == .completed, let rel = localRelativePath else { return nil }
         let file = StoragePaths.downloadsDirectory.appendingPathComponent(rel)
-        return FileManager.default.fileExists(atPath: file.path) ? file : nil
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        if verifiedDuration != nil, file.pathExtension.lowercased() != "m3u8",
+           (try? OfflineByteCheckpoint.byteCount(at: file)) != bytesDownloaded { return nil }
+        return file
     }
 
     var displaySeason: Int? {
