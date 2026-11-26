@@ -50,11 +50,11 @@ enum PlayerOrientationPolicy {
         refresh(scene, request: direction.mask)
     }
 
-    static func releasePlayer(owner: UUID, in scene: UIWindowScene) {
+    static func releasePlayer(owner: UUID, in scene: UIWindowScene, restoring previous: PlayerScreenDirection?) {
         let id = scene.session.persistentIdentifier
         guard players[id]?.owner == owner else { return }
         players.removeValue(forKey: id)
-        refreshApp(in: scene)
+        refresh(scene, request: appRotationLocked ? .portrait : previous?.mask)
     }
 
     static func refreshApp(in scene: UIWindowScene) {
@@ -110,10 +110,12 @@ final class PlayerOrientation: ObservableObject {
     private var fallback: Task<Void, Never>?
     private var recordedLandscapeForRequest: PlayerScreenDirection?
     private var active = false
+    private var originalDirection: PlayerScreenDirection?
 
     func start() {
         guard !active else { return }
         active = true
+        originalDirection = scene.map { PlayerScreenDirection(interface: $0.interfaceOrientation) }
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         if motion.isDeviceMotionAvailable {
             motion.deviceMotionUpdateInterval = 0.25
@@ -125,8 +127,9 @@ final class PlayerOrientation: ObservableObject {
 
     func attach(to newScene: UIWindowScene) {
         if newScene !== scene {
-            if let scene { PlayerOrientationPolicy.releasePlayer(owner: owner, in: scene) }
+            if let scene { PlayerOrientationPolicy.releasePlayer(owner: owner, in: scene, restoring: originalDirection) }
             scene = newScene
+            originalDirection = PlayerScreenDirection(interface: newScene.interfaceOrientation)
             request()
         }
         if PlayerScreenDirection(interface: newScene.interfaceOrientation) == direction {
@@ -143,7 +146,7 @@ final class PlayerOrientation: ObservableObject {
         fallback = nil
         motion.stopDeviceMotionUpdates()
         UIDevice.current.endGeneratingDeviceOrientationNotifications()
-        if let scene { PlayerOrientationPolicy.releasePlayer(owner: owner, in: scene) }
+        if let scene { PlayerOrientationPolicy.releasePlayer(owner: owner, in: scene, restoring: originalDirection) }
     }
 
     func setLandscape(_ enabled: Bool) {
@@ -194,6 +197,21 @@ final class PlayerOrientation: ObservableObject {
         if direction.isLandscape, recordedLandscapeForRequest != direction {
             recordedLandscapeForRequest = direction
             PlayerOrientationPolicy.remember(direction, owner: owner, in: scene)
+        }
+    }
+}
+
+enum PlayerViewport {
+    static func size(_ size: CGSize, rotatedBy turns: Int) -> CGSize {
+        abs(turns) % 2 == 1 ? CGSize(width: size.height, height: size.width) : size
+    }
+
+    static func insets(_ safe: EdgeInsets, rotatedBy turns: Int) -> EdgeInsets {
+        switch (turns % 4 + 4) % 4 {
+        case 1: EdgeInsets(top: safe.trailing, leading: safe.top, bottom: safe.leading, trailing: safe.bottom)
+        case 2: EdgeInsets(top: safe.bottom, leading: safe.trailing, bottom: safe.top, trailing: safe.leading)
+        case 3: EdgeInsets(top: safe.leading, leading: safe.bottom, bottom: safe.trailing, trailing: safe.top)
+        default: safe
         }
     }
 }

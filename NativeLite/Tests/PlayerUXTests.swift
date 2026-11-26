@@ -1,7 +1,19 @@
+import SwiftUI
 import XCTest
 @testable import NativeLite
 
 final class PlayerUXTests: XCTestCase {
+    func testLandscapeViewportUsesFullWindowAndRotatesControlInsets() {
+        let screen = CGSize(width: 414, height: 896)
+        let safe = EdgeInsets(top: 44, leading: 0, bottom: 34, trailing: 0)
+        XCTAssertEqual(PlayerViewport.size(screen, rotatedBy: 1), CGSize(width: 896, height: 414))
+        XCTAssertEqual(PlayerViewport.size(screen, rotatedBy: -1), CGSize(width: 896, height: 414))
+        XCTAssertEqual(PlayerViewport.insets(safe, rotatedBy: 1),
+                       EdgeInsets(top: 0, leading: 44, bottom: 0, trailing: 34))
+        XCTAssertEqual(PlayerViewport.insets(safe, rotatedBy: -1),
+                       EdgeInsets(top: 0, leading: 34, bottom: 0, trailing: 44))
+    }
+
     func testRailAndFineSpeedUseTheSameUnsnappedRate() {
         let quick = PlayerUXRules.speed(100, adding: 25)
         let fine = PlayerUXRules.speed(quick, adding: 5)

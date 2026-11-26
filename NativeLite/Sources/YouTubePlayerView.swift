@@ -60,6 +60,8 @@ struct YouTubePlayerView: View {
     @State private var nextCountdown: Int?
     @State private var nextTask: Task<Void, Never>?
     @State private var switchingEpisode = false
+    @State private var videoZoom: CGFloat = 1
+    @GestureState private var liveZoom: CGFloat = 1
 
     private enum Panel: String, Identifiable {
         case settings, sources, quality, subtitles, episodes
@@ -101,24 +103,27 @@ struct YouTubePlayerView: View {
     }
 
     private var playerCanvas: some View {
-        GeometryReader { geometry in
-            let turns = rotation.quarterTurns
-            let swapsAxes = abs(turns) % 2 == 1
-            let layout = swapsAxes
-                ? CGSize(width: geometry.size.height, height: geometry.size.width)
-                : geometry.size
-            ZStack {
-                stage(size: layout, landscape: rotation.direction.isLandscape)
-                    .accessibilityHidden(showFineSpeed)
-                if showFineSpeed {
-                    PlayerSpeedCard(playback: playback, preferred: $speedMode, landscape: rotation.direction.isLandscape) {
-                        setSpeedCard(false)
+        GeometryReader { safeArea in
+            GeometryReader { geometry in
+                let turns = rotation.quarterTurns
+                let layout = PlayerViewport.size(geometry.size, rotatedBy: turns)
+                let landscape = rotation.direction.isLandscape
+                let safe = landscape ? PlayerViewport.insets(safeArea.safeAreaInsets, rotatedBy: turns) : EdgeInsets()
+                ZStack {
+                    stage(size: layout, landscape: landscape, safe: safe)
+                        .accessibilityHidden(showFineSpeed)
+                    if showFineSpeed {
+                        PlayerSpeedCard(playback: playback, preferred: $speedMode, landscape: landscape) {
+                            setSpeedCard(false)
+                        }
+                        .padding(safe)
                     }
                 }
+                .frame(width: layout.width, height: layout.height)
+                .rotationEffect(.degrees(Double(turns) * 90))
+                .frame(width: geometry.size.width, height: geometry.size.height)
             }
-            .frame(width: layout.width, height: layout.height)
-            .rotationEffect(.degrees(Double(turns) * 90))
-            .frame(width: geometry.size.width, height: geometry.size.height)
+            .ignoresSafeArea(.container, edges: rotation.direction.isLandscape ? .all : [])
         }
         .background(Color.black.ignoresSafeArea())
         .background(PlayerSceneProbe { rotation.attach(to: $0) }.allowsHitTesting(false))
@@ -157,6 +162,7 @@ struct YouTubePlayerView: View {
             .onChange(of: autoNext) { _, enabled in
                 if enabled { startCountdown() } else { cancelCountdown() }
             }
+            .onChange(of: playback.isFilling) { videoZoom = 1 }
             .onChange(of: sheet) { _, value in
                 if value == nil { scheduleHide(); startCountdown() }
                 else { hideTask?.cancel(); suspendCountdown() }
@@ -187,13 +193,13 @@ struct YouTubePlayerView: View {
         playback.close()
     }
 
-    private func stage(size: CGSize, landscape: Bool) -> some View {
+    private func stage(size: CGSize, landscape: Bool, safe: EdgeInsets) -> some View {
         // Keep this one surface in the same structural position for native
         // rotation and the system-lock fallback. The decoder does not reload.
         let videoHeight = landscape ? size.height : min(size.height, max(220, size.width * 9 / 16))
         return VStack(spacing: 0) {
             Spacer(minLength: 0)
-            videoStage(landscape: landscape, width: size.width)
+            videoStage(landscape: landscape, width: size.width, safe: safe)
                 .frame(width: size.width, height: videoHeight)
             portraitCaption
                 .frame(height: landscape ? 0 : min(170, max(0, size.height - videoHeight)), alignment: .topLeading)
@@ -218,13 +224,17 @@ struct YouTubePlayerView: View {
         .padding(.top, 22)
     }
 
-    private func videoStage(landscape: Bool, width: CGFloat) -> some View {
+    private func videoStage(landscape: Bool, width: CGFloat, safe: EdgeInsets) -> some View {
         ZStack {
             PlayerVideoSurface(video: playback.videoView)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .scaleEffect(screenLocked ? videoZoom : min(3, max(1, videoZoom * liveZoom)))
                 .accessibilityHidden(true)
             gestureSurface(width: width)
             PlayerSubtitleOverlay(model: playback.subtitleModel, external: externalSubtitleText,
-                                  padding: controlsVisible && !screenLocked ? 92 : 18)
+                                  padding: (controlsVisible && !screenLocked ? 92 : 18) + safe.bottom)
+                .padding(.leading, safe.leading)
+                .padding(.trailing, safe.trailing)
                 .allowsHitTesting(false)
             if let seekFeedback {
                 HStack {
@@ -244,9 +254,10 @@ struct YouTubePlayerView: View {
                 failureView
             } else if controlsVisible {
                 if screenLocked {
-                    unlockControl
+                    unlockControl.padding(safe)
                 } else {
                     controls(landscape: landscape, width: width)
+                        .padding(safe)
                         .transition(.opacity)
                 }
             } else if playback.isBuffering {
@@ -286,12 +297,14 @@ struct YouTubePlayerView: View {
                 }
                 scheduleHide()
             })
-            .simultaneousGesture(MagnifyGesture().onChanged { _ in
-                hideTask?.cancel()
-            }.onEnded { value in
+            .simultaneousGesture(MagnifyGesture()
+                .updating($liveZoom) { value, scale, _ in scale = value.magnification }
+                .onChanged { _ in hideTask?.cancel() }
+                .onEnded { value in
                 guard !screenLocked else { return }
-                if value.magnification > 1.10 { playback.setFill(true) }
-                else if value.magnification < 0.90 { playback.setFill(false) }
+                let scaled = videoZoom * value.magnification
+                videoZoom = min(3, max(1, scaled))
+                if scaled < 0.9 { playback.setFill(false) }
                 scheduleHide()
             })
             .accessibilityHidden(true)
