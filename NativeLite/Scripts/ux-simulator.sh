@@ -26,7 +26,7 @@ done
 trap 'xcrun simctl shutdown "$device" >/dev/null 2>&1 || true' EXIT
 xcrun simctl bootstatus "$device" -b
 xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wifiMode active \
-    --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100
+    --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState discharging --batteryLevel 100
 
 out="$PWD/build/ux-review"
 mkdir -p "$out/screens"

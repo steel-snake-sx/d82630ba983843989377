@@ -276,7 +276,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         seekID = UUID()
         let id = seekID
         lane.layer.seek(time: target, autoPlay: false) { [weak self, weak lane] success in
-            Task { @MainActor in
+            Task { @MainActor [weak self, weak lane] in
                 guard let self, let lane, active === lane, seekID == id else { return }
                 if let queuedSeek {
                     performSeek(queuedSeek, in: lane)
@@ -381,7 +381,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         guard lane.layer.player.seekable else { failSwitch(); return }
         let id = switchID
         lane.layer.seek(time: time, autoPlay: false) { [weak self, weak lane] success in
-            Task { @MainActor in
+            Task { @MainActor [weak self, weak lane] in
                 guard let self, let lane, candidate === lane, switchID == id else { return }
                 if success { completeHandoff(to: lane, at: time) } else { failSwitch() }
             }
@@ -534,7 +534,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             recoverResume(in: lane, afterSeekFailure: true)
         }
         lane.layer.seek(time: target, autoPlay: false) { [weak self, weak lane] success in
-            Task { @MainActor in
+            Task { @MainActor [weak self, weak lane] in
                 guard let self, let lane, active === lane, lane.resume != nil, !isReady, failure == nil else { return }
                 if success { completePreparation(in: lane, resumeTarget: target) }
                 else { recoverResume(in: lane, afterSeekFailure: true) }
@@ -677,7 +677,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         controller.delegate = self
         canUsePiP = controller.isPictureInPicturePossible
         pipObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] controller, _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self, pip === controller else { return }
                 canUsePiP = controller.isPictureInPicturePossible || controller.isPictureInPictureActive
             }
