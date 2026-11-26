@@ -1,3 +1,4 @@
+import AVFoundation
 import Network
 import XCTest
 @testable import NativeLite
@@ -60,10 +61,13 @@ final class OfflineTransferTests: XCTestCase {
         XCTAssertTrue(ranges.dropFirst().allSatisfy { $0 == "bytes=512-\(OfflineFixtureServer.video.count - 1)" })
         XCTAssertTrue(server.ifRangeWasValid)
         server.stop()
-        #if DEBUG
-        let frame = try await OfflinePlaybackProbe.firstFrame(at: file)
-        XCTAssertEqual(frame?.height, 32)
-        #endif
+        // The one-frame fixture can reach EOF before a playback screenshot is
+        // available. Decode the saved frame directly; the live tests use KSPlayer.
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+        let frame = try await generator.image(at: .zero).image
+        XCTAssertEqual(frame.width, 64)
+        XCTAssertEqual(frame.height, 32)
+        print("Direct transfer recovered at byte 512, unaffected episode completed, local frame decoded 64×32")
     }
 
     @MainActor
