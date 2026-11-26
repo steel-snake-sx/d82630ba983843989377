@@ -233,6 +233,32 @@ final class LiveIntegrationTests: XCTestCase {
         print("KSPlayer switched Sintel 480p → 720p at \(pausedAt)s, preserved pause and 1.30×, and retained the working video after failure")
     }
 
+    func testLiveCatalogQueriesKeepWholeTitleMatches() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let tmdb = TMDBCatalog(session: session)
+        let terms = ["Человек-паук", "Человек паук", "Spider-Man", "Spider Man", "Фрирен", "Чёрный клевер"]
+        let responses = try await withThrowingTaskGroup(of: (String, [LibraryItem]).self) { group in
+            for term in terms {
+                group.addTask { (term, try await tmdb.load(query: term)) }
+            }
+            var responses: [(String, [LibraryItem])] = []
+            for try await values in group { responses.append(values) }
+            return responses
+        }
+        for (term, items) in responses {
+            let results = CatalogTitleSearch.rank(CatalogIdentity.merged(items), query: term)
+            let first = try XCTUnwrap(results.first, "TMDB returned no title matches for \(term)")
+            if term != "Фрирен" { XCTAssertEqual(CatalogTitleSearch.score(for: first, query: CatalogTitleSearch.tokens(term)), 0) }
+            XCTAssertEqual(Set(results.map(\.id)).count, results.count)
+            print("TMDB '\(term)': \(items.count) returned, \(results.count) ranked, first=\(first.title)")
+        }
+        let animeRows = try await ShikimoriCatalog(session: session).load(query: "Человек-паук")
+        let remaining = CatalogTitleSearch.rank(animeRows, query: "Человек-паук")
+        XCTAssertFalse(remaining.contains { $0.title == "Человек-линза" || $0.title == "Человек-воин" })
+        print("Shikimori 'Человек-паук': \(animeRows.count) returned, \(remaining.count) ranked")
+    }
+
     @MainActor private func waitForPlayer(_ condition: String, seconds: Double = 20,
                                           until ready: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(seconds)
