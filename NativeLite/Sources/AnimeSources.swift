@@ -114,13 +114,13 @@ struct ShikimoriCatalog {
             guard let id = Int(row.id), id > 0,
                   let title = CatalogIdentity.nonblank(row.russian) ?? CatalogIdentity.nonblank(row.name) else { return nil }
             let kind = animeKind(row.kind)
-            let original = [row.japanese, row.english, row.name].compactMap(CatalogIdentity.nonblank).first { $0 != title }
+            let original = [row.english, row.name, row.japanese].compactMap(CatalogIdentity.nonblank).first { $0 != title }
             let trailer = row.videos?.lazy
                 .filter { ["pv", "trailer", "teaser"].contains($0.kind ?? "") }
                 .compactMap { $0.url.flatMap(httpsURL)?.absoluteString }.first
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.malId.flatMap { Int($0) },
                                                        fallback: "shiki:\(id)"),
-                                title: title, overview: row.description ?? "",
+                                title: title, overview: MetadataTextCleaner.clean(row.description),
                                 poster: row.poster?.mainUrl.flatMap(httpsURL)?.absoluteString, trailer: trailer,
                                 kind: kind, anime: true, year: row.airedOn?.year,
                                 rating: row.score, episodeCount: row.episodes, originalTitle: original,
@@ -177,25 +177,30 @@ struct AniLibriaSource {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
         for base in Self.fallbackRoots {
+            guard let host = URL(string: base)?.host,
+                  await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
             var parts = URLComponents(string: "\(base)/api/v1/app/search/releases")!
             parts.queryItems = [.init(name: "query", value: String(text.prefix(120)))]
             parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
             guard let url = parts.url else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            req.httpShouldHandleCookies = false
             do {
-                let data = try await boundedHTTPSData(session: session, url: url)
+                let data = try await boundedHTTPSData(session: session, request: req)
                 let releases = try JSONDecoder().decode([SearchRelease].self, from: data)
                 let allowed = releases.filter { $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true }
-                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(url.host ?? "") query='\(text)' -> \(allowed.count) releases")
+                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(host) query='\(text)' -> \(allowed.count) releases")
                 if !allowed.isEmpty { return allowed }
             } catch {
-                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(url.host ?? "") query='\(text)' err=\(NetworkFailureKind.classify(error).shortLabel)")
+                await OnlineSessionCache.shared.recordFailure(host: host, error: error)
+                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(host) query='\(text)' err=\(NetworkFailureKind.classify(error).shortLabel)")
             }
         }
         return []
     }
 
     func findBestRelease(queries: [String], year: Int?, season: Int?, kind: MediaKind?) async -> SearchRelease? {
-        for raw in queries.prefix(4) {
+        for raw in queries.prefix(3) {
             let candidates = await searchReleases(query: raw)
             guard !candidates.isEmpty else { continue }
             if let best = Self.pickBestRelease(from: candidates, queries: queries, year: year, season: season, kind: kind) {
@@ -254,15 +259,20 @@ struct AniLibriaSource {
         guard release > 0 else { throw MediaLocationError.invalidCatalog }
         var lastError: Error = MediaLocationError.invalidCatalog
         for base in Self.fallbackRoots {
-            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=episodes,is_blocked_by_geo,is_blocked_by_copyrights") else { continue }
+            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=episodes,is_blocked_by_geo,is_blocked_by_copyrights"),
+                  let host = url.host,
+                  await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            req.httpShouldHandleCookies = false
             do {
-                let data = try await boundedHTTPSData(session: session, url: url)
+                let data = try await boundedHTTPSData(session: session, request: req)
                 let eps = try Self.decodeEpisodes(data, release: release)
-                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(url.host ?? "") release=\(release) -> \(eps.count) eps")
+                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(host) release=\(release) -> \(eps.count) eps")
                 return eps
             } catch {
                 lastError = error
-                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(url.host ?? "") release=\(release) err=\(NetworkFailureKind.classify(error).shortLabel)")
+                await OnlineSessionCache.shared.recordFailure(host: host, error: error)
+                DebugDiagnosticsStore.log("AniLibria", "stage=episodes domain=\(host) release=\(release) err=\(NetworkFailureKind.classify(error).shortLabel)")
             }
         }
         throw lastError
@@ -296,7 +306,7 @@ struct AniLibriaSource {
             let original = CatalogIdentity.nonblank(row.name.english)
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.mal?.id,
                                                        fallback: "anilibria:\(row.id)"), title: name,
-                                overview: row.description ?? "", poster: poster?.absoluteString,
+                                overview: MetadataTextCleaner.clean(row.description), poster: poster?.absoluteString,
                                 kind: kind, anime: true, year: row.year,
                                 rating: row.mal?.rating, episodeCount: row.episodes_total,
                                 aniLibriaIDs: allowed ? [row.id] : nil,
@@ -304,7 +314,7 @@ struct AniLibriaSource {
         }
     }
 
-    struct Episode: Decodable {
+    struct Episode: Decodable, Sendable {
         let id: String
         let name: String?
         let ordinal: Double

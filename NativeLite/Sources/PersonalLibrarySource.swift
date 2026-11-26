@@ -215,7 +215,7 @@ struct PersonalLibrarySource {
                       _ year: Int?, _ rating: Double?) -> LibraryItem? {
         guard PersonalConnection.safeID(id), !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return LibraryItem(id: "personal:\(connection.id.uuidString):\(id)", title: title,
-                           overview: about ?? "", kind: kind, year: year, rating: rating,
+                           overview: MetadataTextCleaner.clean(about), kind: kind, year: year, rating: rating,
                            personal: PersonalReference(provider: connection.provider, connectionID: connection.id, itemID: id))
     }
 

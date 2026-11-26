@@ -36,11 +36,13 @@ enum KodikStreamResolver {
         var activeEmbedURL = embedURL
 
         for candidateHost in hostCandidates {
+            guard await !OnlineSessionCache.shared.shouldSkip(host: candidateHost) else { continue }
             var comps = URLComponents(url: embedURL, resolvingAgainstBaseURL: false)
             comps?.scheme = "https"
             comps?.host = candidateHost
             guard let targetURL = comps?.url else { continue }
-            var pageReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            var pageReq = URLRequest(url: targetURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.5)
+            pageReq.httpShouldHandleCookies = false
             pageReq.setValue(userAgent, forHTTPHeaderField: "User-Agent")
             pageReq.setValue("https://anixart.tv/", forHTTPHeaderField: "Referer")
 
@@ -52,6 +54,7 @@ enum KodikStreamResolver {
                     break
                 }
             } catch {
+                await OnlineSessionCache.shared.recordFailure(host: candidateHost, error: error)
                 DebugDiagnosticsStore.log("Kodik", "stage=embed domain=\(candidateHost) error=\(NetworkFailureKind.classify(error).shortLabel)")
             }
         }
@@ -74,8 +77,11 @@ enum KodikStreamResolver {
         let bodyData = Data((bodyParts.percentEncodedQuery ?? "").utf8)
 
         for endpoint in endpoints {
-            guard let ftorURL = URL(string: endpoint) else { continue }
-            var req = URLRequest(url: ftorURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            guard let ftorURL = URL(string: endpoint),
+                  let ftorHost = ftorURL.host,
+                  await !OnlineSessionCache.shared.shouldSkip(host: ftorHost) else { continue }
+            var req = URLRequest(url: ftorURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            req.httpShouldHandleCookies = false
             req.httpMethod = "POST"
             req.httpBody = bodyData
             req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -150,7 +156,8 @@ struct AnixartSource {
     ]
 
     func search(queries: [String], season: Int? = nil, kind: MediaKind? = nil) async -> Release? {
-        for raw in queries.prefix(4) {
+        guard await !OnlineSessionCache.shared.shouldSkip(host: "api.anixart.tv") else { return nil }
+        for raw in queries.prefix(3) {
             let clean = raw
                 .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)"#, with: " ", options: .regularExpression)
                 .replacingOccurrences(of: "-", with: " ")
@@ -158,20 +165,26 @@ struct AnixartSource {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
             guard let url = URL(string: "https://api.anixart.tv/search/releases/0") else { continue }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
             req.httpMethod = "POST"
+            req.httpShouldHandleCookies = false
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": clean, "searchBy": 0])
 
             struct Response: Decodable { let content: [Release]? }
-            guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024),
-                  let decoded = try? JSONDecoder().decode(Response.self, from: data),
-                  let releases = decoded.content, !releases.isEmpty else { continue }
+            do {
+                let data = try await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024)
+                guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
+                      let releases = decoded.content, !releases.isEmpty else { continue }
 
-            if let picked = Self.pickBestRelease(from: releases, queries: queries, season: season, kind: kind) {
-                DebugDiagnosticsStore.log("Anixart", "matched '\(picked.title_ru ?? picked.title_original ?? "\(picked.id)")' (id=\(picked.id), season=\(season ?? 1))")
-                return picked
+                if let picked = Self.pickBestRelease(from: releases, queries: queries, season: season, kind: kind) {
+                    DebugDiagnosticsStore.log("Anixart", "matched '\(picked.title_ru ?? picked.title_original ?? "\(picked.id)")' (id=\(picked.id), season=\(season ?? 1))")
+                    return picked
+                }
+            } catch {
+                await OnlineSessionCache.shared.recordFailure(host: "api.anixart.tv", error: error)
+                break
             }
         }
         return nil

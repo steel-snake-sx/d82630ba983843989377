@@ -203,7 +203,7 @@ struct StremioSource {
             let reference = StremioReference(type: entry.type, itemID: meta.id,
                                              scope: CatalogIdentity.imdbID(meta.id) ? nil : endpoint.identity)
             return LibraryItem(id: reference.catalogID, title: title,
-                                overview: meta.description ?? "", poster: meta.poster.flatMap { httpsURL($0)?.absoluteString },
+                                overview: MetadataTextCleaner.clean(meta.description), poster: meta.poster.flatMap { httpsURL($0)?.absoluteString },
                                 trailer: meta.trailerURL, stremio: reference,
                                kind: entry.type == "movie" ? .movie : .series,
                                year: meta.releaseInfo?.value.flatMap { Int($0.prefix(4)) },
@@ -361,8 +361,20 @@ struct StremioSource {
     }
 
     private func decode<T: Decodable>(_ type: T.Type, at url: URL) async throws -> T {
-        let data = try await boundedHTTPSData(session: session, url: url)
-        return try JSONDecoder().decode(type, from: data)
+        if let host = url.host, await OnlineSessionCache.shared.shouldSkip(host: host) {
+            throw URLError(.timedOut)
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 7)
+        request.httpShouldHandleCookies = false
+        do {
+            let data = try await boundedHTTPSData(session: session, request: request)
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            if let host = url.host {
+                await OnlineSessionCache.shared.recordFailure(host: host, error: error)
+            }
+            throw error
+        }
     }
 }
 

@@ -38,15 +38,23 @@ struct CollapsSource {
 
         for path in paths {
             for host in Self.hosts {
-                guard let url = URL(string: "https://\(host)/embed/\(path)") else { continue }
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                guard await !OnlineSessionCache.shared.shouldSkip(host: host),
+                      let url = URL(string: "https://\(host)/embed/\(path)") else { continue }
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+                req.httpShouldHandleCookies = false
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
 
-                guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024),
-                      let html = String(data: data, encoding: .utf8),
-                      let parsed = Self.parseHTML(html) else { continue }
-                return parsed
+                do {
+                    let data = try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024)
+                    if let html = String(data: data, encoding: .utf8),
+                       let parsed = Self.parseHTML(html) {
+                        return parsed
+                    }
+                } catch {
+                    await OnlineSessionCache.shared.recordFailure(host: host, error: error)
+                    continue
+                }
             }
         }
         return nil

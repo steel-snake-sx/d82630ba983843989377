@@ -40,25 +40,38 @@ struct FilmixSource {
 
     func search(_ query: String) async -> [SearchEntry] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return [] }
+        guard !clean.isEmpty,
+              await !OnlineSessionCache.shared.shouldSkip(host: "filmixapp.cyou") else { return [] }
         guard var parts = URLComponents(string: "\(Self.host)/api/v2/search") else { return [] }
         parts.queryItems = authItems() + [.init(name: "story", value: clean)]
         guard let url = parts.url else { return [] }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        req.httpShouldHandleCookies = false
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024),
-              let entries = try? JSONDecoder().decode([SearchEntry].self, from: data) else { return [] }
-        return entries
+        do {
+            let data = try await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024)
+            return (try? JSONDecoder().decode([SearchEntry].self, from: data)) ?? []
+        } catch {
+            await OnlineSessionCache.shared.recordFailure(host: "filmixapp.cyou", error: error)
+            return []
+        }
     }
 
     func post(id: Int) async -> PostResponse? {
-        guard var parts = URLComponents(string: "\(Self.host)/api/v2/post/\(id)") else { return nil }
+        guard await !OnlineSessionCache.shared.shouldSkip(host: "filmixapp.cyou"),
+              var parts = URLComponents(string: "\(Self.host)/api/v2/post/\(id)") else { return nil }
         parts.queryItems = authItems()
         guard let url = parts.url else { return nil }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        req.httpShouldHandleCookies = false
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let data = try? await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024) else { return nil }
-        return try? JSONDecoder().decode(PostResponse.self, from: data)
+        do {
+            let data = try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024)
+            return try? JSONDecoder().decode(PostResponse.self, from: data)
+        } catch {
+            await OnlineSessionCache.shared.recordFailure(host: "filmixapp.cyou", error: error)
+            return nil
+        }
     }
 
     static func links(from post: PostResponse, season: Int?, episode: Int?) -> [MediaLink] {

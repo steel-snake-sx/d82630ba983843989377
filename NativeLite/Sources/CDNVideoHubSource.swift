@@ -59,8 +59,10 @@ struct CDNVideoHubPlayerSource {
         ].compactMap { $0 }
 
         for candidate in candidates {
-            guard let url = playlistURL(aggr: candidate.aggr, id: candidate.id) else { continue }
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            guard await !OnlineSessionCache.shared.shouldSkip(host: "plapi.cdnvideohub.com"),
+                  let url = playlistURL(aggr: candidate.aggr, id: candidate.id) else { continue }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+            request.httpShouldHandleCookies = false
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             do {
@@ -68,6 +70,7 @@ struct CDNVideoHubPlayerSource {
                 let decoded = try JSONDecoder().decode(Playlist.self, from: data)
                 if !decoded.items.isEmpty { return decoded }
             } catch {
+                await OnlineSessionCache.shared.recordFailure(host: "plapi.cdnvideohub.com", error: error)
                 continue
             }
         }
@@ -94,7 +97,8 @@ struct CDNVideoHubPlayerSource {
 
     private func fetchVideoLinks(vkID: String, voice: String) async -> [MediaLink] {
         guard let url = videoURL(vkID: vkID) else { return [] }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         guard let data = try? await boundedHTTPSData(session: session, request: request, limit: 512 * 1024),

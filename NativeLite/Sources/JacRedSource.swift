@@ -27,8 +27,11 @@ struct JacRedSource {
             for base in Self.mirrors {
                 guard var parts = URLComponents(string: base) else { continue }
                 parts.queryItems = [.init(name: "search", value: String(trimmed.prefix(100)))]
-                guard let url = parts.url else { continue }
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+                guard let url = parts.url,
+                      let host = url.host,
+                      await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+                req.httpShouldHandleCookies = false
                 req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
                 do {
@@ -38,14 +41,13 @@ struct JacRedSource {
                     let entries = try JSONDecoder().decode([Entry].self, from: data)
                     let links = Self.convert(entries, queries: queries, year: year, isSeries: isSeries)
                     if !links.isEmpty {
-                        if let host = url.host {
-                            await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "JacRed") }
-                        }
-                        DebugDiagnosticsStore.log("JacRed", "domain=\(url.host ?? "") query='\(trimmed)' -> \(links.count) раздач")
+                        await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "JacRed") }
+                        DebugDiagnosticsStore.log("JacRed", "domain=\(host) query='\(trimmed)' -> \(links.count) раздач")
                         return links
                     }
                 } catch {
-                    DebugDiagnosticsStore.log("JacRed", "domain=\(url.host ?? "") error=\(NetworkFailureKind.classify(error).shortLabel)")
+                    await OnlineSessionCache.shared.recordFailure(host: host, error: error)
+                    DebugDiagnosticsStore.log("JacRed", "domain=\(host) error=\(NetworkFailureKind.classify(error).shortLabel)")
                 }
             }
         }

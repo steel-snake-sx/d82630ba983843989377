@@ -68,21 +68,30 @@ struct HDRezkaSource {
 
     /// Well-known HDRezka translator IDs used as direct API fallback when HTML detail pages return 403/Anubis.
     static let knownTranslators: [(id: String, name: String)] = [
-        ("238", "Оригинал (+субтитры)"),
         ("56", "Дубляж"),
-        ("105", "AniLibria"),
-        ("376", "Студийная Банда"),
-        ("110", "LostFilm"),
+        ("238", "Оригинал (+субтитры)"),
         ("111", "HDRezka Studio"),
+        ("110", "LostFilm"),
+        ("376", "Студийная Банда"),
+        ("105", "AniLibria"),
+        ("3", "Red Head Sound"),
+        ("35", "Пифагор"),
+        ("53", "Профессиональный (многоголосый)"),
+        ("82", "Кубик в Кубе"),
         ("59", "NewStudio"),
         ("66", "AlexFilm"),
-        ("82", "Кубик в Кубе"),
-        ("35", "Пифагор"),
-        ("3", "Red Head Sound"),
-        ("1", "Русский (по умолчанию)"),
+        ("70", "Jaskier"),
+        ("145", "TVShows"),
+        ("60", "BaibaKo"),
+        ("87", "NewStation"),
+        ("18", "AniDUB"),
         ("37", "AnimeVost"),
-        ("259", "Dream Cast")
+        ("259", "Dream Cast"),
+        ("366", "AniStar"),
+        ("21", "Украинский дубляж"),
+        ("1", "Русский (по умолчанию)")
     ]
+    private static let androidAppVersion = "2.2.5"
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let trashTokens = [
         "$$!!@$$@^!@#$$@",
@@ -110,8 +119,9 @@ struct HDRezkaSource {
         let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !user.isEmpty, !password.isEmpty else { throw AuthError.invalidCredentials }
         let loginURL = mirror.appendingPathComponent("ajax/login/")
-        var req = URLRequest(url: loginURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        var req = URLRequest(url: loginURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(mirror.absoluteString + "/", forHTTPHeaderField: "Referer")
         req.setValue(mirror.absoluteString, forHTTPHeaderField: "Origin")
@@ -119,7 +129,7 @@ struct HDRezkaSource {
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         if mirror.host?.localizedCaseInsensitiveContains("hdrzk") == true {
             req.setValue("1", forHTTPHeaderField: "X-Hdrezka-Android-App")
-            req.setValue("2.2.2", forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
+            req.setValue(androidAppVersion, forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
         }
 
         var parts = URLComponents()
@@ -149,7 +159,12 @@ struct HDRezkaSource {
         let storedCookies = session.configuration.httpCookieStorage?.cookies(for: mirror) ?? []
         var merged: [String: String] = [:]
         for c in storedCookies + responseCookies {
-            merged[c.name] = c.value
+            let val = c.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !val.isEmpty, val.lowercased() != "deleted" {
+                merged[c.name] = val
+            } else {
+                merged.removeValue(forKey: c.name)
+            }
         }
         let header = merged.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; ")
         DebugDiagnosticsStore.log("HDRezka", "login cookies captured: \(merged.keys.sorted().joined(separator: ", "))")
@@ -172,22 +187,25 @@ struct HDRezkaSource {
     // MARK: - Search & Page Parsing
 
     func search(_ query: String) async throws -> [SearchResult] {
-        let variants = Self.queryVariants(for: query)
-        var lastError: Error?
+        let variants = Array(Self.queryVariants(for: query).prefix(4))
         var combined: [SearchResult] = []
         var seenURLs = Set<URL>()
 
+        // 1. Live AJAX search first across clean query variants (fast ~150ms JSON/HTML snippet).
         for q in variants {
-            // 1. Live AJAX search (/engine/ajax/search.php/ — reliable on hdrzk.org even when HTML search has AMSP stub)
             let ajaxResults = await ajaxSearch(q)
             if !ajaxResults.isEmpty {
                 DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") query='\(q)' -> \(ajaxResults.count) items")
                 for r in ajaxResults where seenURLs.insert(r.url).inserted {
                     combined.append(r)
                 }
+                return combined
             }
+        }
 
-            // 2. Standard HTML search
+        // 2. HTML search only if AJAX search yielded no results.
+        var lastError: Error?
+        for q in variants.prefix(2) {
             var parts = URLComponents(url: mirror.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)!
             parts.queryItems = [
                 .init(name: "do", value: "search"),
@@ -202,13 +220,12 @@ struct HDRezkaSource {
                     for r in parsed where seenURLs.insert(r.url).inserted {
                         combined.append(r)
                     }
+                    if !combined.isEmpty { return combined }
                 } catch {
                     lastError = error
                     DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' error=\(NetworkFailureKind.classify(error).shortLabel)")
                 }
             }
-
-            if !combined.isEmpty { return combined }
         }
         if let lastError { throw lastError }
         return []
@@ -240,55 +257,104 @@ struct HDRezkaSource {
     }
 
     /// Direct `/ajax/get_cdn_series/?t=...` fallback when HTML detail page returns HTTP 403/Anubis.
-    /// Probes known HDRezka translator IDs using `get_episodes` (series) or `get_movie` (movies).
-    func resolveDirectByFilmID(filmID: String, pageURL: URL, isSeries: Bool, season: Int?, episode: Int?) async -> (links: [MediaLink], authRequired: Bool) {
-        let s = String(season ?? 1)
+    /// Probes known HDRezka translator IDs with bounded concurrency to avoid nginx rate limits.
+    func resolveDirectByFilmID(
+        filmID: String,
+        pageURL: URL,
+        isSeries: Bool,
+        season: Int?,
+        episode: Int?,
+        alternateSeason: Int? = nil
+    ) async -> (links: [MediaLink], authRequired: Bool) {
+        let primarySeason = String(season ?? 1)
         let e = String(episode ?? 1)
+        let resPrimary = await probeTranslators(
+            Self.knownTranslators.map { Translator(id: $0.id, name: $0.name, isCamrip: "0", isAds: "0", isDirector: "0") },
+            filmID: filmID,
+            pageURL: pageURL,
+            favs: "",
+            isSeries: isSeries,
+            season: primarySeason,
+            episode: e
+        )
+        if !resPrimary.links.isEmpty || !isSeries {
+            DebugDiagnosticsStore.log("HDRezka", "stage=directAjaxFallback domain=\(mirror.host ?? "") filmID=\(filmID) s=\(primarySeason) e=\(e) -> \(resPrimary.links.count) streams, authRequired=\(resPrimary.authRequired)")
+            return resPrimary
+        }
+        if let alt = alternateSeason, String(alt) != primarySeason {
+            let resAlt = await probeTranslators(
+                Self.knownTranslators.map { Translator(id: $0.id, name: $0.name, isCamrip: "0", isAds: "0", isDirector: "0") },
+                filmID: filmID,
+                pageURL: pageURL,
+                favs: "",
+                isSeries: true,
+                season: String(alt),
+                episode: e
+            )
+            DebugDiagnosticsStore.log("HDRezka", "stage=directAjaxFallbackAlt domain=\(mirror.host ?? "") filmID=\(filmID) s=\(alt) e=\(e) -> \(resAlt.links.count) streams")
+            return resAlt
+        }
+        return resPrimary
+    }
+
+    func probeTranslators(
+        _ translators: [Translator],
+        filmID: String,
+        pageURL: URL,
+        favs: String,
+        isSeries: Bool,
+        season: String,
+        episode: String
+    ) async -> (links: [MediaLink], authRequired: Bool) {
+        guard !translators.isEmpty else { return ([], false) }
         var collected: [MediaLink] = []
         var authRequired = false
-
+        // Sliding window of max 2 concurrent AJAX calls prevents hdrzk.org nginx flood/429 drops.
+        let maxConcurrent = 2
         await withTaskGroup(of: ([MediaLink], Bool).self) { group in
-            for known in Self.knownTranslators {
+            var nextIndex = 0
+            func enqueueNext() {
+                guard nextIndex < translators.count else { return }
+                let tr = translators[nextIndex]
+                nextIndex += 1
                 group.addTask {
-                    let tr = Translator(id: known.id, name: known.name, isCamrip: "0", isAds: "0", isDirector: "0")
                     if isSeries {
-                        let res = await self.resolveAJAXWithMeta(
+                        return await self.resolveAJAXWithMeta(
                             formItems: [
                                 .init(name: "id", value: filmID),
                                 .init(name: "translator_id", value: tr.id),
-                                .init(name: "season", value: s),
-                                .init(name: "episode", value: e),
-                                .init(name: "favs", value: ""),
+                                .init(name: "season", value: season),
+                                .init(name: "episode", value: episode),
+                                .init(name: "favs", value: favs),
                                 .init(name: "action", value: "get_stream")
                             ],
                             referer: pageURL.absoluteString,
                             voice: tr.name
                         )
-                        return res
                     } else {
-                        let res = await self.resolveAJAXWithMeta(
+                        return await self.resolveAJAXWithMeta(
                             formItems: [
                                 .init(name: "id", value: filmID),
                                 .init(name: "translator_id", value: tr.id),
-                                .init(name: "is_camrip", value: "0"),
-                                .init(name: "is_ads", value: "0"),
-                                .init(name: "is_director", value: "0"),
-                                .init(name: "favs", value: ""),
+                                .init(name: "is_camrip", value: tr.isCamrip),
+                                .init(name: "is_ads", value: tr.isAds),
+                                .init(name: "is_director", value: tr.isDirector),
+                                .init(name: "favs", value: favs),
                                 .init(name: "action", value: "get_movie")
                             ],
                             referer: pageURL.absoluteString,
                             voice: tr.name
                         )
-                        return res
                     }
                 }
             }
+            for _ in 0..<min(maxConcurrent, translators.count) { enqueueNext() }
             for await (links, needsAuth) in group {
                 collected.append(contentsOf: links)
                 if needsAuth { authRequired = true }
+                enqueueNext()
             }
         }
-        DebugDiagnosticsStore.log("HDRezka", "stage=directAjaxFallback domain=\(mirror.host ?? "") filmID=\(filmID) s=\(s) e=\(e) -> \(collected.count) streams, authRequired=\(authRequired)")
         return (collected, authRequired)
     }
 
@@ -409,12 +475,13 @@ struct HDRezkaSource {
     private func applyAppHeadersIfNeeded(_ req: inout URLRequest, forceAppHeaders: Bool = false) {
         if forceAppHeaders || mirror.host?.localizedCaseInsensitiveContains("hdrzk") == true {
             req.setValue("1", forHTTPHeaderField: "X-Hdrezka-Android-App")
-            req.setValue("2.2.2", forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
+            req.setValue(Self.androidAppVersion, forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
         }
     }
 
     private func fetchHTML(url: URL, referer: String) async throws -> String {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        req.httpShouldHandleCookies = false
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         req.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
@@ -439,8 +506,9 @@ struct HDRezkaSource {
     }
 
     private func postForm(url: URL, formQuery: String, referer: String) async throws -> Data {
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
         req.httpBody = Data(formQuery.utf8)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(referer, forHTTPHeaderField: "Referer")
@@ -467,22 +535,31 @@ struct HDRezkaSource {
     static func queryVariants(for query: String) -> [String] {
         let base = query
             .replacingOccurrences(of: #"\[[^\]]*\]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty else { return [] }
-        var out: [String] = [base]
-        let noYo = base.replacingOccurrences(of: "ё", with: "е").replacingOccurrences(of: "Ё", with: "Е")
-        if noYo != base { out.append(noYo) }
-        if let split = base.range(of: #"[:—]"#, options: .regularExpression) {
-            let short = String(base[..<split.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !short.isEmpty && !out.contains(short) { out.append(short) }
+        var out: [String] = []
+        func add(_ s: String) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !out.contains(trimmed) { out.append(trimmed) }
         }
-        let words = base.split(whereSeparator: \.isWhitespace).map(String.init)
-        if words.count >= 4, let keyword = words.max(by: { $0.count < $1.count }), keyword.count >= 5 {
-            // Useful when word order differs across databases (e.g. "Провожающая в последний путь Фрирен" -> "Фрирен").
-            let cleanKeyword = keyword.trimmingCharacters(in: .punctuationCharacters)
-            if !cleanKeyword.isEmpty && !out.contains(cleanKeyword) {
-                out.append(cleanKeyword)
-            }
+        add(base)
+        let withoutSeason = base
+            .replacingOccurrences(of: #"(?i)\s+(?:\d+(?:st|nd|rd|th)?\s+season|season\s+\d+|\d+\s+сезон|\d+)$"#, with: "", options: .regularExpression)
+        add(withoutSeason)
+        let noYo = base.replacingOccurrences(of: "ё", with: "е").replacingOccurrences(of: "Ё", with: "Е")
+        add(noYo)
+        if let split = base.range(of: #"[:—]"#, options: .regularExpression) {
+            add(String(base[..<split.lowerBound]))
+        }
+        let words = withoutSeason.split(whereSeparator: \.isWhitespace)
+            .map { String($0).trimmingCharacters(in: .punctuationCharacters) }
+            .filter { $0.count >= 5 }
+        if words.count >= 3, let trailing = words.last {
+            // Useful when word order differs across databases (e.g. "... путь Фрирен" -> "Фрирен").
+            add(trailing)
+        } else if words.count >= 4, let longest = words.max(by: { $0.count < $1.count }) {
+            add(longest)
         }
         return out
     }
@@ -508,7 +585,9 @@ struct HDRezkaSource {
         for seg in segments {
             let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("["), let close = trimmed.firstIndex(of: "]") else { continue }
-            let label = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let rawLabel = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let label = MetadataTextCleaner.cleanQualityLabel(rawLabel)
+            guard !label.isEmpty else { continue }
             let urlsPart = String(trimmed[trimmed.index(after: close)...])
             let candidates = urlsPart.components(separatedBy: " or ").map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -652,25 +731,36 @@ struct HDRezkaSource {
                            otherParts: otherParts, isBlocked: blocked)
     }
 
-    private static func parseTranslators(in html: String) -> [Translator] {
-        let pattern = #"<li\b([^>]*\bb-translator__item\b[^>]*)>(.*?)</li>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
-            guard let attrR = Range(m.range(at: 1), in: html),
-                  let bodyR = Range(m.range(at: 2), in: html) else { return nil }
+    static func parseTranslators(in html: String) -> [Translator] {
+        // Match <li>, <a>, <div>, or <span> translator items across both classic and mobile/premium templates.
+        let pattern = #"<(li|a|div|span)\b([^>]*\bdata-translator_id\s*=\s*['"]?\d+['"]?[^>]*)>([\s\S]*?)</\1>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
+        var seen = Set<String>()
+        var translators: [Translator] = []
+        for m in regex.matches(in: html, range: NSRange(html.startIndex..., in: html)) {
+            guard let attrR = Range(m.range(at: 2), in: html),
+                  let bodyR = Range(m.range(at: 3), in: html) else { continue }
             let attrs = String(html[attrR])
-            guard let id = firstCapture(#"data-translator_id="(\d+)""#, in: attrs) else { return nil }
-            let name = firstCapture(#"title="([^"]+)""#, in: attrs)
-                ?? stripTags(String(html[bodyR])).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { return nil }
-            return Translator(
+            let body = String(html[bodyR])
+            guard let id = firstCapture(#"data-translator_id\s*=\s*['"]?(\d+)['"]?"#, in: attrs) else { continue }
+            let attrTitle = firstCapture(#"title\s*=\s*['"]([^'"]+)['"]"#, in: attrs)
+                .map { MetadataTextCleaner.cleanQualityLabel($0) }
+            let bodyText = MetadataTextCleaner.cleanQualityLabel(body)
+            let imgAlt = firstCapture(#"<img\b[^>]*\balt\s*=\s*['"]([^'"]+)['"]"#, in: body)
+                .map { MetadataTextCleaner.cleanQualityLabel($0) }
+            let rawName = [attrTitle, bodyText, imgAlt]
+                .compactMap { $0 }
+                .first { !$0.isEmpty } ?? ""
+            guard !rawName.isEmpty, seen.insert(id).inserted else { continue }
+            translators.append(Translator(
                 id: id,
-                name: name,
-                isCamrip: firstCapture(#"data-camrip="([^"]*)""#, in: attrs) ?? "0",
-                isAds: firstCapture(#"data-ads="([^"]*)""#, in: attrs) ?? "0",
-                isDirector: firstCapture(#"data-director="([^"]*)""#, in: attrs) ?? "0"
-            )
+                name: rawName,
+                isCamrip: firstCapture(#"data-camrip\s*=\s*['"]?([^'"\s>]*)['"]?"#, in: attrs) ?? "0",
+                isAds: firstCapture(#"data-ads\s*=\s*['"]?([^'"\s>]*)['"]?"#, in: attrs) ?? "0",
+                isDirector: firstCapture(#"data-director\s*=\s*['"]?([^'"\s>]*)['"]?"#, in: attrs) ?? "0"
+            ))
         }
+        return translators
     }
 
     private static func parseSeasons(in html: String) -> [(id: String, name: String)] {
@@ -728,6 +818,6 @@ struct HDRezkaSource {
     }
 
     private static func stripTags(_ text: String) -> String {
-        text.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        MetadataTextCleaner.cleanQualityLabel(text)
     }
 }

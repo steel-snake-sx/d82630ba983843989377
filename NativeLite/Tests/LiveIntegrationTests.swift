@@ -43,8 +43,32 @@ final class LiveIntegrationTests: XCTestCase {
         XCTAssertTrue(direct.links.allSatisfy { httpsURL($0.url) != nil })
 
         // Verify Frieren search finds [ТВ-1] / [ТВ-2] and Black Clover finds [ТВ-1]
-        let frierenResults = try await source.search("Фрирен")
+        let frierenResults = try await source.search("Провожающая в последний путь Фрирен 2")
         XCTAssertFalse(frierenResults.isEmpty)
+        let frieren2Item = LibraryItem(
+            id: "shiki:59978",
+            title: "Провожающая в последний путь Фрирен 2",
+            kind: .series,
+            anime: true,
+            year: 2026,
+            originalTitle: "Sousou no Frieren 2nd Season"
+        )
+        let s2 = TitleMatching.effectiveSeason(for: frieren2Item, selectedSeason: 1)
+        let frieren2Match = try XCTUnwrap(OnlineResolver.pickRezkaMatch(
+            from: frierenResults,
+            titles: OnlineResolver.titleCandidates(for: frieren2Item),
+            year: 2026,
+            season: s2
+        ))
+        XCTAssertTrue(frieren2Match.id == "85860" || frieren2Match.title.contains("ТВ-2"), "Expected Frieren [ТВ-2], got \(frieren2Match.title)")
+
+        // Verify Iron Man (id=242) yields multiple clean translators (not just 238) and zero raw HTML in quality
+        let ironManURL = URL(string: "https://hdrzk.org/films/action/242-zheleznyy-chelovek-2008.html")!
+        let ironMan = await source.resolveDirectByFilmID(filmID: "242", pageURL: ironManURL, isSeries: false, season: nil, episode: nil)
+        let voices = Set(ironMan.links.compactMap(\.voice))
+        XCTAssertGreaterThanOrEqual(voices.count, 2, "Expected multiple voices on Iron Man 242, got \(voices)")
+        XCTAssertTrue(ironMan.links.allSatisfy { !($0.quality ?? "").contains("<") })
+
         let blackCloverResults = try await source.search("Чёрный клевер")
         XCTAssertFalse(blackCloverResults.isEmpty)
     }

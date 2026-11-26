@@ -30,6 +30,7 @@ struct MediaDetailScreen: View {
     @State private var detailsLoaded = false
     @State private var detailWarnings: [String] = []
     @State private var resolution: Resolution?
+    @State private var resolvingRequest: Lookup?
     @State private var filters = Filters()
     @State private var continuation: Continuation?
     @State private var unavailableContinuation: Episode.ID?
@@ -149,7 +150,7 @@ struct MediaDetailScreen: View {
                 episodeSelector
                 streams(for: request)
                 catalogArtwork
-                let summary = metadata?.description ?? item.overview
+                let summary = MetadataTextCleaner.clean(metadata?.description ?? item.overview)
                 if !summary.isEmpty {
                     Section("Описание") {
                         Text(summary).font(.subheadline).lineSpacing(4)
@@ -252,6 +253,7 @@ struct MediaDetailScreen: View {
         guard selection != target else { return }
         filters = Filters()
         resolution = nil
+        resolvingRequest = nil
         continuation = nil
         unavailableContinuation = nil
         selection = target
@@ -293,7 +295,7 @@ struct MediaDetailScreen: View {
                 Button {
                     var copy = item
                     copy.poster = (metadata?.poster ?? item.poster).flatMap { httpsURL($0)?.absoluteString }
-                    copy.overview = metadata?.description ?? item.overview
+                    copy.overview = MetadataTextCleaner.clean(metadata?.description ?? item.overview)
                     copy.trailer = metadata?.trailerURL ?? item.trailer
                     toggleSaved(copy)
                 } label: {
@@ -351,12 +353,14 @@ struct MediaDetailScreen: View {
     private func streams(for request: Lookup) -> some View {
         let episode = request.episodeID.flatMap(navigation.episode)
         let current = resolution?.request == request ? resolution : nil
-        let busy = !request.loaded || (request.needsResolution && current == nil)
+        let activeResolving = resolvingRequest == request
         let local: [Variant] = requiresEpisode
             ? episode.map { entry in entry.links.map { Variant(source: .track(entry.id.track), link: $0) } } ?? []
             : catalogVariants + movieVariants
         var seen = Set<Variant>()
         let allVariants = (local + (current?.variants ?? [])).filter { seen.insert($0).inserted }
+        let busy = !request.loaded || (request.needsResolution && current == nil)
+        let stillLoadingMore = request.loaded && request.needsResolution && activeResolving && !allVariants.isEmpty
         let qualitySettings = (try? JSONDecoder().decode(DisplayQualitySettings.self, from: qualityFilterData))
             ?? DisplayQualitySettings.load()
         let variants = DisplayQualityFilter.apply(
@@ -380,7 +384,16 @@ struct MediaDetailScreen: View {
         let savedChoice = showingHistoryChoice && initialEpisode == request.episodeID?.historyID
             && (!requiresEpisode || episode != nil) ? initialVariant : nil
         return Section("Смотреть") {
-            if busy { ProgressView("Поиск вариантов просмотра…") }
+            if busy {
+                ProgressView("Поиск вариантов просмотра…")
+            } else if stillLoadingMore {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Поиск других источников…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let unavailableContinuation, unavailableContinuation == request.episodeID {
                 Text("Та же версия серии недоступна или не определилась однозначно. Выбери вариант вручную.")
                     .foregroundStyle(.secondary)
@@ -393,12 +406,12 @@ struct MediaDetailScreen: View {
                     } label: {
                         Label("Открыть сохранённый вариант", systemImage: "play.circle")
                     }
-                } else {
+                } else if !activeResolving {
                     Text("Сохранённый вариант недоступен или не определился однозначно.")
                         .foregroundStyle(.secondary)
                 }
             }
-            if allVariants.isEmpty && !busy {
+            if allVariants.isEmpty && !busy && !activeResolving {
                 Text(!navigation.tracks.isEmpty && episode == nil
                      ? "Выбери серию, чтобы увидеть источники." : "Нет доступных вариантов просмотра.")
                      .foregroundStyle(.secondary)
@@ -692,17 +705,20 @@ struct MediaDetailScreen: View {
             }
             return nil
         }()
-        if imdbCandidate == nil, let tmdbID = item.catalogTMDBID ?? Self.extractTMDBID(from: item.id) {
-            imdbCandidate = await TMDBCatalog(session: session, token: tmdbToken)
-                .externalIMDbID(tmdbID: tmdbID, isSeries: item.kind == .series)
-        }
-        if item.kind == .series, episodes.isEmpty,
-           let tmdbID = item.catalogTMDBID ?? Self.extractTMDBID(from: item.id) {
-            let seasons = await TMDBCatalog(session: session, token: tmdbToken).tvSeasons(tmdbID: tmdbID)
-            for s in seasons {
-                for ep in 1...min(s.episodeCount, 200) {
-                    episodes.append(Episode(id: .init(track: .catalog(label: "Серии"), value: "\(s.season):\(ep)"),
-                                            season: String(s.season), number: String(ep), title: nil))
+        if let tmdbID = item.catalogTMDBID ?? Self.extractTMDBID(from: item.id) {
+            let tmdb = TMDBCatalog(session: session, token: tmdbToken)
+            let needIMDb = (imdbCandidate == nil)
+            let needSeasons = (item.kind == .series && episodes.isEmpty)
+            async let fetchedIMDb: String? = needIMDb ? tmdb.externalIMDbID(tmdbID: tmdbID, isSeries: item.kind == .series) : nil
+            async let fetchedSeasons: [(season: Int, episodeCount: Int)] = needSeasons ? tmdb.tvSeasons(tmdbID: tmdbID) : []
+            if needIMDb { imdbCandidate = await fetchedIMDb }
+            if needSeasons {
+                let seasons = await fetchedSeasons
+                for s in seasons {
+                    for ep in 1...min(s.episodeCount, 200) {
+                        episodes.append(Episode(id: .init(track: .catalog(label: "Серии"), value: "\(s.season):\(ep)"),
+                                                season: String(s.season), number: String(ep), title: nil))
+                    }
                 }
             }
         }
@@ -732,27 +748,10 @@ struct MediaDetailScreen: View {
 
     @MainActor private func refresh(_ request: Lookup) async {
         guard request.loaded, request.needsResolution, request == lookup, !Task.isCancelled else { return }
+        resolvingRequest = request
         var results: [Variant] = []
         var problems: [String] = []
-        if request.catalog, let resolveCatalogLinks {
-            do {
-                let links = try await resolveCatalogLinks()
-                results += links.map { Variant(source: .catalog, link: $0) }
-            } catch {
-                problems.append("Каталог: не удалось обновить ссылки.")
-            }
-        }
-        if let personalItemID = request.personalID, let personalConnection = matchingPersonalConnection {
-            do {
-                let source = PersonalLibrarySource(session: session, connection: personalConnection)
-                let links = try await source.streams(for: personalItemID, episode: request.episodeID != nil)
-                let track = Track.personal(provider: personalConnection.provider, connection: personalConnection.id)
-                results += links.map { Variant(source: .track(track), link: $0) }
-                if links.isEmpty { problems.append("Нет версии для прямого воспроизведения на iOS.") }
-            } catch {
-                problems.append("\(personalConnection.provider.rawValue): не удалось получить видео.")
-            }
-        }
+
         let stremioTarget: (ref: StremioReference, videoID: String?)? = {
             if let reference = item.stremio, let stremioID = request.stremioID {
                 return (StremioReference(type: reference.type, itemID: stremioID, scope: reference.scope),
@@ -772,46 +771,115 @@ struct MediaDetailScreen: View {
             }
             return nil
         }()
-        if let target = stremioTarget {
-            let streamReference = StremioReference(type: target.ref.type, itemID: target.videoID ?? target.ref.itemID)
-            for endpoint in target.ref.allowedEndpoints(endpoints) {
-                guard !Task.isCancelled else { return }
-                let source = StremioSource(session: session, endpoint: endpoint)
-                do {
-                    let manifest = try await source.manifest()
-                    if manifest.provides("stream", item: streamReference) {
-                        let links = try await source.streams(target.ref, videoID: target.videoID)
-                        let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let label = name.isEmpty ? endpoint.manifest.host ?? "Stremio" : String(name.prefix(120))
-                        results += links.map { Variant(source: .addon(manifestDigest: endpoint.identity, name: label), link: $0) }
-                    }
-                } catch {
-                    problems.append("\(endpoint.manifest.host ?? "Stremio"): источник недоступен.")
-                }
-            }
-        }
-        if request.publicMedia {
-            guard !Task.isCancelled else { return }
-            do {
-                let links = try await PublicMediaSource(session: session).streams(for: item.id)
-                results += links.map { Variant(source: .publicMedia, link: $0) }
-            } catch {
-                problems.append("\(PublicMediaSource.name): видео недоступно.")
-            }
-        }
+
         let selectedEpisode = request.episodeID.flatMap(navigation.episode)
         let seasonNum = selectedEpisode.flatMap { $0.season.flatMap(Int.init) ?? 1 }
         let episodeNum = selectedEpisode.flatMap { $0.number.flatMap(Int.init) }
-        if !requiresEpisode || episodeNum != nil {
-            let online = await OnlineResolver(session: session, config: request.onlineConfig)
-                .resolveStreams(for: item, imdbID: request.imdbID, season: seasonNum, episode: episodeNum)
-            guard !Task.isCancelled else { return }
-            for entry in online.variants {
-                results.append(Variant(source: .online(name: entry.sourceName), link: entry.link))
+        let runOnline = !requiresEpisode || episodeNum != nil
+
+        let updates = AsyncStream<([Variant], String?)> { continuation in
+            let worker = Task {
+                await withTaskGroup(of: Void.self) { group in
+                    if request.catalog, let resolveCatalogLinks {
+                        group.addTask {
+                            do {
+                                let links = try await resolveCatalogLinks()
+                                continuation.yield((links.map { Variant(source: .catalog, link: $0) }, nil))
+                            } catch {
+                                continuation.yield(([], "Каталог: не удалось обновить ссылки."))
+                            }
+                        }
+                    }
+
+                    if let personalItemID = request.personalID, let personalConnection = matchingPersonalConnection {
+                        group.addTask {
+                            do {
+                                let source = PersonalLibrarySource(session: session, connection: personalConnection)
+                                let links = try await source.streams(for: personalItemID, episode: request.episodeID != nil)
+                                let track = Track.personal(provider: personalConnection.provider, connection: personalConnection.id)
+                                continuation.yield((
+                                    links.map { Variant(source: .track(track), link: $0) },
+                                    links.isEmpty ? "Нет версии для прямого воспроизведения на iOS." : nil
+                                ))
+                            } catch {
+                                continuation.yield(([], "\(personalConnection.provider.rawValue): не удалось получить видео."))
+                            }
+                        }
+                    }
+
+                    if let target = stremioTarget {
+                        let streamReference = StremioReference(type: target.ref.type, itemID: target.videoID ?? target.ref.itemID)
+                        for endpoint in target.ref.allowedEndpoints(endpoints) {
+                            group.addTask {
+                                guard !Task.isCancelled else { return }
+                                let source = StremioSource(session: session, endpoint: endpoint)
+                                do {
+                                    let manifest = try await source.manifest()
+                                    if manifest.provides("stream", item: streamReference) {
+                                        let links = try await source.streams(target.ref, videoID: target.videoID)
+                                        let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let label = name.isEmpty ? endpoint.manifest.host ?? "Stremio" : String(name.prefix(120))
+                                        continuation.yield((
+                                            links.map { Variant(source: .addon(manifestDigest: endpoint.identity, name: label), link: $0) },
+                                            nil
+                                        ))
+                                    }
+                                } catch {
+                                    continuation.yield(([], "\(endpoint.manifest.host ?? "Stremio"): источник недоступен."))
+                                }
+                            }
+                        }
+                    }
+
+                    if request.publicMedia {
+                        group.addTask {
+                            guard !Task.isCancelled else { return }
+                            do {
+                                let links = try await PublicMediaSource(session: session).streams(for: item.id)
+                                continuation.yield((links.map { Variant(source: .publicMedia, link: $0) }, nil))
+                            } catch {
+                                continuation.yield(([], "\(PublicMediaSource.name): видео недоступно."))
+                            }
+                        }
+                    }
+
+                    if runOnline {
+                        let resolver = OnlineResolver(session: session, config: request.onlineConfig)
+                        let currentItem = item
+                        let imdbID = request.imdbID
+                        group.addTask {
+                            for await entry in resolver.streamResolve(for: currentItem, imdbID: imdbID, season: seasonNum, episode: episodeNum) {
+                                if Task.isCancelled { break }
+                                let variants = entry.links.map { Variant(source: .online(name: entry.sourceName), link: $0) }
+                                continuation.yield((variants, entry.warning))
+                            }
+                        }
+                    }
+                }
+                continuation.finish()
             }
-            problems.append(contentsOf: online.warnings)
+            continuation.onTermination = { _ in
+                worker.cancel()
+            }
         }
+
+        for await (batch, warning) in updates {
+            guard !Task.isCancelled, request == lookup else { return }
+            guard !batch.isEmpty || warning != nil else { continue }
+            results += batch
+            if let warning { problems.append(warning) }
+            resolution = Resolution(request: request, variants: results, warnings: problems)
+            if let pending = continuation,
+               pending.target == request.episodeID,
+               pending.preference?.uniqueMatch(in: results, identifiedBy: { $0.preference }) != nil {
+                continuePlayback(for: request, resolved: results)
+            }
+        }
+
         guard !Task.isCancelled, request == lookup else { return }
+        if resolvingRequest == request {
+            resolvingRequest = nil
+        }
         resolution = Resolution(request: request, variants: results, warnings: problems)
         continuePlayback(for: request, resolved: results)
     }

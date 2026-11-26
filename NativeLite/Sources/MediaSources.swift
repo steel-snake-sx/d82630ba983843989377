@@ -249,7 +249,7 @@ struct MediaFeed {
                 throw MediaLocationError.invalidCatalog
             }
             return LibraryItem(id: namespace + row.id, title: row.title,
-                               overview: row.overview ?? "", poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
+                               overview: MetadataTextCleaner.clean(row.overview), poster: row.poster.flatMap { httpsURL($0)?.absoluteString },
                                sources: (row.sources ?? []).filter { (try? PlaybackLocation($0.url)) != nil },
                                trailer: row.trailer.flatMap { httpsURL($0)?.absoluteString },
                                kind: row.kind.flatMap(MediaKind.init(rawValue:)), year: row.year,
@@ -411,7 +411,7 @@ struct TMDBCatalog {
                   let title = $0.title ?? $0.name else { return nil }
             let isAnime = isAnimeShelf || ($0.genre_ids?.contains(16) == true && mediaType == "tv")
             return LibraryItem(id: "tmdb:\(mediaType):\($0.id)", title: title,
-                               overview: $0.overview ?? "", poster: artwork($0.poster_path, width: 342),
+                               overview: MetadataTextCleaner.clean($0.overview), poster: artwork($0.poster_path, width: 342),
                                kind: mediaType == "movie" ? .movie : .series,
                                anime: isAnime ? true : nil,
                                year: ($0.release_date ?? $0.first_air_date).flatMap { Int($0.prefix(4)) },

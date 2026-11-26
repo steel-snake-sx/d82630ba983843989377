@@ -93,6 +93,106 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertEqual(ajaxParsed.first?.year, 1999)
         XCTAssertEqual(ajaxParsed.first?.url.host, "hdrzk.org")
 
-        XCTAssertEqual(HDRezkaSource.queryVariants(for: "Зелёная миля"), ["Зелёная миля", "Зеленая миля"])
+        XCTAssertEqual(HDRezkaSource.queryVariants(for: "Зелёная миля").prefix(2), ["Зелёная миля", "Зеленая миля"])
+    }
+
+    func testMetadataTextCleanerStripsBBCodeHTMLAndPreservesUltraQuality() throws {
+        let dirty = "[character=186854]Химмель[/character] отправился в [b]путь[/b].<br>Новая &laquo;глава&raquo; &mdash; [spoiler]секрет[/spoiler]&#33;"
+        let clean = MetadataTextCleaner.clean(dirty)
+        XCTAssertEqual(clean, "Химмель отправился в путь.\nНовая «глава» — секрет!")
+
+        let decoded = "[1080p <span class=\"hd-tooltip-crutch\">Ultra</span> <img src=\"/vip.png\" alt=\"\"/>]https://cdn.example/ultra.m3u8,[720p]https://cdn.example/720.m3u8"
+        let playlist = HDRezkaSource.parseQualityPlaylist(decoded)
+        XCTAssertEqual(playlist.count, 2)
+        XCTAssertEqual(playlist.last?.quality, "1080p Ultra")
+        XCTAssertEqual(DisplayQualityFilter.height(from: "1080p Ultra"), 1080)
+
+        let link = MediaLink(title: "HDRezka · Дубляж · 1080p Ultra", url: "https://cdn.example/ultra.m3u8", voice: "Дубляж", quality: "1080p Ultra")
+        XCTAssertEqual(StreamQuality.declaredLabel(for: link), "1080p Ultra")
+    }
+
+    func testHDRezkaTranslatorsMultiTagParsing() {
+        let html = """
+        <ul id="translators-list">
+          <li class="b-translator__item active" data-translator_id="56" title="Дубляж">Дубляж</li>
+          <a class="b-translator__item b-prem_translator" data-translator_id='3' href="#t:3">Кравец &amp; Co <img src="/flag.png"/></a>
+          <li class="b-translator__item" data-translator_id="238" data-director="1"><span>Оригинал (+субтитры)</span></li>
+        </ul>
+        """
+        let parsed = HDRezkaSource.parseTranslators(in: html)
+        XCTAssertEqual(parsed.map(\.id), ["56", "3", "238"])
+        XCTAssertEqual(parsed.map(\.name), ["Дубляж", "Кравец & Co", "Оригинал (+субтитры)"])
+        XCTAssertEqual(parsed[2].isDirector, "1")
+    }
+
+    func testSequelSeasonInferenceAndRezkaMatch() throws {
+        XCTAssertEqual(TitleMatching.extractedSeason(from: "Провожающая в последний путь Фрирен 2"), 2)
+        XCTAssertEqual(TitleMatching.extractedSeason(from: "Sousou no Frieren 2nd Season"), 2)
+        XCTAssertEqual(TitleMatching.extractedSeason(from: "Frieren: Beyond Journey's End Season 2"), 2)
+        XCTAssertEqual(TitleMatching.extractedSeason(from: "Фрирен, провожающая в последний путь [ТВ-2]"), 2)
+
+        let frieren2 = LibraryItem(
+            id: "shiki:59978",
+            title: "Провожающая в последний путь Фрирен 2",
+            kind: .series,
+            anime: true,
+            year: 2026,
+            episodeCount: 10,
+            originalTitle: "Sousou no Frieren 2nd Season"
+        )
+        XCTAssertEqual(TitleMatching.effectiveSeason(for: frieren2, selectedSeason: 1), 2)
+
+        let ironMan2 = LibraryItem(id: "tmdb:movie:10138", title: "Железный человек 2", kind: .movie, year: 2010)
+        XCTAssertNil(TitleMatching.effectiveSeason(for: ironMan2, selectedSeason: nil))
+
+        let mirror = URL(string: "https://hdrzk.org")!
+        let r1 = HDRezkaSource.SearchResult(
+            id: "62195",
+            title: "Фрирен, провожающая в последний путь [ТВ-1]",
+            originalTitle: "Sousou no Frieren",
+            year: 2023,
+            url: mirror.appendingPathComponent("animation/fantasy/62195.html"),
+            posterURL: nil
+        )
+        let r2 = HDRezkaSource.SearchResult(
+            id: "85860",
+            title: "Фрирен, провожающая в последний путь [ТВ-2]",
+            originalTitle: "Sousou no Frieren 2",
+            year: 2026,
+            url: mirror.appendingPathComponent("animation/fantasy/85860.html"),
+            posterURL: nil
+        )
+        let queries = OnlineResolver.titleCandidates(for: frieren2)
+        let picked = try XCTUnwrap(OnlineResolver.pickRezkaMatch(from: [r1, r2], titles: queries, year: 2026, season: 2))
+        XCTAssertEqual(picked.id, "85860")
+    }
+
+    func testShikimoriDecodeCleansBBCodeAndPrefersLatinOriginalTitle() throws {
+        let json = Data("""
+        {
+          "data": {
+            "animes": [
+              {
+                "id": "59978",
+                "malId": "59978",
+                "name": "Sousou no Frieren 2nd Season",
+                "russian": "Провожающая в последний путь Фрирен 2",
+                "english": "Frieren: Beyond Journey's End Season 2",
+                "japanese": "葬送のフリーレン 第2期",
+                "kind": "tv",
+                "description": "[character=186854]Химмель[/character] и команда продолжают путь.",
+                "episodes": 10,
+                "score": 9.1,
+                "airedOn": { "year": 2026 },
+                "genres": [{ "name": "Fantasy", "russian": "Фэнтези", "kind": "genre" }]
+              }
+            ]
+          }
+        }
+        """.utf8)
+        let items = try ShikimoriCatalog.decode(json)
+        let first = try XCTUnwrap(items.first)
+        XCTAssertEqual(first.overview, "Химмель и команда продолжают путь.")
+        XCTAssertEqual(first.originalTitle, "Frieren: Beyond Journey's End Season 2")
     }
 }

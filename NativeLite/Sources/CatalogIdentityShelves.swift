@@ -205,7 +205,7 @@ extension CinemetaCatalog {
             guard row.type == type, CatalogIdentity.imdbID(row.id),
                   let title = CatalogIdentity.nonblank(row.name) else { return nil }
             let ref = StremioReference(type: type, itemID: row.id)
-            return LibraryItem(id: "stremio:\(type):\(row.id)", title: title, overview: row.description ?? "",
+            return LibraryItem(id: "stremio:\(type):\(row.id)", title: title, overview: MetadataTextCleaner.clean(row.description),
                                poster: row.poster.flatMap(httpsURL)?.absoluteString,
                                trailer: row.trailers?.lazy.compactMap { trailer in
                                    CatalogIdentity.trailerURL(trailer.source, type: trailer.type)
