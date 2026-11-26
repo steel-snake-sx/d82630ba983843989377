@@ -10,7 +10,7 @@ permissions:
 jobs:
   lite:
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') && 55 || 35 }}
     defaults:
       run:
         working-directory: NativeLite
@@ -72,12 +72,18 @@ jobs:
         run: bash Scripts/probe-torrent-ios.sh --peer-fixture
       - name: Capture native UX on iOS 18
         id: ux_screens
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && (startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-review-') || startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-focused-') || startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-')) }}
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-review-') || startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-focused-') || startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-')) }}
         env:
           UX_ONLY_TEST: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') && 'NativeLiteUXTests/UXScreenTests/testEpisodeSearchAndDownloadDraft' || '' }}
         run: bash Scripts/ux-simulator.sh
+      - name: Capture narrow navigation with large text on iOS 18
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') }}
+        env:
+          UX_SMALL_PHONE: '1'
+          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText
+        run: bash Scripts/ux-simulator.sh
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.ux_screens.outcome != 'skipped' && steps.ux_screens.outcome != '' }}
+        if: ${{ !cancelled() && (steps.ux_screens.outcome == 'success' || steps.ux_screens.outcome == 'failure' || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-')) }}
         with:
           name: ilampa-ux-v1.3-screens-${{ github.run_number }}
           path: NativeLite/build/ux-review/screens

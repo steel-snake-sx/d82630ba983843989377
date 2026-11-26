@@ -45,8 +45,29 @@ final class UXScreenTests: XCTestCase {
         app.buttons["ux-navigation-back"].tap()
         app.buttons["ux-navigation-back"].tap()
         app.staticTexts["Загрузки и хранилище"].tap()
-        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Хранилище")
+        let storageTitle = app.staticTexts["ux-navigation-title"]
+        XCTAssertTrue(storageTitle.waitForExistence(timeout: 5))
+        let settled = expectation(for: NSPredicate { _, _ in
+            storageTitle.label == "Хранилище" && abs(storageTitle.frame.midX - app.frame.midX) < 3
+        }, evaluatedWith: nil)
+        wait(for: [settled], timeout: 5)
         capture("20-storage-dark")
+    }
+
+    func testNarrowNavigationWithLargeText() {
+        let app = launch(theme: "light", largeText: true)
+        tab("Настройки", in: app)
+        app.staticTexts["Предпочтения просмотра"].firstMatch.tap()
+        let title = app.staticTexts["ux-navigation-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        XCTAssertEqual(title.label, "Предпочтения просмотра")
+        XCTAssertEqual(title.frame.midX, app.frame.midX, accuracy: 8)
+        let back = app.buttons["ux-navigation-back"]
+        XCTAssertTrue(back.isHittable)
+        XCTAssertLessThan(back.frame.width, 60)
+        capture("22-narrow-navigation-large-text")
+        back.tap()
+        XCTAssertTrue(app.staticTexts["Персонализируйте просмотр"].waitForExistence(timeout: 5))
     }
 
     func testLightThemeAndSettingsOrientation() {
@@ -142,7 +163,7 @@ final class UXScreenTests: XCTestCase {
         capture("18-player-opposite-landscape")
     }
 
-    private func launch(theme: String) -> XCUIApplication {
+    private func launch(theme: String, largeText: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         // Public Blender catalog and real Sintel media, with unrelated catalog
         // providers disabled to keep screenshot tests independent of credentials.
@@ -156,6 +177,9 @@ final class UXScreenTests: XCTestCase {
             "-hdrezka-enabled", "NO", "-filmix-enabled", "NO", "-anixart-kodik-enabled", "NO",
             "-jacred-enabled", "NO"
         ]
+        if largeText {
+            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryXXXL"]
+        }
         app.launch()
         return app
     }

@@ -12,7 +12,12 @@ print(max(versions, key=lambda r: tuple(map(int, r["version"].split("."))))["ide
 ')
 
 device=""
-for model in iPhone-XS-Max iPhone-11-Pro-Max iPhone-16-Plus iPhone-16-Pro-Max; do
+if [[ "${UX_SMALL_PHONE:-0}" == 1 ]]; then
+    models=(iPhone-SE-3rd-generation iPhone-SE-2nd-generation)
+else
+    models=(iPhone-XS-Max iPhone-11-Pro-Max iPhone-16-Plus iPhone-16-Pro-Max)
+fi
+for model in "${models[@]}"; do
     type="com.apple.CoreSimulator.SimDeviceType.$model"
     if device=$(xcrun simctl create "iLampa UX - $model" "$type" "$runtime" 2>/dev/null); then
         if xcrun simctl boot "$device" 2>/dev/null; then
@@ -22,7 +27,7 @@ for model in iPhone-XS-Max iPhone-11-Pro-Max iPhone-16-Plus iPhone-16-Pro-Max; d
     fi
     device=""
 done
-[[ -n "$device" ]] || { echo "No large iPhone simulator available for iOS 18" >&2; exit 1; }
+[[ -n "$device" ]] || { echo "No requested iPhone simulator available for iOS 18" >&2; exit 1; }
 trap 'xcrun simctl shutdown "$device" >/dev/null 2>&1 || true' EXIT
 xcrun simctl bootstatus "$device" -b
 xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wifiMode active \
@@ -30,11 +35,13 @@ xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wi
 
 out="$PWD/build/ux-review"
 mkdir -p "$out/screens"
-bundle="$out/NativeLiteUX.xcresult"
+bundle="$out/NativeLiteUX${UX_SMALL_PHONE:+-small}.xcresult"
 status=0
 test_selection=()
 if [[ -n "${UX_ONLY_TEST:-}" ]]; then
     test_selection+=("-only-testing:$UX_ONLY_TEST")
+else
+    test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText")
 fi
 xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device" \
     -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
