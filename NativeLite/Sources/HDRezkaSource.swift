@@ -43,6 +43,7 @@ struct HDRezkaSource {
         case invalidMirror
         case invalidCredentials
         case antiBotChallenge
+        case sessionRequired
         case loginFailed(String)
 
         var errorDescription: String? {
@@ -50,6 +51,7 @@ struct HDRezkaSource {
             case .invalidMirror: return "Некорректный HTTPS-адрес зеркала HDRezka."
             case .invalidCredentials: return "Введите логин и пароль или cookie-сессию HDRezka."
             case .antiBotChallenge: return "Зеркало HDRezka вернуло антибот-проверку. Проверьте зеркало или cookie-сессию."
+            case .sessionRequired: return "HDRezka: зеркало требует входа для открытия карточки."
             case .loginFailed(let msg): return msg
             }
         }
@@ -113,6 +115,26 @@ struct HDRezkaSource {
         self.cookieHeader = cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    static func origin(of url: URL) -> String? {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return nil }
+        var origin = URLComponents()
+        origin.scheme = "https"
+        origin.host = host
+        origin.port = url.port == 443 ? nil : url.port
+        return origin.string
+    }
+
+    private final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
+        let origin: String?
+        init(_ url: URL) { origin = HDRezkaSource.origin(of: url) }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            let destination = request.url.flatMap(HDRezkaSource.origin)
+            completionHandler(origin != nil && destination == origin ? request : nil)
+        }
+    }
+
     // MARK: - Authentication
 
     static func login(mirror: URL, username: String, password: String, session: URLSession) async throws -> String {
@@ -138,27 +160,32 @@ struct HDRezkaSource {
             .init(name: "login_password", value: password),
             .init(name: "login_not_save", value: "0")
         ]
-        req.httpBody = Data((parts.percentEncodedQuery ?? "").utf8)
+        req.httpBody = Data(formBody(parts).utf8)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, delegate: SameOriginRedirects(mirror))
         guard let http = response as? HTTPURLResponse else {
             throw AuthError.loginFailed("Некорректный ответ сервера HDRezka.")
         }
-        DebugDiagnosticsStore.log("HDRezka", "login POST \(loginURL.absoluteString) -> HTTP \(http.statusCode)")
+        DebugDiagnosticsStore.log("HDRezka", "stage=login domain=\(mirror.host ?? "") status=HTTP \(http.statusCode)")
+        guard (200...299).contains(http.statusCode) else {
+            if (300...399).contains(http.statusCode) {
+                throw AuthError.loginFailed("Зеркало перенаправило вход. Укажите конечный адрес зеркала и войдите заново.")
+            }
+            throw AuthError.loginFailed("HDRezka ответил HTTP \(http.statusCode).")
+        }
+        var confirmedLogin = false
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let success = json["success"] as? Bool ?? false
             let message = json["message"] as? String ?? ""
-            if !success && !message.contains("Уже авторизован") {
+            confirmedLogin = success || message.contains("Уже авторизован")
+            if !confirmedLogin {
                 throw AuthError.loginFailed(message.isEmpty ? "Неверный логин или пароль HDRezka." : message)
             }
-        } else if (400...599).contains(http.statusCode) {
-            throw AuthError.loginFailed("HDRezka ответил HTTP \(http.statusCode).")
         }
 
         let responseCookies = HTTPCookie.cookies(withResponseHeaderFields: allStringHeaders(http), for: mirror)
-        let storedCookies = session.configuration.httpCookieStorage?.cookies(for: mirror) ?? []
         var merged: [String: String] = [:]
-        for c in storedCookies + responseCookies {
+        for c in responseCookies {
             let val = c.value.trimmingCharacters(in: .whitespacesAndNewlines)
             if !val.isEmpty, val.lowercased() != "deleted" {
                 merged[c.name] = val
@@ -167,9 +194,9 @@ struct HDRezkaSource {
             }
         }
         let header = merged.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; ")
-        DebugDiagnosticsStore.log("HDRezka", "login cookies captured: \(merged.keys.sorted().joined(separator: ", "))")
-        guard !header.isEmpty else {
-            throw AuthError.loginFailed("Авторизация прошла, но сервер не выдал cookie. Используйте импорт cookie.")
+        guard (merged["dle_user_id"] != nil && merged["dle_password"] != nil)
+            || (confirmedLogin && merged["PHPSESSID"] != nil) else {
+            throw AuthError.loginFailed("Сервер не выдал cookie учётной записи. Проверьте зеркало или импортируйте собственную сессию.")
         }
         return header
     }
@@ -192,21 +219,26 @@ struct HDRezkaSource {
         var seenURLs = Set<URL>()
 
         // 1. Live AJAX search first across clean query variants (fast ~150ms JSON/HTML snippet).
+        var lastError: Error?
         for q in variants {
             try Task.checkCancellation()
-            let ajaxResults = await ajaxSearch(q)
-            if !ajaxResults.isEmpty {
+            do {
+                let ajaxResults = try await ajaxSearch(q)
                 DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") query='\(q)' -> \(ajaxResults.count) items")
                 for r in ajaxResults where seenURLs.insert(r.url).inserted {
                     combined.append(r)
                 }
                 if accepting(combined) { return combined }
+            } catch {
+                try Task.checkCancellation()
+                if Self.stopsSearchOnMirror(error) { throw error }
+                lastError = error
+                break // The full-search endpoint can still work on this mirror.
             }
         }
 
         // 2. Suggestions may contain the wrong release, while full search
         // still has the exact result. Do not stop on merely nonempty answers.
-        var lastError: Error?
         for q in variants.prefix(2) {
             try Task.checkCancellation()
             var parts = URLComponents(url: mirror.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)!
@@ -225,6 +257,8 @@ struct HDRezkaSource {
                     }
                     if accepting(combined) { return combined }
                 } catch {
+                    try Task.checkCancellation()
+                    if Self.stopsSearchOnMirror(error) { throw error }
                     lastError = error
                     DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' error=\(NetworkFailureKind.classify(error).shortLabel)")
                 }
@@ -234,23 +268,25 @@ struct HDRezkaSource {
         return combined
     }
 
-    private func ajaxSearch(_ query: String) async -> [SearchResult] {
+    private func ajaxSearch(_ query: String) async throws -> [SearchResult] {
         let url = mirror.appendingPathComponent("engine/ajax/search.php")
         var parts = URLComponents()
         parts.queryItems = [.init(name: "q", value: query)]
-        do {
-            let data = try await postForm(url: url, formQuery: Self.formBody(parts), referer: mirror.absoluteString + "/")
-            guard let html = String(data: data, encoding: .utf8) else { return [] }
-            return Self.parseAjaxSearchHTML(html, mirror: mirror)
-        } catch {
-            DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") error=\(NetworkFailureKind.classify(error).shortLabel)")
-            return []
-        }
+        let data = try await postForm(url: url, formQuery: Self.formBody(parts), referer: mirror.absoluteString + "/")
+        let html = String(decoding: data, as: UTF8.self)
+        try Self.checkHTMLAccess(html)
+        return Self.parseAjaxSearchHTML(html, mirror: mirror)
     }
 
     func fetchDetails(pageURL: URL) async throws -> PageDetails? {
         let targetURL = Self.rewriteToMirror(pageURL, mirror: mirror)
-        let html = try await fetchHTML(url: targetURL, referer: mirror.absoluteString + "/")
+        let html: String
+        do {
+            html = try await fetchHTML(url: targetURL, referer: mirror.absoluteString + "/")
+        } catch MediaLocationError.http(let status) {
+            DebugDiagnosticsStore.log("HDRezka", "stage=page domain=\(mirror.host ?? "") status=HTTP \(status) session=\(!cookieHeader.isEmpty)")
+            throw MediaLocationError.http(status)
+        }
         let details = Self.parsePageHTML(html, pageURL: targetURL, mirror: mirror)
         DebugDiagnosticsStore.log(
             "HDRezka",
@@ -309,6 +345,7 @@ struct HDRezkaSource {
         season: String,
         episode: String,
         chronologicalSeason: Int? = nil,
+        chronologicalEpisode: Int? = nil,
         standaloneSeason: Bool = false,
         onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }
     ) async -> (links: [MediaLink], authRequired: Bool) {
@@ -338,14 +375,24 @@ struct HDRezkaSource {
                                 referer: pageURL.absoluteString, voice: tr.name
                             )
                         }
+                        let displayedEpisode = chronologicalEpisode ?? Int(episode)
+                        func episodeForVoice() async -> EpisodeItem? {
+                            guard let chronologicalSeason, let displayedEpisode,
+                                  let lineup = await self.fetchEpisodes(filmID: filmID, translatorID: tr.id,
+                                                                       favs: favs, referer: pageURL) else { return nil }
+                            return Self.advertisedEpisode(lineup: lineup, season: chronologicalSeason,
+                                                         episode: displayedEpisode, standalone: standaloneSeason)
+                        }
+                        // If the page already shows IDs different from displayed
+                        // numbering, get this translation's own mapping first.
+                        let nonCanonical = chronologicalSeason.map(String.init) != season || displayedEpisode.map(String.init) != episode
+                        if chronologicalSeason != nil, nonCanonical, let exact = await episodeForVoice() {
+                            let stream = await resolve(exact.season, exact.episode)
+                            return (stream.links, stream.authRequired)
+                        }
                         let primary = await resolve(season, episode)
-                        // The page describes the default voice's numbering.
-                        // A different voice can advertise its own track/IDs.
-                        if primary.canLookUpEpisode, let chronologicalSeason, let number = Int(episode),
-                           let lineup = await self.fetchEpisodes(filmID: filmID, translatorID: tr.id, favs: favs, referer: pageURL),
-                           let exact = Self.advertisedEpisode(
-                               lineup: lineup, season: chronologicalSeason, episode: number, standalone: standaloneSeason
-                           ), exact.season != season || exact.episode != episode {
+                        if primary.canLookUpEpisode, !nonCanonical, let exact = await episodeForVoice(),
+                           exact.season != season || exact.episode != episode {
                             let recovered = await resolve(exact.season, exact.episode)
                             return (recovered.links, recovered.authRequired)
                         }
@@ -532,12 +579,39 @@ struct HDRezkaSource {
         }
         applyAppHeadersIfNeeded(&req)
 
-        let data = try await boundedHTTPSData(session: session, request: req, limit: 3 * 1024 * 1024)
-        let html = String(data: data, encoding: .utf8) ?? ""
-        if html.contains("/.within.website/") || html.contains("Проверяем, что вы не бот") {
+        let delegate = cookieHeader.isEmpty ? nil : SameOriginRedirects(mirror)
+        let data = try await boundedHTTPSData(session: session, request: req, limit: 3 * 1024 * 1024, delegate: delegate)
+        let html = String(decoding: data, as: UTF8.self)
+        try Self.checkHTMLAccess(html)
+        return html
+    }
+
+    static func checkHTMLAccess(_ html: String) throws {
+        if html.contains("/.within.website/") || html.localizedCaseInsensitiveContains("Проверяем, что вы не бот") {
             throw AuthError.antiBotChallenge
         }
-        return html
+        if let title = firstCapture(#"(?is)<title\b[^>]*>(.*?)</title>"#, in: html),
+           ["Вход на HDRezka", "Авторизация на HDRezka"].contains(where: {
+               stripTags(title).caseInsensitiveCompare($0) == .orderedSame
+           }) {
+            throw AuthError.sessionRequired
+        }
+    }
+
+    static func stopsSearchOnMirror(_ error: Error) -> Bool {
+        if error is CancellationError || error is AuthError { return true }
+        if case MediaLocationError.http(let status) = error {
+            return [401, 403, 429, 451].contains(status)
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled, .timedOut, .notConnectedToInternet, .networkConnectionLost, .cannotFindHost,
+                 .dnsLookupFailed, .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted:
+                return true
+            default: break
+            }
+        }
+        return false
     }
 
     private func postForm(url: URL, formQuery: String, referer: String) async throws -> Data {
@@ -554,7 +628,8 @@ struct HDRezkaSource {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         applyAppHeadersIfNeeded(&req)
-        return try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024)
+        return try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024,
+                                          delegate: SameOriginRedirects(mirror))
     }
 
     // MARK: - Helpers & Decoders
@@ -836,24 +911,24 @@ struct HDRezkaSource {
 
     private static func parseSeasons(in html: String) -> [(id: String, name: String)] {
         let pattern = #"<li\b([^>]*\bb-simple_season__item\b[^>]*)>(.*?)</li>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
         return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
             guard let attrR = Range(m.range(at: 1), in: html),
                   let nameR = Range(m.range(at: 2), in: html),
-                  let id = firstCapture(#"data-tab_id="(\d+)""#, in: String(html[attrR])) else { return nil }
+                  let id = attribute("data-tab_id", in: String(html[attrR])), Int(id) != nil else { return nil }
             return (id, stripTags(String(html[nameR])).trimmingCharacters(in: .whitespacesAndNewlines))
         }
     }
 
     private static func parseEpisodes(in html: String) -> [EpisodeItem] {
         let pattern = #"<li\b([^>]*\bb-simple_episode__item\b[^>]*)>(.*?)</li>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return [] }
         return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
             guard let attrR = Range(m.range(at: 1), in: html),
                   let nameR = Range(m.range(at: 2), in: html) else { return nil }
             let attrs = String(html[attrR])
-            guard let season = firstCapture(#"data-season_id="(\d+)""#, in: attrs),
-                  let episode = firstCapture(#"data-episode_id="(\d+)""#, in: attrs) else { return nil }
+            guard let season = attribute("data-season_id", in: attrs), Int(season) != nil,
+                  let episode = attribute("data-episode_id", in: attrs), Int(episode) != nil else { return nil }
             return EpisodeItem(
                 season: season,
                 episode: episode,

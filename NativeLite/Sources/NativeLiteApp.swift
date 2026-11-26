@@ -49,6 +49,7 @@ private struct LibraryScreen: View {
     @State private var tmdbInput = ""
     @State private var tmdbToken = AddonSettings.load("tmdb-read-v1").first ?? ""
     @State private var hdRezkaCookies = AddonSettings.load("hdrezka-cookies-v1").first ?? ""
+    @State private var hdRezkaCookieOrigin = AddonSettings.load("hdrezka-cookies-v1").dropFirst().first
     @State private var hdRezkaUsername = ""
     @State private var hdRezkaPassword = ""
     @State private var hdRezkaCookieInput = ""
@@ -102,7 +103,7 @@ private struct LibraryScreen: View {
             collapsEnabled: collapsEnabled,
             hdRezkaEnabled: hdRezkaEnabled,
             hdRezkaMirror: hdRezkaMirror,
-            hdRezkaCookies: hdRezkaCookies,
+            hdRezkaCookies: hdRezkaCookieOrigin == selectedHDRezkaOrigin ? hdRezkaCookies : "",
             filmixEnabled: filmixEnabled,
             filmixToken: filmixToken,
             anixartKodikEnabled: anixartKodikEnabled,
@@ -392,7 +393,11 @@ private struct LibraryScreen: View {
             Toggle("Включить HDRezka", isOn: $hdRezkaEnabled)
             if hdRezkaEnabled {
                 address("Зеркало (по умолчанию https://hdrzk.org)", text: $hdRezkaMirror)
-                if hdRezkaCookies.isEmpty {
+                if hdRezkaCookies.isEmpty || hdRezkaCookieOrigin != selectedHDRezkaOrigin {
+                    if !hdRezkaCookies.isEmpty {
+                        Text("Сохранённая сессия относится к другому зеркалу. Для этого адреса войдите заново.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     TextField("Логин или email", text: $hdRezkaUsername)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -409,16 +414,14 @@ private struct LibraryScreen: View {
                             error = "Введите корректную строку cookie."
                             return
                         }
-                        guard storeCredential(raw, account: "hdrezka-cookies-v1") else { return }
-                        hdRezkaCookies = raw
+                        guard saveHDRezkaSession(raw, origin: selectedHDRezkaOrigin) else { return }
                         hdRezkaCookieInput = ""
                     }
                     .disabled(hdRezkaCookieInput.isEmpty)
                 } else {
                     SavedSecretPreview(label: "Сессия HDRezka", value: hdRezkaCookies)
                     Button("Выйти из HDRezka", role: .destructive) {
-                        guard storeCredential("", account: "hdrezka-cookies-v1") else { return }
-                        hdRezkaCookies = ""
+                        _ = saveHDRezkaSession("", origin: nil)
                     }
                 }
             }
@@ -565,13 +568,36 @@ private struct LibraryScreen: View {
                                                         username: hdRezkaUsername,
                                                         password: hdRezkaPassword,
                                                         session: Self.session)
-            guard storeCredential(cookies, account: "hdrezka-cookies-v1") else { return }
-            hdRezkaCookies = cookies
+            guard saveHDRezkaSession(cookies, origin: HDRezkaSource.origin(of: source.mirror)) else { return }
             hdRezkaUsername = ""
             hdRezkaPassword = ""
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private var selectedHDRezkaOrigin: String? {
+        HDRezkaSource.origin(of: HDRezkaSource(session: Self.session, mirrorString: hdRezkaMirror).mirror)
+    }
+
+    @discardableResult
+    private func saveHDRezkaSession(_ cookie: String, origin: String?) -> Bool {
+        let values: [String]
+        if !cookie.isEmpty, let origin {
+            values = [cookie, origin]
+        } else if cookie.isEmpty {
+            values = []
+        } else {
+            return false
+        }
+        guard AddonSettings.save(values, account: "hdrezka-cookies-v1") else {
+            error = "Не удалось сохранить сессию HDRezka в связке ключей."
+            return false
+        }
+        hdRezkaCookies = cookie
+        hdRezkaCookieOrigin = values.dropFirst().first
+        Task { await OnlineSessionCache.shared.clearHDRezka() }
+        return true
     }
 
     private static let builtInStremioPresets: [(title: String, url: String)] = [
@@ -1008,8 +1034,10 @@ private struct LibraryScreen: View {
 
     private func migratePrivateCatalogSettings() {
         NetworkManager.shared.applyPrivacyContext()
-        if hdRezkaMirror.trimmingCharacters(in: .whitespacesAndNewlines) == "https://rezka.ag" {
-            hdRezkaMirror = "https://hdrzk.org"
+        if !hdRezkaCookies.isEmpty, hdRezkaCookieOrigin == nil {
+            // Older builds stored the session without its mirror. Bind it
+            // once to the current setting instead of rewriting that setting.
+            _ = saveHDRezkaSession(hdRezkaCookies, origin: selectedHDRezkaOrigin)
         }
         if !defaultAddonsSeeded {
             defaultAddonsSeeded = true

@@ -142,6 +142,10 @@ actor OnlineSessionCache {
         failedHosts.removeAll()
     }
 
+    func clearHDRezka() {
+        hdRezkaMatches.removeAll()
+    }
+
     func clearAll() {
         failedHosts.removeAll()
         cdnPlaylists.removeAll()
@@ -609,7 +613,7 @@ struct OnlineResolver {
         let configuredMirror = HDRezkaSource(session: session, mirrorString: config.hdRezkaMirror).mirror
         func sourceForMirror(_ mirror: String) -> HDRezkaSource {
             let anonymous = HDRezkaSource(session: session, mirrorString: mirror)
-            let cookie = anonymous.mirror.host == configuredMirror.host && anonymous.mirror.port == configuredMirror.port
+            let cookie = HDRezkaSource.origin(of: anonymous.mirror) == HDRezkaSource.origin(of: configuredMirror)
                 ? config.hdRezkaCookies : ""
             return HDRezkaSource(session: session, mirrorString: mirror, cookieHeader: cookie)
         }
@@ -670,11 +674,14 @@ struct OnlineResolver {
                     return ("HDRezka", [], Self.rezkaAuthWarning(result.authRequired))
                 }
             } catch let err as HDRezkaSource.AuthError {
-                lastWarning = err.localizedDescription
+                lastWarning = lastWarning ?? err.localizedDescription
                 DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") AuthError=\(err.localizedDescription)")
             } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { break }
                 if case MediaLocationError.http(let status) = error {
-                    lastWarning = "HDRezka: \(source.mirror.host ?? "зеркало") ответило HTTP \(status)."
+                    let note = status == 403 && source.cookieHeader.isEmpty
+                        ? " Для этого адреса нет сохранённой сессии." : ""
+                    lastWarning = lastWarning ?? "HDRezka: \(source.mirror.host ?? "зеркало") ответило HTTP \(status).\(note)"
                 }
                 if let host = source.mirror.host {
                     await OnlineSessionCache.shared.recordFailure(host: host, error: error)
@@ -694,15 +701,21 @@ struct OnlineResolver {
         onLinks: @escaping @Sendable ([MediaLink]) -> Void
     ) async -> (links: [MediaLink], authRequired: Bool) {
         let known = Set(details.seasons.map(\.id) + details.episodes.map(\.season))
-        var seasonID = String(targetSeason)
+        let ordinal = episode ?? 1
+        let namedSeason = details.seasons.first { TitleMatching.extractedSeason(from: $0.name) == targetSeason }?.id
+        var seasonID = namedSeason ?? String(targetSeason)
         // Only a page identified as this particular season can use a local
         // season number. Never borrow episode 1 from an unrelated season.
-        if details.isSeries, !known.contains(seasonID), matchSeason == targetSeason, known.count == 1,
+        if details.isSeries, namedSeason == nil, !known.contains(seasonID), matchSeason == targetSeason, known.count == 1,
            let local = known.first { seasonID = local }
+        let listed = details.isSeries ? HDRezkaSource.advertisedEpisode(
+            lineup: (details.seasons, details.episodes), season: targetSeason, episode: ordinal, standalone: matchSeason == targetSeason
+        ) : nil
         return await source.probeTranslators(
             details.translators, filmID: details.filmID, pageURL: details.pageURL, favs: details.favs,
-            isSeries: details.isSeries, season: seasonID, episode: String(episode ?? 1),
-            chronologicalSeason: targetSeason, standaloneSeason: matchSeason == targetSeason, onLinks: onLinks
+            isSeries: details.isSeries, season: listed?.season ?? seasonID, episode: listed?.episode ?? String(ordinal),
+            chronologicalSeason: targetSeason, chronologicalEpisode: ordinal,
+            standaloneSeason: matchSeason == targetSeason, onLinks: onLinks
         )
     }
 
@@ -725,10 +738,9 @@ struct OnlineResolver {
                                                   exactSeasonOnly: true) { return exact }
                 combined.append(contentsOf: found.filter { seen.insert($0.url).inserted })
             } catch {
+                try Task.checkCancellation()
                 lastError = error
-                if case MediaLocationError.http(403) = error { break }
-                if case HDRezkaSource.AuthError.antiBotChallenge = error { break }
-                if (error as? URLError)?.code == .timedOut { break }
+                if HDRezkaSource.stopsSearchOnMirror(error) { throw error }
             }
         }
         if let best = Self.pickRezkaMatch(from: combined, titles: titles, year: year, season: season, isSeries: isSeries) {

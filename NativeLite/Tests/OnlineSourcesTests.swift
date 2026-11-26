@@ -167,6 +167,27 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertNil(HDRezkaSource.advertisedEpisode(lineup: lineup, season: 2, episode: 2, standalone: true))
     }
 
+    func testRezkaReadsPlayerTabIDsAndDistinguishesLoginFromTransportFailure() throws {
+        let html = """
+        <script>sof.tv.initCDNSeriesEvents(540, 7, 2, 1, {});</script>
+        <li class='b-simple_season__item' data-tab_id='4'>Сезон 2</li>
+        <li class='b-simple_episode__item' data-season_id='4' data-episode_id='13'>
+          Серия 3
+        </li>
+        """
+        let page = try XCTUnwrap(HDRezkaSource.parsePageHTML(html))
+        let entry = HDRezkaSource.advertisedEpisode(lineup: (page.seasons, page.episodes), season: 2, episode: 3, standalone: false)
+        XCTAssertEqual(entry?.season, "4")
+        XCTAssertEqual(entry?.episode, "13")
+        XCTAssertThrowsError(try HDRezkaSource.checkHTMLAccess("<title>Вход на HDRezka</title>")) {
+            guard case HDRezkaSource.AuthError.sessionRequired = $0 else { return XCTFail("Expected login wall") }
+        }
+        XCTAssertTrue(HDRezkaSource.stopsSearchOnMirror(URLError(.timedOut)))
+        XCTAssertFalse(HDRezkaSource.stopsSearchOnMirror(MediaLocationError.http(404)))
+        XCTAssertEqual(HDRezkaSource.origin(of: try XCTUnwrap(URL(string: "https://REZKA.ag:443/films"))), "https://rezka.ag")
+        XCTAssertNotEqual(HDRezkaSource.origin(of: try XCTUnwrap(URL(string: "https://hdrzk.org/films"))), "https://rezka.ag")
+    }
+
     func testSequelSeasonInferenceAndRezkaMatch() throws {
         XCTAssertEqual(TitleMatching.extractedSeason(from: "Провожающая в последний путь Фрирен 2"), 2)
         XCTAssertEqual(TitleMatching.extractedSeason(from: "Sousou no Frieren 2nd Season"), 2)
