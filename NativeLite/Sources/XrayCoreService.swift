@@ -339,10 +339,12 @@ final class XrayCoreService: ObservableObject {
     }
 
     nonisolated static func looksLikeShareLinks(_ text: String) -> Bool {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.hasPrefix("vless://") || lower.hasPrefix("vmess://")
-            || lower.hasPrefix("trojan://") || lower.hasPrefix("ss://")
-            || lower.hasPrefix("hy2://") || lower.hasPrefix("hysteria2://")
+        text.components(separatedBy: .newlines).contains { rawLine in
+            let lower = rawLine.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower.hasPrefix("vless://") || lower.hasPrefix("vmess://")
+                || lower.hasPrefix("trojan://") || lower.hasPrefix("ss://")
+                || lower.hasPrefix("hy2://") || lower.hasPrefix("hysteria2://")
+        }
     }
 
     nonisolated static func decodeBase64Flexible(_ raw: String) -> String? {
@@ -361,13 +363,15 @@ final class XrayCoreService: ObservableObject {
         guard !trimmed.isEmpty else { return [] }
 
         var decodedText = trimmed
-        if !looksLikeShareLinks(trimmed), !trimmed.hasPrefix("{") {
-            if let libDecoded = try? invokeJSON(method: "decodeSubscriptionText", payload: ["text": trimmed]),
+        if !looksLikeShareLinks(decodedText), !decodedText.hasPrefix("{") {
+            if let libDecoded = try? invokeJSON(method: "decodeSubscriptionText", payload: ["text": decodedText]),
                let text = libDecoded["text"] as? String, !text.isEmpty {
-                decodedText = text
-            } else if let swiftDecoded = decodeBase64Flexible(trimmed), looksLikeShareLinks(swiftDecoded) {
-                decodedText = swiftDecoded
+                decodedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
+        }
+        if !looksLikeShareLinks(decodedText), !decodedText.hasPrefix("{"),
+           let swiftDecoded = decodeBase64Flexible(decodedText) {
+            decodedText = swiftDecoded.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         let supportedSchemes: Set<String> = ["vless", "vmess", "trojan", "ss", "hy2", "hysteria2"]
