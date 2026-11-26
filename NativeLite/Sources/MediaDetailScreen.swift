@@ -33,6 +33,8 @@ struct MediaDetailScreen: View {
     @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
     @State private var selection = EpisodeNavigation.Selection()
+    @State private var episodeVariants: [Variant] = []
+    @State private var initialMovieVariants: [Variant]?
     @State private var movieVariants: [Variant] = []
     @State private var detailsLoaded = false
     @State private var detailWarnings: [String] = []
@@ -197,8 +199,9 @@ struct MediaDetailScreen: View {
         let imdbID = resolvedIMDbID ?? item.stremio.flatMap { reference in
             CatalogIdentity.imdbID(reference.itemID) ? reference.itemID : nil
         }
-        let knownMovie = item.kind == .movie && item.aniLibriaIDs?.isEmpty != false
-        return Lookup(loaded: detailsLoaded || knownMovie, episodeID: episodeID, stremioID: stremioID, personalID: personalID,
+        let knownMovie = item.kind == .movie && item.kodik == nil && item.aniLibriaIDs?.isEmpty != false
+        return Lookup(loaded: detailsLoaded || (knownMovie && initialMovieVariants != nil),
+                      episodeID: episodeID, stremioID: stremioID, personalID: personalID,
                       publicMedia: !requiresEpisode && PublicMediaSource.handles(item.id),
                       catalog: !requiresEpisode && item.sources.isEmpty && resolveCatalogLinks != nil,
                       imdbID: imdbID,
@@ -451,6 +454,7 @@ struct MediaDetailScreen: View {
         cancelResolution()
         continuation = nil
         unavailableContinuation = nil
+        episodeVariants = target.episode.flatMap(navigation.episode).map(Self.variantsForEpisode) ?? []
         selection = target
     }
 
@@ -674,14 +678,22 @@ struct MediaDetailScreen: View {
 
     private var currentResolution: Resolution? { resolution?.request == lookup ? resolution : nil }
     private var allVariants: [Variant] {
-        currentResolution?.combined ?? localVariants(for: lookup)
+        currentResolution?.combined ?? (requiresEpisode ? episodeVariants : movieVariants)
     }
     private func localVariants(for request: Lookup) -> [Variant] {
         if requiresEpisode {
+            if request.episodeID == selection.episode { return episodeVariants }
             guard let episode = request.episodeID.flatMap(navigation.episode) else { return [] }
-            return unique(episode.links.map { Variant(source: .track(episode.id.track), link: $0) })
+            return Self.variantsForEpisode(episode)
         }
-        return unique(catalogVariants + movieVariants)
+        return movieVariants
+    }
+
+    nonisolated private static func variantsForEpisode(_ episode: Episode) -> [Variant] {
+        var seen = Set<MediaLink>()
+        return episode.links.filter { seen.insert($0).inserted }.map {
+            Variant(source: .track(episode.id.track), link: $0)
+        }
     }
     private var filteredVariants: [Variant] {
         sourcePresentation?.visible ?? []
@@ -863,10 +875,13 @@ struct MediaDetailScreen: View {
         }
     }
 
-    private var catalogVariants: [Variant] {
+    nonisolated private static func catalogVariants(for item: LibraryItem) async -> [Variant] {
         let studio = OpenCinemaSource.streams(for: item.id, episodeID: nil)
+        var seen = Set<MediaLink>()
         if OpenCinemaSource.handles(item.id) {
-            return (item.sources + studio).map { Variant(source: .track(.openCinema), link: $0) }
+            return (item.sources + studio).filter { seen.insert($0).inserted }.map {
+                Variant(source: .track(.openCinema), link: $0)
+            }
         }
         guard let kodik = item.kodik else { return item.sources.map { Variant(source: .catalog, link: $0) } }
         return item.sources.map { Variant(source: .track(.kodik(releaseID: kodik.providerID)), link: external($0)) }
@@ -877,7 +892,7 @@ struct MediaDetailScreen: View {
         return values.filter { seen.insert($0).inserted }
     }
 
-    private func external(_ link: MediaLink) -> MediaLink {
+    nonisolated private static func external(_ link: MediaLink) -> MediaLink {
         var link = link
         link.opensExternally = true
         return link
@@ -985,8 +1000,7 @@ struct MediaDetailScreen: View {
         guard request == lookup, let pending = continuation, request.episodeID == pending.target,
               let episode = navigation.episode(pending.target) else { return }
         continuation = nil
-        let local = episode.links.map { Variant(source: .track(episode.id.track), link: $0) }
-        let variants = unique(local + resolved)
+        let variants = unique(episodeVariants + resolved)
         let available = variants.filter(\.isDirect)
         let exact = pending.transition.preference?.uniqueMatch(in: available, identifiedBy: { $0.preference })
         let equivalent = available.filter(pending.transition.permits)
@@ -1007,6 +1021,12 @@ struct MediaDetailScreen: View {
 
     @MainActor private func loadDetails() async {
         guard !detailsLoaded else { return }
+        if initialMovieVariants == nil {
+            let initial = await Self.catalogVariants(for: item)
+            guard !Task.isCancelled else { return }
+            initialMovieVariants = initial
+            movieVariants = initial
+        }
         var warnings: [String] = []
         if let reference = item.stremio {
             let imdb = reference.itemID.range(of: #"^tt[0-9]+$"#, options: .regularExpression) != nil
@@ -1046,7 +1066,7 @@ struct MediaDetailScreen: View {
                        let exact = updated.kodik, exact.providerID == reference.providerID {
                         kodik = exact
                         let track = Track.kodik(releaseID: exact.providerID)
-                        standalone += updated.sources.map { Variant(source: .track(track), link: external($0)) }
+                         standalone += updated.sources.map { Variant(source: .track(track), link: Self.external($0)) }
                     } else {
                         warnings.append("Kodik: сохранённая карточка недоступна.")
                     }
@@ -1059,7 +1079,7 @@ struct MediaDetailScreen: View {
             let track = Track.kodik(releaseID: kodik.providerID)
             episodes += kodik.episodes.map { row in
                 Episode(id: .init(track: track, value: row.id), season: row.season, number: row.episode,
-                        title: row.title, links: [external(row.link)])
+                         title: row.title, links: [Self.external(row.link)])
             }
         }
         for release in (aniLibriaEnabled ? item.aniLibriaIDs ?? [] : []).prefix(3) {
@@ -1143,7 +1163,7 @@ struct MediaDetailScreen: View {
         let last = initialEpisode ?? watchRecords.first { $0.canResume && CatalogIdentity.matches($0.item, item) }?.episodeID
         let restored = lineup.initialSelection(historyID: last)
         select(restored.episode != nil ? restored : lineup.firstEpisode(for: lineup.tracks.first))
-        movieVariants = standalone
+        movieVariants = unique((initialMovieVariants ?? []) + standalone)
         detailWarnings = warnings
         detailsLoaded = true
         startResolution(lookup)
