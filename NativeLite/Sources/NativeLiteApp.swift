@@ -22,6 +22,10 @@ private final class OfflineDownloadAppDelegate: NSObject, UIApplicationDelegate 
         guard identifier == DownloadManager.backgroundIdentifier else { completionHandler(); return }
         DownloadManager.shared.acceptBackgroundEvents(completion: completionHandler)
     }
+
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        PlayerOrientationPolicy.supportedOrientations(for: window)
+    }
 }
 
 private struct LibraryScreen: View {
@@ -29,6 +33,11 @@ private struct LibraryScreen: View {
     @AppStorage("watch-history-v1") private var historyData = Data()
     @AppStorage("feedURLs") private var legacyFeedData = Data()
     @AppStorage("lite-appearance-v1") private var appearance = LiteAppearance.system
+    @AppStorage(UXAccent.key) private var accent = UXAccent.violet
+    @AppStorage(UXSearchHistory.enabledKey) private var savesSearchHistory = true
+    @AppStorage("ux-rotation-locked-v1") private var rotationLocked = true
+    @AppStorage("ux-speed-mode-v1") private var speedMode = "quick"
+    @AppStorage("auto_next_episode") private var autoplay = true
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
@@ -45,18 +54,16 @@ private struct LibraryScreen: View {
 
     @StateObject private var xray = XrayCoreService.shared
     @State private var selectedTab = 0
-    @State private var catalogFilterQuery = ""
     @State private var searchQuery = ""
     @State private var category: CatalogCategory = .all
 
-    @State private var feedURLs = AddonSettings.load("catalog-feeds-v1")
-    @State private var feedInput = ""
+    @State private var customFeeds = CustomCatalogConfiguration.load()
+    @State private var catalogEditor: CatalogEditorRoute?
     @State private var addonInput = ""
     @State private var addons = AddonSettings.load()
     @State private var kodikToken = AddonSettings.load("kodik-token-v1").first ?? ""
     @State private var kodikInput = ""
     @State private var personalConnections = PersonalConnection.load()
-    @State private var personalProvider: PersonalProvider = .jellyfin
     @State private var personalAddress = ""
     @State private var personalToken = ""
     @State private var personalUser = ""
@@ -75,7 +82,6 @@ private struct LibraryScreen: View {
     @State private var filmixInput = ""
 
     @State private var homeItems: [LibraryItem] = []
-    @State private var homeLoaded = false
     @State private var homeLoading = false
     @State private var homeMessages: [String] = []
     @State private var homeReload = UUID()
@@ -89,6 +95,7 @@ private struct LibraryScreen: View {
     @State private var streamLaunchTask: Task<Void, Never>?
     @State private var afterPlayback: (() -> Void)?
     @State private var error: String?
+    @State private var showingHistoryReset = false
     #if NATIVE_TORRENT
     @State private var torrentRequest: TorrentRequest?
     @State private var queuedTorrentPlayback: PlayerLaunchItem?
@@ -100,6 +107,7 @@ private struct LibraryScreen: View {
     private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
     private var history: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }
     private var addonEndpoints: [StremioEndpoint] { addons.compactMap { try? StremioEndpoint($0) } }
+    private var feedURLs: [String] { customFeeds.map(\.address) }
 
     private var homeRefreshID: RefreshID {
         RefreshID(query: "", feeds: feedURLs, addons: addons, shikimori: shikimoriEnabled,
@@ -134,21 +142,18 @@ private struct LibraryScreen: View {
             NavigationStack {
                 LiteCatalogScreen(
                     items: homeItems,
-                    itemsQuery: homeLoaded ? "" : nil,
                     loading: homeLoading,
                     messages: homeMessages,
-                    query: $catalogFilterQuery,
                     category: $category,
+                    saved: saved,
+                    history: history,
                     artwork: artwork(for:),
                     onReload: { homeReload = UUID() },
-                    onSearchSubmit: { submitted in
-                        searchQuery = submitted
-                        catalogFilterQuery = ""
-                        selectedTab = 1
-                    }
-                ) { item in detail(item) }
+                    onOpenSearch: { selectedTab = 1 }
+                ) { item, episode in detail(item, episode: episode, backTitle: "Каталог") }
             }
-            .tabItem { Label("Каталог", systemImage: "film.stack") }
+            .uxTabSurface()
+            .tabItem { Label("Каталог", systemImage: "film") }
             .tag(0)
 
             NavigationStack {
@@ -158,9 +163,14 @@ private struct LibraryScreen: View {
                     resultsQuery: searchResultsQuery,
                     loading: searchLoading,
                     artwork: artwork(for:),
-                    onSubmitSearch: { _ in searchReload = UUID() }
-                ) { item in detail(item) }
+                    onSubmitSearch: { _ in searchReload = UUID() },
+                    onBrowseCategory: { selected in
+                        category = selected
+                        selectedTab = 0
+                    }
+                ) { item in detail(item, backTitle: "Поиск") }
             }
+            .uxTabSurface()
             .tabItem { Label("Поиск", systemImage: "magnifyingglass") }
             .tag(1)
 
@@ -174,19 +184,27 @@ private struct LibraryScreen: View {
                     clearHistory: { historyData = Data() },
                     playOffline: playOfflineDownload
                 ) { item, episode in
-                    detail(item, episode: episode)
+                    detail(item, episode: episode, backTitle: "Моё")
                 }
             }
+            .uxTabSurface()
             .tabItem { Label("Моё", systemImage: "play.square.stack") }
             .tag(2)
 
             NavigationStack {
                 settingsRoot
             }
+            .uxTabSurface()
             .tabItem { Label("Настройки", systemImage: "gearshape") }
             .tag(3)
         }
         .preferredColorScheme(appearance.scheme)
+        .tint(accent.ink)
+        .onChange(of: rotationLocked) { _, _ in
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                PlayerOrientationPolicy.refreshApp(in: scene)
+            }
+        }
         .onAppear(perform: migratePrivateCatalogSettings)
         .task { await xray.autoStartIfNeeded() }
         .onChange(of: xray.activeHTTPPort) { _, port in
@@ -235,14 +253,10 @@ private struct LibraryScreen: View {
         }) { launch in
             YouTubePlayerView(item: launch, session: Self.session, switchEpisode: { action in
                 afterPlayback = action
+            }, reportVariantProgress: { seconds, duration, variant in
+                recordProgress(launch.context, seconds: seconds, duration: duration, variant: variant)
             }) { seconds, duration in
-                guard let context = launch.context else { return }
-                let previous = history.filter { record in
-                    record.target == context.target || record.episodeID != context.episodeID
-                        || !CatalogIdentity.matches(record.item, context.item)
-                }
-                let next = WatchRecord.record(in: previous, context: context, seconds: seconds, duration: duration)
-                if let data = try? JSONEncoder().encode(next) { historyData = data }
+                recordProgress(launch.context, seconds: seconds, duration: duration, variant: launch.context?.variant)
             }
         }
         .alert("Не удалось выполнить действие", isPresented: Binding(
@@ -254,147 +268,209 @@ private struct LibraryScreen: View {
         }
     }
 
-    // MARK: - Settings matching original iLampa
+    // MARK: - Settings
 
     private var settingsRoot: some View {
-        Form {
-            Section("СМОТРЕТЬ") {
-                NavigationLink {
-                    sourcesSettingsView
-                } label: {
-                    settingsRow(icon: "square.stack.3d.down.right.fill", color: .blue,
-                                title: "Источники", subtitle: "Онлайн-балансеры, торренты и медиасерверы")
-                }
-
-                NavigationLink {
-                    playbackSettingsView
-                } label: {
-                    settingsRow(icon: "play.fill", color: .blue,
-                                title: "Воспроизведение", subtitle: "Прямая ссылка и .torrent файлы")
-                }
-
-                NavigationLink {
-                    QualitySettingsView()
-                } label: {
-                    settingsRow(icon: "sparkles.tv", color: .purple,
-                                title: "Отображаемое качество", subtitle: "Фильтр разрешений и дедупликация")
-                }
-
-                NavigationLink {
+        UXSettingsPage("Настройки", subtitle: "Персонализируйте просмотр") {
+            UXSettingsSection("Просмотр") {
+                settingsLink("Предпочтения просмотра", "Качество, порядок источников", "square.3.layers.3d", UXColor.accent) { QualitySettingsView() }
+                UXRule()
+                settingsLink("Воспроизведение", "Автоплей, жесты, прямые ссылки", "play.fill", .blue) { playbackSettingsView }
+                UXRule()
+                settingsLink("Источники", "Онлайн, торренты и медиасерверы", "film", .orange) { sourcesSettingsView }
+                UXRule()
+                settingsLink("Каталоги", "Метаданные и подборки", "square.3.layers.3d", UXColor.muted) { catalogsSettingsView }
+            }
+            UXSettingsSection("Приложение") {
+                settingsLink("Загрузки и хранилище", "Загрузки, лимиты, очистка кеша", "internaldrive", .teal) { StorageSettingsView() }
+                UXRule()
+                settingsLink("Оформление", "Тема и акцент", "sun.max", .orange) { appearanceSettingsView }
+                UXRule()
+                settingsLink("Сеть", "DNS и диагностика", "globe", .teal) {
                     NetworkSettingsView(session: Self.session)
-                } label: {
-                    settingsRow(icon: "network", color: .green,
-                                title: "Сеть", subtitle: "Xray-подписка, Split Routing, DoH, диагностика")
                 }
+                UXRule()
+                settingsLink("Конфиденциальность", "История поиска и просмотра", "bookmark", UXColor.muted) { privacySettingsView }
             }
-
-            Section("ПРИЛОЖЕНИЕ") {
-                NavigationLink {
-                    catalogsSettingsView
-                } label: {
-                    settingsRow(icon: "film.stack", color: .secondary,
-                                title: "Каталоги", subtitle: "TMDB, Shikimori, AniLibria, Cinemeta")
-                }
-
-                NavigationLink {
-                    StorageSettingsView()
-                } label: {
-                    settingsRow(icon: "internaldrive", color: .teal,
-                                title: "Хранилище", subtitle: "Загрузки, лимиты, очистка кеша")
-                }
-
-                Picker("Оформление", selection: $appearance) {
-                    ForEach(LiteAppearance.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-            }
-
-            Section("ПОДДЕРЖКА") {
-                NavigationLink {
-                    debugSettingsView
-                } label: {
-                    settingsRow(icon: "terminal", color: .orange,
-                                title: "Debug", subtitle: "Журнал диагностики и технические параметры")
+            UXSettingsSection("Поддержка") {
+                settingsLink("Диагностика", "Расширенные сведения", "terminal", UXColor.muted) { debugSettingsView }
+                UXRule()
+                settingsLink("О приложении", versionLabel, "info.circle", UXColor.muted) {
+                    UXSettingsPage("О приложении", subtitle: versionLabel) {
+                        UXSettingsSection("iLampa") {
+                            UXRowLabel(title: "Нативный плеер", subtitle: "KSPlayer · AVPlayer / FFmpeg", icon: "play.rectangle")
+                        }
+                    }
+                    .uxSubnavigation("О приложении", back: "Настройки")
                 }
             }
         }
-        .navigationTitle("Настройки")
+        .toolbar(.hidden, for: .navigationBar)
     }
 
-    private func settingsRow(icon: String, color: Color, title: String, subtitle: String) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.body)
-                .foregroundStyle(color)
-                .frame(width: 28, height: 28)
-                .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.bold()).foregroundStyle(.primary)
-                Text(subtitle).font(.footnote).foregroundStyle(.secondary)
+    private var versionLabel: String {
+        let info = Bundle.main.infoDictionary ?? [:]
+        let version = info["CFBundleShortVersionString"] as? String ?? ""
+        let build = info["CFBundleVersion"] as? String ?? ""
+        return "iLampa \(version) · \(build)"
+    }
+
+    private func settingsLink<Destination: View>(_ title: String, _ subtitle: String? = nil, _ icon: String,
+                                                  _ color: Color = UXColor.accent,
+                                                  @ViewBuilder _ destination: () -> Destination) -> some View {
+        NavigationLink(destination: destination()) {
+            UXRowLabel(title: title, subtitle: subtitle, icon: icon, iconColor: color, chevron: true)
+        }.buttonStyle(.plain)
+    }
+
+    private var appearanceSettingsView: some View {
+        UXSettingsPage("Оформление") {
+            UXSettingsSection("Тема") {
+                ForEach(LiteAppearance.allCases, id: \.self) { theme in
+                    if theme != LiteAppearance.allCases.first { UXRule() }
+                    Button { appearance = theme } label: {
+                        HStack {
+                            UXRowLabel(title: theme.title)
+                            if theme == appearance {
+                                Image(systemName: "checkmark").foregroundStyle(UXColor.accent).padding(.trailing, 13)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(appearance == theme ? .isSelected : [])
+                }
+            }
+            UXSettingsSection("Ориентация") {
+                Toggle(isOn: $rotationLocked) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Блокировка поворота").font(.subheadline.weight(.semibold))
+                        Text("Каталог и другие экраны остаются вертикальными").font(.footnote).foregroundStyle(UXColor.muted)
+                    }
+                }.uxSettingInsets()
+            }
+            Text("Плеер разворачивается вручную независимо от этой настройки.")
+                .font(.footnote).foregroundStyle(UXColor.muted)
+            UXSettingsSection("Акцентный цвет") {
+                HStack(spacing: 0) {
+                    ForEach(UXAccent.allCases) { color in
+                        Button {
+                            accent = color
+                        } label: {
+                            Circle().fill(color.fill).frame(width: 38, height: 38)
+                                .overlay {
+                                    if color == accent { Image(systemName: "checkmark").foregroundStyle(.white) }
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                            .accessibilityLabel(color.title)
+                            .accessibilityAddTraits(color == accent ? .isSelected : [])
+                    }
+                }.padding(10)
             }
         }
-        .padding(.vertical, 2)
+        .uxSubnavigation("Оформление", back: "Настройки")
+    }
+
+    private var privacySettingsView: some View {
+        UXSettingsPage("Конфиденциальность") {
+            UXSettingsSection("История") {
+                Toggle("Сохранять поисковые запросы", isOn: $savesSearchHistory).uxSettingInsets()
+                UXRule()
+                Button {
+                    UXSearchHistory.clearAll()
+                } label: { UXRowLabel(title: "Очистить запросы") }.buttonStyle(.plain)
+                UXRule()
+                Button {
+                    showingHistoryReset = true
+                } label: { UXRowLabel(title: "Очистить историю просмотров") }.buttonStyle(.plain)
+            }
+        }
+        .uxSubnavigation("Конфиденциальность", back: "Настройки")
+        .confirmationDialog("Очистить историю просмотров?", isPresented: $showingHistoryReset, titleVisibility: .visible) {
+            Button("Очистить", role: .destructive) { historyData = Data() }
+        }
     }
 
     private var sourcesSettingsView: some View {
-        Form {
-            Section("Встроенные онлайн-источники") {
-                Toggle("CDN VideoHub", isOn: $cdnVideoHubEnabled)
-                Toggle("Collaps", isOn: $collapsEnabled)
-                Toggle("Filmix", isOn: $filmixEnabled)
-                if filmixEnabled {
-                    if !filmixToken.isEmpty {
-                        SavedSecretPreview(label: "Filmix PRO-токен", value: filmixToken)
-                        Button("Удалить токен Filmix", role: .destructive) {
-                            guard storeCredential("", account: "filmix-token-v1") else { return }
-                            filmixToken = ""
-                        }
-                    } else {
-                        SecretKeyField(placeholder: "Filmix PRO-токен (необязательно)", text: $filmixInput)
-                        Button("Сохранить токен Filmix") {
-                            guard let value = validToken(filmixInput) else { error = "Проверь токен Filmix."; return }
-                            guard storeCredential(value, account: "filmix-token-v1") else { return }
-                            filmixToken = value
-                            filmixInput = ""
-                        }
-                        .disabled(filmixInput.isEmpty)
+        UXSettingsPage("Источники") {
+            UXSettingsSection("Онлайн-источники") {
+                sourceSettingsLink("HDRezka", isOn: $hdRezkaEnabled, color: .red) { hdRezkaSettings }
+                UXRule()
+                sourceSettingsLink("CDN VideoHub", isOn: $cdnVideoHubEnabled, color: UXColor.accent) { videoHubSettings }
+                UXRule()
+                sourceSettingsLink("AniLibria", isOn: $aniLibriaEnabled, color: .pink) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("Kodik", isOn: $anixartKodikEnabled, color: .green) { kodikSettings }
+                UXRule()
+                sourceSettingsLink("Collaps", isOn: $collapsEnabled, color: .blue) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("Filmix", isOn: $filmixEnabled, color: .orange) { filmixSettings }
+            }
+            UXSettingsSection("Торренты и субтитры") {
+                settingsLink("Дополнения Stremio", "Torrentio, Comet, OpenSubtitles", "puzzlepiece.extension", .teal) { addonSettingsView }
+            }
+            UXSettingsSection("Личные медиатеки") {
+                ForEach(PersonalProvider.allCases) { provider in
+                    if provider != PersonalProvider.allCases.first { UXRule() }
+                    let host = personalConnections.first { $0.provider == provider }?.base.host
+                    settingsLink(provider.rawValue, host ?? "Настроить подключение", "server.rack", .teal) {
+                        personalSettings(for: provider)
                     }
                 }
-                Toggle("AniLibria", isOn: $aniLibriaEnabled)
-                Toggle("Kodik (Anixart)", isOn: $anixartKodikEnabled)
             }
+        }.uxSubnavigation("Источники", back: "Настройки")
+    }
 
-            hdRezkaSettings
+    private func sourceSettingsLink<Content: View>(_ source: String, isOn: Binding<Bool>, color: Color,
+                                                   @ViewBuilder content: () -> Content) -> some View {
+        let details = content()
+        return settingsLink(source, isOn.wrappedValue ? "Включён" : "Отключён", "play.fill", color) {
+            UXSettingsPage(source) {
+                UXSettingsSection("Основное") {
+                    Toggle("Источник включён", isOn: isOn).uxSettingInsets()
+                    UXRule()
+                    SourceQualityControls(source: source)
+                }
+                details
+            }.uxSubnavigation(source, back: "Источники")
+        }
+    }
 
-            Section("Kodik API (опционально)") {
-                if !kodikToken.isEmpty {
-                    SavedSecretPreview(label: "API-токен Kodik", value: kodikToken)
-                    Button("Отключить токен Kodik", role: .destructive) { saveKodik("") }
-                } else {
-                    SecretKeyField(placeholder: "API-токен Kodik", text: $kodikInput)
-                    Button("Сохранить токен") {
-                        guard let value = validToken(kodikInput) else { error = "Проверь токен Kodik."; return }
-                        saveKodik(value)
+    private var addonSettingsView: some View {
+        UXSettingsPage("Дополнения Stremio") {
+            if !addons.isEmpty {
+                UXSettingsSection("Подключённые") {
+                    ForEach(addons, id: \.self) { addr in
+                        if addr != addons.first { UXRule() }
+                        HStack {
+                            UXRowLabel(title: httpsURL(addr)?.host ?? "Источник")
+                            Button(role: .destructive) {
+                                updateAddons(addons.filter { $0 != addr })
+                            } label: {
+                                Image(systemName: "minus.circle").frame(width: 44, height: 44)
+                            }.buttonStyle(.plain).foregroundStyle(.red)
+                                .accessibilityLabel("Удалить дополнение")
+                        }
                     }
-                    .disabled(kodikInput.isEmpty)
                 }
             }
-
-            Section("Торренты и субтитры (Stremio)") {
-                ForEach(addons, id: \.self) { addr in Text(httpsURL(addr)?.host ?? "Источник") }
-                    .onDelete { offsets in
-                        var current = addons
-                        current.remove(atOffsets: offsets)
-                        updateAddons(current)
-                    }
+            UXSettingsSection("Добавить дополнение") {
                 ForEach(Self.builtInStremioPresets, id: \.url) { preset in
                     if !addons.contains(preset.url) {
-                        Button("+ \(preset.title)") {
+                        Button {
                             guard addons.count < 8 else { error = "Можно подключить до 8 источников."; return }
                             updateAddons(addons + [preset.url])
+                        } label: {
+                            UXRowLabel(title: preset.title, icon: "plus")
                         }
+                        .buttonStyle(.plain)
+                        UXRule()
                     }
                 }
-                address("Ссылка на manifest.json", text: $addonInput)
+                address("Ссылка на manifest.json", text: $addonInput).uxSettingInsets()
+                UXRule()
                 Button("Добавить по ссылке") {
                     do {
                         let address = try StremioEndpoint(addonInput).manifest.absoluteString
@@ -405,34 +481,37 @@ private struct LibraryScreen: View {
                         addonInput = ""
                     } catch { self.error = "Нужна ссылка HTTPS или stremio://, оканчивающаяся на manifest.json." }
                 }
+                .uxSettingInsets()
+                .disabled(addonInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-
-            personalSettings
-        }
-        .navigationTitle("Источники")
-        .navigationBarTitleDisplayMode(.inline)
+        }.uxSubnavigation("Дополнения Stremio", back: "Источники")
     }
 
     private var hdRezkaSettings: some View {
-        Section("HDRezka") {
-            Toggle("Включить HDRezka", isOn: $hdRezkaEnabled)
-            if hdRezkaEnabled {
-                address("Зеркало (по умолчанию https://hdrzk.org)", text: $hdRezkaMirror)
+        UXSettingsSection("Аккаунт") {
+                address("Зеркало (по умолчанию https://hdrzk.org)", text: $hdRezkaMirror).uxSettingInsets()
+                UXRule()
                 if hdRezkaCookies.isEmpty || hdRezkaCookieOrigin != selectedHDRezkaOrigin {
                     if !hdRezkaCookies.isEmpty {
                         Text("Сохранённая сессия относится к другому зеркалу. Для этого адреса войдите заново.")
                             .font(.caption).foregroundStyle(.secondary)
+                            .uxSettingInsets()
                     }
                     TextField("Логин или email", text: $hdRezkaUsername)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .uxSettingInsets()
+                    UXRule()
                     SecretKeyField(placeholder: "Пароль", text: $hdRezkaPassword)
+                        .uxSettingInsets()
                     Button(hdRezkaLoggingIn ? "Вход…" : "Войти в аккаунт HDRezka") {
                         Task { await loginHDRezka() }
                     }
                     .disabled(hdRezkaLoggingIn || hdRezkaUsername.isEmpty || hdRezkaPassword.isEmpty)
-
+                    .uxSettingInsets()
+                    UXRule()
                     SecretKeyField(placeholder: "Cookie-сессия (dle_user_id=...; dle_password=...)", text: $hdRezkaCookieInput)
+                        .uxSettingInsets()
                     Button("Импортировать cookie") {
                         let raw = hdRezkaCookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !raw.isEmpty, raw.contains("=") else {
@@ -443,118 +522,198 @@ private struct LibraryScreen: View {
                         hdRezkaCookieInput = ""
                     }
                     .disabled(hdRezkaCookieInput.isEmpty)
+                    .uxSettingInsets()
                 } else {
-                    SavedSecretPreview(label: "Сессия HDRezka", value: hdRezkaCookies)
+                    SavedSecretPreview(label: "Сессия HDRezka", value: hdRezkaCookies).uxSettingInsets()
                     Button("Выйти из HDRezka", role: .destructive) {
                         _ = saveHDRezkaSession("", origin: nil)
                     }
+                    .uxSettingInsets()
                 }
+        }
+    }
+
+    private var kodikSettings: some View {
+        credentialSettings("Kodik API (необязательно)", label: "API-токен Kodik", saved: kodikToken, input: $kodikInput,
+                           save: { value in saveKodik(value); return kodikToken == value })
+    }
+
+    private var videoHubSettings: some View {
+        credentialSettings("CDN VideoHub Partner API", label: "Партнёрский токен", saved: videoHubBearer, input: $videoHubInput) {
+            guard storeCredential($0, account: "videohub-partner-v1") else { return false }
+            videoHubBearer = $0
+            homeReload = UUID()
+            return true
+        }
+    }
+
+    private var filmixSettings: some View {
+        credentialSettings("Filmix PRO (необязательно)", label: "Filmix PRO-токен", saved: filmixToken, input: $filmixInput) {
+            guard storeCredential($0, account: "filmix-token-v1") else { return false }
+            filmixToken = $0
+            return true
+        }
+    }
+
+    private func credentialSettings(_ title: String, label: String, saved: String,
+                                    input: Binding<String>, save: @escaping (String) -> Bool) -> some View {
+        UXSettingsSection(title) {
+            if !saved.isEmpty {
+                SavedSecretPreview(label: label, value: saved).uxSettingInsets()
+                UXRule()
+                Button("Отключить токен", role: .destructive) { _ = save("") }.uxSettingInsets()
+            } else {
+                SecretKeyField(placeholder: label, text: input).uxSettingInsets()
+                UXRule()
+                Button("Сохранить токен") {
+                    guard let value = validToken(input.wrappedValue) else { error = "Проверьте токен."; return }
+                    if save(value) { input.wrappedValue = "" }
+                }
+                .disabled(input.wrappedValue.isEmpty)
+                .uxSettingInsets()
             }
         }
     }
 
     private var playbackSettingsView: some View {
-        Form {
-            Section("Прямое воспроизведение") {
-                address("HTTPS-видео или magnet", text: $streamInput)
+        UXSettingsPage("Воспроизведение") {
+            UXSettingsSection("Плеер") {
+                Toggle("Автовоспроизведение следующей серии", isOn: $autoplay).uxSettingInsets()
+                UXRule()
+                ViewThatFits(in: .horizontal) {
+                    speedSetting(horizontal: true)
+                    speedSetting(horizontal: false)
+                }.uxSettingInsets()
+                UXRule()
+                UXRowLabel(title: "Перемотка двойным тапом", subtitle: "На 10 секунд назад или вперёд")
+                UXRule()
+                UXRowLabel(title: "Ориентация видео", subtitle: "По наклону при ручном развороте")
+                UXRule()
+                UXRowLabel(title: "Движок", subtitle: "Авто · AVPlayer / FFmpeg")
+            }
+            UXSettingsSection("Прямое воспроизведение") {
+                address("HTTPS-видео или magnet", text: $streamInput).uxSettingInsets()
+                UXRule()
                 Button("Открыть") {
                     play(MediaLink(title: "Видео", url: streamInput), nil, [])
-                }
+                }.uxSettingInsets()
                 .disabled(streamInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 #if NATIVE_TORRENT
-                Button("Открыть .torrent из «Файлов»") { importingTorrent = true }
+                UXRule()
+                Button("Открыть .torrent из «Файлов»") { importingTorrent = true }.uxSettingInsets()
                 #endif
             }
         }
-        .navigationTitle("Воспроизведение")
-        .navigationBarTitleDisplayMode(.inline)
+        .uxSubnavigation("Воспроизведение", back: "Настройки")
+    }
+
+    private func speedSetting(horizontal: Bool) -> some View {
+        let layout = horizontal ? AnyLayout(HStackLayout()) : AnyLayout(VStackLayout(alignment: .leading))
+        return layout {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Режим скорости").font(.subheadline.weight(.semibold))
+                Text("Шаг 0,25× или 0,05×").font(.caption).foregroundStyle(UXColor.muted)
+            }.fixedSize(horizontal: horizontal, vertical: true)
+            if horizontal { Spacer(minLength: 4) }
+            Picker("Режим скорости", selection: $speedMode) {
+                Text("Быстрый").tag("quick")
+                Text("Точный").tag("fine")
+            }.pickerStyle(.menu).labelsHidden()
+        }
     }
 
     private var catalogsSettingsView: some View {
-        Form {
-            Section("Основные каталоги") {
-                Toggle("TMDB", isOn: $tmdbEnabled)
-                Toggle("Shikimori", isOn: $shikimoriEnabled)
-                Toggle("AniLibria", isOn: $aniLibriaEnabled)
-                Toggle("Cinemeta", isOn: $cinemetaEnabled)
-                Toggle("Архивные фильмы (Prelinger)", isOn: $prelingerEnabled)
-                Toggle("Демо Blender Open Movies", isOn: $openCinemaEnabled)
+        UXSettingsPage("Каталоги") {
+            UXSettingsSection("Основные каталоги") {
+                Toggle("TMDB", isOn: $tmdbEnabled).uxSettingInsets()
+                UXRule()
+                Toggle("Shikimori", isOn: $shikimoriEnabled).uxSettingInsets()
+                UXRule()
+                Toggle("AniLibria", isOn: $aniLibriaEnabled).uxSettingInsets()
+                UXRule()
+                Toggle("Cinemeta", isOn: $cinemetaEnabled).uxSettingInsets()
+                UXRule()
+                Toggle("Архивные фильмы (Prelinger)", isOn: $prelingerEnabled).uxSettingInsets()
+                UXRule()
+                Toggle("Blender Open Movies", isOn: $openCinemaEnabled).uxSettingInsets()
             }
-
-            Section("Свой токен TMDB (необязательно)") {
-                if !tmdbToken.isEmpty {
-                    SavedSecretPreview(label: "TMDB Read Access Token", value: tmdbToken)
-                    Button("Сбросить токен TMDB", role: .destructive) {
-                        guard storeCredential("", account: "tmdb-read-v1") else { return }
-                        tmdbToken = ""
-                        homeReload = UUID()
-                    }
-                } else {
-                    SecretKeyField(placeholder: "Read Access Token", text: $tmdbInput)
-                    Button("Сохранить токен") {
-                        guard let value = validToken(tmdbInput) else { error = "Проверь токен TMDB."; return }
-                        guard storeCredential(value, account: "tmdb-read-v1") else { return }
-                        tmdbToken = value
-                        tmdbInput = ""
-                        homeReload = UUID()
-                    }
-                    .disabled(tmdbInput.isEmpty)
-                }
+            credentialSettings("TMDB", label: "Read Access Token", saved: tmdbToken, input: $tmdbInput) {
+                guard storeCredential($0, account: "tmdb-read-v1") else { return false }
+                tmdbToken = $0
+                homeReload = UUID()
+                searchReload = UUID()
+                return true
             }
-
-            Section("Дополнительные JSON-каталоги") {
-                ForEach(feedURLs, id: \.self) { feed in
-                    Text(httpsURL(feed)?.host ?? "Каталог")
+            UXSettingsSection("Дополнительные каталоги") {
+                ForEach(customFeeds) { feed in
+                    Button { catalogEditor = CatalogEditorRoute(feed: feed) } label: {
+                        UXRowLabel(title: feed.name, subtitle: feed.url?.host, icon: "rectangle.stack", chevron: true)
+                    }.buttonStyle(.plain)
+                    UXRule()
                 }
-                .onDelete { offsets in
-                    var current = feedURLs
-                    current.remove(atOffsets: offsets)
-                    updateFeeds(current)
-                }
-                address("HTTPS-адрес JSON-каталога", text: $feedInput)
-                Button("Добавить каталог") {
-                    guard let url = httpsURL(feedInput) else { error = MediaLocationError.invalidURL.localizedDescription; return }
-                    if !feedURLs.contains(url.absoluteString) {
-                        guard feedURLs.count < 8 else { error = "Можно подключить до 8 каталогов."; return }
-                        guard updateFeeds(feedURLs + [url.absoluteString]) else { return }
-                    }
-                    feedInput = ""
-                }
+                Button { catalogEditor = CatalogEditorRoute(feed: nil) } label: {
+                    UXRowLabel(title: "Добавить JSON-каталог", subtitle: "URL совместимого каталога", icon: "plus", chevron: true)
+                }.buttonStyle(.plain)
             }
         }
-        .navigationTitle("Каталоги")
-        .navigationBarTitleDisplayMode(.inline)
+        .uxSubnavigation("Каталоги", back: "Настройки")
+        .sheet(item: $catalogEditor) { route in
+            UXCatalogEditor(existing: route.feed, session: Self.session, save: { entry in
+                var updated = customFeeds
+                if updated.contains(where: { $0.address == entry.address && $0.address != route.feed?.address }) {
+                    return "Каталог с таким адресом уже подключён."
+                }
+                if let index = updated.firstIndex(where: { $0.address == route.feed?.address }) {
+                    updated[index] = entry
+                } else {
+                    guard updated.count < 8 else { return "Можно подключить до 8 каталогов." }
+                    updated.append(entry)
+                }
+                return saveCustomFeeds(updated) ? nil : "Не удалось сохранить каталог в связке ключей."
+            }, delete: route.feed.map { existing in
+                { saveCustomFeeds(customFeeds.filter { $0.address != existing.address }) }
+            })
+        }
     }
 
-    private var personalSettings: some View {
-        Section("Личные медиатеки") {
-            ForEach(personalConnections, id: \.id) { connection in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(connection.provider.rawValue)
-                        Text(connection.base.host ?? "").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Отключить", role: .destructive) { removePersonal(connection) }
-                        .buttonStyle(.borderless)
+    private struct CatalogEditorRoute: Identifiable {
+        let id = UUID()
+        let feed: CustomCatalogConfiguration?
+    }
+
+    private func personalSettings(for provider: PersonalProvider) -> some View {
+        UXSettingsPage(provider.rawValue) {
+            if let connection = personalConnections.first(where: { $0.provider == provider }) {
+                UXSettingsSection("Подключение") {
+                    UXRowLabel(title: connection.base.host ?? provider.rawValue, subtitle: "Настроено", icon: "server.rack")
+                    UXRule()
+                    Button("Отключить", role: .destructive) { removePersonal(connection) }.uxSettingInsets()
                 }
             }
-            Picker("Сервер", selection: $personalProvider) {
-                ForEach(PersonalProvider.allCases) { provider in
-                    Text(provider.rawValue).tag(provider)
+            UXSettingsSection("Подключить сервер") {
+                address("HTTPS-адрес сервера", text: $personalAddress).uxSettingInsets()
+                UXRule()
+                SecretKeyField(placeholder: provider == .plex ? "X-Plex-Token" : "API-токен", text: $personalToken)
+                    .uxSettingInsets()
+                if provider != .plex {
+                    UXRule()
+                    TextField("ID пользователя (если нужен серверу)", text: $personalUser)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .uxSettingInsets()
                 }
+                UXRule()
+                Button(personalConnections.contains { $0.provider == provider } ? "Заменить" : "Подключить") {
+                    savePersonal(provider)
+                }
+                .disabled(personalAddress.isEmpty || personalToken.isEmpty).uxSettingInsets()
             }
-            address("HTTPS-адрес сервера", text: $personalAddress)
-            SecretKeyField(placeholder: personalProvider == .plex ? "X-Plex-Token" : "API-токен", text: $personalToken)
-            if personalProvider != .plex {
-                TextField("ID пользователя (если нужен серверу)", text: $personalUser)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-            }
-            Button(personalConnections.contains { $0.provider == personalProvider } ? "Заменить" : "Подключить") {
-                savePersonal()
-            }
-            .disabled(personalAddress.isEmpty || personalToken.isEmpty)
+        }
+        .uxSubnavigation(provider.rawValue, back: "Источники")
+        .onAppear {
+            personalAddress = ""
+            personalToken = ""
+            personalUser = ""
         }
     }
 
@@ -632,14 +791,14 @@ private struct LibraryScreen: View {
         ("AniLibria Stremio", "https://anilibria-stremio.online/manifest.json")
     ]
 
-    private func savePersonal() {
+    private func savePersonal(_ provider: PersonalProvider) {
         do {
-            var connection = try PersonalConnection(provider: personalProvider, address: personalAddress,
+            var connection = try PersonalConnection(provider: provider, address: personalAddress,
                                                     token: personalToken, userID: personalUser)
             if let existing = personalConnections.first(where: {
                 $0.provider == connection.provider && $0.base == connection.base && $0.userID == connection.userID
             }) {
-                connection = try PersonalConnection(id: existing.id, provider: personalProvider, address: personalAddress,
+                connection = try PersonalConnection(id: existing.id, provider: provider, address: personalAddress,
                                                     token: personalToken, userID: personalUser)
             }
             guard connection.save() else { error = "Не удалось сохранить доступ в связке ключей."; return }
@@ -685,12 +844,13 @@ private struct LibraryScreen: View {
                                itemID: reference.itemID)
     }
 
-    private func detail(_ item: LibraryItem, episode: String? = nil) -> some View {
+    private func detail(_ item: LibraryItem, episode: String? = nil, backTitle: String = "Каталог") -> some View {
         let pool = homeItems + searchResults
         let current = CatalogIdentity.enriched(item, from: pool)
         let metadataFallbacks = cinemetaEnabled && !addonEndpoints.contains(CinemetaCatalog.endpoint)
             ? [CinemetaCatalog.endpoint] : []
-        let lastVariant = matchingHistory(for: current, episodeID: episode)?.variant
+        let records = history.filter { CatalogIdentity.matches($0.item, current) }
+        let lastVariant = (episode == nil ? records.first : matchingHistory(for: current, episodeID: episode))?.variant
         return MediaDetailScreen(
             item: current,
             endpoints: addonEndpoints,
@@ -710,17 +870,20 @@ private struct LibraryScreen: View {
             initialVariant: lastVariant,
             tmdbToken: tmdbToken,
             onlineConfig: onlineConfig,
-            resolveCatalogLinks: catalogResolver(for: current)
+            resolveCatalogLinks: catalogResolver(for: current),
+            backTitle: backTitle,
+            watchRecords: records
         )
     }
 
     private func catalogResolver(for item: LibraryItem) -> (() async throws -> [MediaLink])? {
         guard item.id.hasPrefix("feed:"),
-              let url = feedURLs.compactMap(httpsURL).first(where: { item.id.hasPrefix(MediaFeed.namespace(for: $0)) })
+              let entry = customFeeds.first(where: { $0.url.map { item.id.hasPrefix(MediaFeed.namespace(for: $0)) } == true }),
+              let url = entry.url
         else { return nil }
         let id = item.id
         return {
-            let entries = try await MediaFeed(session: Self.session).load(from: url)
+            let entries = try await MediaFeed(session: Self.session).load(from: url, bearer: entry.token)
             return entries.first(where: { $0.id == id })?.sources ?? []
         }
     }
@@ -734,7 +897,6 @@ private struct LibraryScreen: View {
         guard !Task.isCancelled, wanted == homeRefreshID else { return }
         homeItems = result.items
         homeMessages = result.messages
-        homeLoaded = true
         homeLoading = false
     }
 
@@ -764,6 +926,7 @@ private struct LibraryScreen: View {
         let kodik = kodikToken
         let videoHub = videoHubBearer
         let connections = personalConnections
+        let feeds = customFeeds
         let base = wanted.openCinema ? OpenCinemaSource.catalog(query: search) : []
         let catalogSession = Self.session
 
@@ -830,10 +993,10 @@ private struct LibraryScreen: View {
                     await Self.addonCatalog(endpoint: endpoint, search: search, session: catalogSession, rank: 20 + index)
                 }
             }
-            for (index, address) in wanted.feeds.enumerated() {
-                guard let url = httpsURL(address) else { continue }
-                group.addTask { await Self.catalogBatch(name: url.host ?? "Каталог", rank: 30 + index) {
-                    let rows = try await MediaFeed(session: catalogSession).load(from: url)
+            for (index, entry) in feeds.enumerated() {
+                guard let url = entry.url else { continue }
+                group.addTask { await Self.catalogBatch(name: entry.name, rank: 30 + index) {
+                    let rows = try await MediaFeed(session: catalogSession).load(from: url, bearer: entry.token)
                     return search.isEmpty ? rows : rows.filter { item in
                         item.title.localizedStandardContains(search) || item.originalTitle?.localizedStandardContains(search) == true
                     }
@@ -909,21 +1072,34 @@ private struct LibraryScreen: View {
         streamLaunchTask?.cancel()
         streamLaunchTask = nil
         let libItem = download.toLibraryItem()
-        let epID = download.episode.map { "offline-\(download.season ?? 1)-\($0)" }
+        let epID = historyEpisodeID(for: download)
 
         let group = DownloadManager.shared.groupedByTitle().first { $0.mediaID == download.mediaID }
-        let completedPeers = (group?.items ?? [])
-            .filter { $0.status == .completed && $0.localPlaybackURL != nil }
-            .sorted { ($0.season ?? 0, $0.episode ?? 0, $0.createdAt) < ($1.season ?? 0, $1.episode ?? 0, $1.createdAt) }
-        let currentIndex = completedPeers.firstIndex { $0.id == download.id }
-        let prevPeer = currentIndex.flatMap { $0 > 0 ? completedPeers[$0 - 1] : nil }
-        let nextPeer = currentIndex.flatMap { $0 + 1 < completedPeers.count ? completedPeers[$0 + 1] : nil }
+        let completed = (group?.items ?? []).filter { $0.episode != nil && $0.localPlaybackURL != nil }
+        func matchesRendition(_ candidate: DownloadItem) -> Bool {
+            candidate.sourceName == download.sourceName && candidate.voice == download.voice && candidate.quality == download.quality
+        }
+        let byEpisode = Dictionary(grouping: completed) { candidate in
+            "\(candidate.season ?? 1):\(candidate.episode ?? 0)"
+        }
+        let completedPeers = byEpisode.values.compactMap { candidates in
+            candidates.first { $0.id == download.id } ?? candidates.first(where: matchesRendition) ?? candidates.first
+        }.sorted { ($0.season ?? 0, $0.episode ?? 0) < ($1.season ?? 0, $1.episode ?? 0) }
+        func adjacent(_ step: Int) -> DownloadItem? {
+            guard let episode = download.episode else { return nil }
+            return completed.first { $0.season == download.season && $0.episode == episode + step && matchesRendition($0) }
+        }
+        let prevPeer = adjacent(-1)
+        let nextPeer = adjacent(1)
         let choices = completedPeers.map { peer in
             PlayerEpisodeChoice(
                 id: peer.id.uuidString,
                 label: peer.episodeDisplayLabel ?? peer.title,
                 isCurrent: peer.id == download.id,
-                select: { playOfflineDownload(peer) }
+                select: { playOfflineDownload(peer) },
+                season: peer.season.map(String.init),
+                number: peer.episode.map(String.init),
+                name: peer.episodeTitle
             )
         }
 
@@ -934,6 +1110,7 @@ private struct LibraryScreen: View {
             previousEpisode: prevPeer.map { peer in { playOfflineDownload(peer) } },
             nextEpisode: nextPeer.map { peer in { playOfflineDownload(peer) } },
             episodeChoices: choices,
+            variant: recordVariant(for: libItem, episodeID: epID),
             declaredQuality: download.quality
         )
         let record = matchingHistory(for: libItem, episodeID: epID)
@@ -947,7 +1124,8 @@ private struct LibraryScreen: View {
             subtitles: download.subtitles,
             alternatives: [],
             currentVoice: download.voice,
-            currentQuality: download.quality
+            currentQuality: download.quality,
+            currentSource: download.sourceName
         )
     }
 
@@ -964,25 +1142,31 @@ private struct LibraryScreen: View {
             switch try PlaybackLocation(link.url) {
             case .stream(let url):
                 // Voice identifies a dub, not the service delivering it.
-                let sourceHint = link.title
+                let sourceHint = context?.playerVariantMetadata[link]?.source ?? link.sourceName ?? link.title
                 let launchHeaders = NetworkManager.playbackHeaders(for: url, hint: sourceHint)
                 let mappedAlts: [PlaybackAlternative] = alternatives.enumerated().compactMap { idx, alt in
                     guard case .stream(let altURL)? = try? PlaybackLocation(alt.url) else { return nil }
+                    let metadata = context?.playerVariantMetadata[alt]
+                    let source = metadata?.source ?? alt.sourceName ?? alt.title
                     return PlaybackAlternative(
-                        id: "\(idx)-\(altURL.absoluteString)",
+                        id: "variant-\(idx)",
                         title: alt.title,
                         url: altURL,
                         voice: alt.voice,
                         quality: StreamQuality.declaredLabel(for: alt),
-                        subtitles: alt.nativeSubtitles
+                        subtitles: alt.nativeSubtitles,
+                        source: source,
+                        preference: metadata?.preference,
+                        headers: NetworkManager.playbackHeaders(for: altURL, hint: source)
                     )
                 }
-                func launch(_ url: URL, stop: (() -> Void)? = nil) {
+                func launch(_ playbackURL: URL, stop: (() -> Void)? = nil) {
                     playback = PlayerLaunchItem(
-                        url: url, title: context?.item.title ?? link.title, subtitle: context?.episodeLabel,
+                        url: playbackURL, title: context?.item.title ?? link.title, subtitle: context?.episodeLabel,
                         position: position, context: context, subtitles: link.nativeSubtitles,
                         alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
-                        headers: launchHeaders, stop: stop
+                        headers: launchHeaders, stop: stop, originalURL: url,
+                        currentSource: sourceHint
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
@@ -1022,6 +1206,39 @@ private struct LibraryScreen: View {
             ?? records.first { $0.episodeID == episodeID && CatalogIdentity.matches($0.item, item) }
     }
 
+    private func recordVariant(for item: LibraryItem, episodeID: String?) -> PlaybackVariantPreference? {
+        matchingHistory(for: item, episodeID: episodeID)?.variant
+    }
+
+    private func historyEpisodeID(for download: DownloadItem) -> String? {
+        guard let episode = download.episode else { return nil }
+        if let id = download.historyEpisodeID { return id }
+        let fallback = "offline-\(download.season ?? 1)-\(episode)"
+        // Legacy downloads didn't have a provider episode ID. Only bridge a
+        // previously recorded unambiguous episode on the exact same title card.
+        let labelPrefix = "Сезон \(download.season ?? 1) · Серия \(episode)"
+        let hits = Set(history.compactMap { record -> String? in
+            guard record.item.id == download.mediaID, let id = record.episodeID, !id.hasPrefix("offline-"),
+                  let label = record.episodeLabel,
+                  label == labelPrefix || label.hasPrefix(labelPrefix + " ·") || label.hasPrefix(labelPrefix + " —")
+            else { return nil }
+            return id
+        })
+        return hits.count == 1 ? hits.first : fallback
+    }
+
+    private func recordProgress(_ context: WatchContext?, seconds: Double, duration: Double,
+                                variant: PlaybackVariantPreference?) {
+        guard var context else { return }
+        context.variant = variant
+        let previous = history.filter { record in
+            record.target == context.target || record.episodeID != context.episodeID
+                || !CatalogIdentity.matches(record.item, context.item)
+        }
+        let next = WatchRecord.record(in: previous, context: context, seconds: seconds, duration: duration)
+        if let data = try? JSONEncoder().encode(next) { historyData = data }
+    }
+
     private func updateAddons(_ values: [String]) {
         guard AddonSettings.save(values) else { error = "Не удалось сохранить источник в связке ключей."; return }
         addons = values
@@ -1049,16 +1266,16 @@ private struct LibraryScreen: View {
     }
 
     @discardableResult
-    private func updateFeeds(_ values: [String]) -> Bool {
-        guard AddonSettings.save(values, account: "catalog-feeds-v1") else {
-            error = "Не удалось сохранить каталоги в связке ключей."
-            return false
-        }
-        feedURLs = values
+    private func saveCustomFeeds(_ values: [CustomCatalogConfiguration]) -> Bool {
+        guard CustomCatalogConfiguration.save(values) else { return false }
+        customFeeds = values
+        homeReload = UUID()
+        searchReload = UUID()
         return true
     }
 
     private func migratePrivateCatalogSettings() {
+        UXSearchHistory.migrate()
         NetworkManager.shared.applyPrivacyContext()
         if !hdRezkaCookies.isEmpty, hdRezkaCookieOrigin == nil {
             // Older builds stored the session without its mirror. Bind it
@@ -1079,7 +1296,10 @@ private struct LibraryScreen: View {
             let old = (try? JSONDecoder().decode([String].self, from: legacyFeedData)) ?? []
             var seen = Set<String>()
             let combined = (feedURLs + old).filter { httpsURL($0) != nil && seen.insert($0).inserted }
-            if updateFeeds(Array(combined.prefix(8))) { legacyFeedData = Data() }
+            let values = combined.prefix(8).compactMap { address in
+                customFeeds.first { $0.address == address } ?? CustomCatalogConfiguration.legacy(address)
+            }
+            if saveCustomFeeds(values) { legacyFeedData = Data() }
         }
         let oldSaved = saved
         let migrated = oldSaved.map(MediaFeed.migratedBookmark)
@@ -1135,76 +1355,78 @@ private struct DebugDiagnosticsView: View {
     }
 
     var body: some View {
-        Form {
-            Section("Состояние источников и сети") {
-                LabeledContent("HDRezka зеркало", value: hdRezkaMirror)
-                LabeledContent("HDRezka сессия", value: hasRezkaCookie ? "Активна" : "Не настроена")
-                LabeledContent("Активный DNS", value: network.activeDoHStatus)
+        UXSettingsPage("Диагностика") {
+            UXSettingsSection("Состояние источников и сети") {
+                LabeledContent("HDRezka зеркало", value: httpsURL(hdRezkaMirror)?.host ?? "Не настроено").uxSettingInsets()
+                UXRule()
+                LabeledContent("HDRezka сессия", value: hasRezkaCookie ? "Сохранена" : "Не настроена").uxSettingInsets()
+                UXRule()
+                LabeledContent("Активный DNS", value: network.activeDoHStatus).uxSettingInsets()
                 if !network.settings.sourcePreferredHosts.isEmpty {
                     ForEach(network.settings.sourcePreferredHosts.keys.sorted(), id: \.self) { src in
-                        LabeledContent(src, value: network.settings.sourcePreferredHosts[src] ?? "")
+                        UXRule()
+                        LabeledContent(src, value: network.settings.sourcePreferredHosts[src] ?? "").uxSettingInsets()
                     }
                 }
             }
 
-            Section("CDN VideoHub Partner API (опционально)") {
+            UXSettingsSection("CDN VideoHub Partner API (опционально)") {
                 if !videoHubBearer.isEmpty {
-                    SavedSecretPreview(label: "Partner Bearer", value: videoHubBearer)
+                    SavedSecretPreview(label: "Partner Bearer", value: videoHubBearer).uxSettingInsets()
+                    UXRule()
                     Button("Отключить партнёрский токен", role: .destructive) {
                         onSaveVideoHubBearer("")
-                    }
+                    }.uxSettingInsets()
                 } else {
-                    SecretKeyField(placeholder: "Партнёрский токен", text: $videoHubInput)
+                    SecretKeyField(placeholder: "Партнёрский токен", text: $videoHubInput).uxSettingInsets()
+                    UXRule()
                     Button("Сохранить") {
                         let trimmed = videoHubInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { onError("Введите токен."); return }
                         onSaveVideoHubBearer(trimmed)
                     }
                     .disabled(videoHubInput.isEmpty)
+                    .uxSettingInsets()
                 }
             }
 
-            Section {
+            UXSettingsSection("Журнал диагностики (\(filteredEntries.count))") {
                 if categories.count > 2 {
                     Picker("Фильтр категории", selection: $selectedCategory) {
                         ForEach(categories, id: \.self) { Text($0).tag($0) }
-                    }
+                    }.uxSettingInsets()
+                    UXRule()
                 }
                 if filteredEntries.isEmpty {
-                    Text("Событий пока нет.").foregroundStyle(.secondary)
+                    Text("Событий пока нет.").foregroundStyle(UXColor.muted).uxSettingInsets()
                 } else {
-                    ForEach(filteredEntries) { entry in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("[\(entry.category)] \(entry.timestamp.formatted(date: .omitted, time: .standard))")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.secondary)
-                            Text(entry.message)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
+                    LazyVStack(alignment: .leading) {
+                        ForEach(filteredEntries) { entry in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("[\(entry.category)] \(entry.timestamp.formatted(date: .omitted, time: .standard))")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(UXColor.muted)
+                                Text(entry.message)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                            }.padding(.horizontal, 13).padding(.vertical, 5)
                         }
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("Журнал диагностики (\(filteredEntries.count))")
-                    Spacer()
-                    if !store.entries.isEmpty {
-                        Button(copiedNotice ? "Скопировано" : "Копировать") {
-                            UIPasteboard.general.string = store.formattedExport()
-                            copiedNotice = true
-                        }
-                        .font(.caption)
-                        Button("Очистить") {
-                            store.clear()
-                            selectedCategory = "Все"
-                        }
-                        .font(.caption)
                     }
                 }
             }
+            if !store.entries.isEmpty {
+                Button(copiedNotice ? "Журнал скопирован" : "Копировать журнал") {
+                    UIPasteboard.general.string = store.formattedExport()
+                    copiedNotice = true
+                }.uxSettingInsets()
+                Button("Очистить журнал", role: .destructive) {
+                    store.clear()
+                    selectedCategory = "Все"
+                    copiedNotice = false
+                }.uxSettingInsets()
+                }
         }
-        .navigationTitle("Debug")
-        .navigationBarTitleDisplayMode(.inline)
+        .uxSubnavigation("Диагностика", back: "Настройки")
     }
 }
 

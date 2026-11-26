@@ -28,6 +28,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: "iLampa Lite"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "iLampa подключается к выбранному медиасерверу и пирам разрешённых раздач."
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -42,6 +44,17 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite.tests
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: YES
+  NativeLiteUXTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UXTests]
+    dependencies:
+      - target: NativeLite
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite.ux-tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   NativeLite:
     build:
@@ -49,3 +62,9 @@ schemes:
         NativeLite: all
     test:
       targets: [NativeLiteTests]
+  NativeLiteUX:
+    build:
+      targets:
+        NativeLite: all
+    test:
+      targets: [NativeLiteUXTests]

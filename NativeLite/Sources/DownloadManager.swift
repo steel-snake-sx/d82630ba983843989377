@@ -39,6 +39,7 @@ struct DownloadRequest: Sendable {
     let subtitles: [ExternalSubtitle]
     var hdRezkaDownload: HDRezkaDownloadReference? = nil
     var resolveFromSeason: Int? = nil
+    var historyEpisodeID: String? = nil
 }
 
 struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
@@ -71,6 +72,7 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     var refreshedURL: Bool?
     var fullTransfer: Bool?
     var usesLocalStaging: Bool?
+    var historyEpisodeID: String?
 
     var isHLS: Bool {
         guard let url = URL(string: remoteURL) else { return false }
@@ -428,7 +430,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 createdAt: Date(),
                 subtitles: req.subtitles,
                 hdRezkaDownload: req.hdRezkaDownload,
-                resolveFromSeason: req.resolveFromSeason
+                resolveFromSeason: req.resolveFromSeason,
+                historyEpisodeID: req.historyEpisodeID
             )
             items.insert(newItem, at: 0)
             added += 1

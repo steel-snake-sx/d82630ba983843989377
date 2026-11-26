@@ -37,7 +37,11 @@ archive=(
 )
 verify=(--commit "$commit" --build "$build")
 app_name="iLampa-Lite"
-if [[ "${ILAMPA_SOURCE_FIXES_PREVIEW:-0}" == 1 ]]; then
+if [[ "${ILAMPA_UX_PREVIEW:-0}" == 1 ]]; then
+    app_name="iLampa-UX-v1.3"
+    archive+=("INFOPLIST_KEY_CFBundleDisplayName=iLampa UX 1.3")
+    verify+=(--display-name "iLampa UX 1.3")
+elif [[ "${ILAMPA_SOURCE_FIXES_PREVIEW:-0}" == 1 ]]; then
     app_name="iLampa-Source-Fixes"
     archive+=("INFOPLIST_KEY_CFBundleDisplayName=iLampa Source Fixes")
     verify+=(--display-name "iLampa Source Fixes")

@@ -152,6 +152,7 @@ struct MediaLink: Codable, Hashable {
     var externalSubtitles: [ExternalSubtitle]?
     var continuityID: String?
     var hdRezkaDownload: HDRezkaDownloadReference?
+    var sourceName: String?
 
     var nativeSubtitles: [ExternalSubtitle] {
         var seen = Set<String>()
@@ -222,8 +223,18 @@ func boundedHTTPSData(session: URLSession, request: URLRequest, limit: Int = 2 *
 struct MediaFeed {
     let session: URLSession
 
-    func load(from url: URL) async throws -> [LibraryItem] {
-        try Self.decode(await boundedHTTPSData(session: session, url: url), origin: url)
+    func load(from url: URL, bearer: String? = nil) async throws -> [LibraryItem] {
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let delegate: CatalogAuthorizationRedirect?
+        if let bearer, !bearer.isEmpty {
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            delegate = CatalogAuthorizationRedirect(origin: url)
+        } else {
+            delegate = nil
+        }
+        let data = try await boundedHTTPSData(session: session, request: request, delegate: delegate)
+        return try Self.decode(data, origin: url)
     }
 
     static func namespace(for origin: URL) -> String {
@@ -274,6 +285,23 @@ struct MediaFeed {
                                originalTitle: row.originalTitle, backdrop: row.backdrop.flatMap { httpsURL($0)?.absoluteString },
                                genres: row.genres)
         }
+    }
+}
+
+private final class CatalogAuthorizationRedirect: NSObject, URLSessionTaskDelegate {
+    private let origin: URL
+
+    init(origin: URL) { self.origin = origin }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let url = request.url, url.scheme?.lowercased() == "https",
+              origin.host?.lowercased() == url.host?.lowercased(),
+              (origin.port ?? 443) == (url.port ?? 443) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 

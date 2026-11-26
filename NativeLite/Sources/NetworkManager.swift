@@ -805,16 +805,16 @@ final class NetworkManager: ObservableObject {
 /// Settings -> СМОТРЕТЬ -> Сеть
 struct NetworkSettingsView: View {
     @ObservedObject private var network = NetworkManager.shared
+    @ObservedObject private var xray = XrayCoreService.shared
     let session: URLSession
 
     var body: some View {
-        Form {
-            XrayProxySettingsSection(session: session)
+        UXSettingsPage("Сеть") {
             modeSection
-            optionsSection
             diagnosticsSection
+            optionsSection
         }
-        .navigationTitle("Сеть")
+        .uxSubnavigation("Сеть", back: "Настройки")
         .onAppear {
             if network.diagnostics.isEmpty {
                 Task { await network.runDiagnostics(session: session) }
@@ -822,32 +822,40 @@ struct NetworkSettingsView: View {
         }
     }
 
-    private var modeSection: some View {
-        Section {
+    @ViewBuilder private var modeSection: some View {
+        UXSettingsSection("DNS и маршрутизация") {
             Picker("DNS", selection: $network.settings.dnsMode) {
                 ForEach(NetworkDNSMode.allCases) { mode in
                     Text(mode.title).tag(mode)
                 }
-            }
-            LabeledContent("Активный резолвер", value: network.activeDoHStatus)
-        } header: {
-            Text("Зашифрованный DNS (DoH)")
-        } footer: {
-            Text("DoH защищает прямые запросы от DNS-подмены. Для обхода IP/TLS-блокировок без системного VPN используйте встроенный Xray выше.")
+            }.pickerStyle(.menu).uxSettingInsets()
+            UXRule()
+            LabeledContent("Активный резолвер", value: network.activeDoHStatus).uxSettingInsets()
+            UXRule()
+            Toggle("Предпочитать IPv4", isOn: $network.settings.preferIPv4).uxSettingInsets()
+            UXRule()
+            NavigationLink {
+                Form { XrayProxySettingsSection(session: session) }
+                    .uxSubnavigation("Xray и маршрутизация", back: "Сеть")
+            } label: {
+                UXRowLabel(title: "Xray и маршрутизация", subtitle: xray.isRunning ? "Ядро запущено" : "Подписка, серверы и маршруты",
+                           icon: "arrow.triangle.branch", chevron: true)
+            }.buttonStyle(.plain)
         }
+        Text("Зашифрованный DNS защищает запросы к резолверу, но не меняет внешний IP.")
+            .font(.footnote).foregroundStyle(UXColor.muted)
     }
 
     private var optionsSection: some View {
-        Section {
-            Toggle("Предпочитать IPv4", isOn: $network.settings.preferIPv4)
+        UXSettingsSection("Расширенные") {
             Button("Сбросить кэш маршрутов", role: .destructive) {
                 network.resetRouteMemory()
-            }
+            }.uxSettingInsets()
         }
     }
 
     private var diagnosticsSection: some View {
-        Section {
+        UXSettingsSection("Диагностика источников") {
             Button {
                 Task { await network.runDiagnostics(session: session) }
             } label: {
@@ -858,8 +866,10 @@ struct NetworkSettingsView: View {
                 }
             }
             .disabled(network.isProbing)
+            .uxSettingInsets()
 
             ForEach(network.diagnostics) { row in
+                UXRule()
                 HStack(alignment: .top, spacing: 10) {
                     Circle()
                         .fill(row.status == .ok ? Color.green : Color.orange)
@@ -881,10 +891,8 @@ struct NetworkSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .padding(.vertical, 2)
+                .uxSettingInsets()
             }
-        } header: {
-            Text("Диагностика (Прямой + Xray)")
         }
     }
 }
@@ -921,6 +929,7 @@ private struct XrayProxySettingsSection: View {
 
             NavigationLink {
                 ManualRoutingSettingsView()
+                    .uxSubnavigation("Ручная маршрутизация", back: "Xray и маршрутизация")
             } label: {
                 HStack {
                     Text("Ручная маршрутизация")

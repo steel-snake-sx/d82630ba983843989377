@@ -1,0 +1,40 @@
+#!/bin/bash
+# Run native UI scenarios and export screenshot attachments with their manifest.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+runtime=$(xcrun simctl list runtimes available -j | python3 -c '
+import json,sys
+runtimes = json.load(sys.stdin)["runtimes"]
+versions = [r for r in runtimes if r["identifier"].split(".")[-1].startswith("iOS-18-")]
+if not versions: raise SystemExit("No available iOS 18 simulator runtime")
+print(max(versions, key=lambda r: tuple(map(int, r["version"].split("."))))["identifier"])
+')
+
+device=""
+for model in iPhone-XS-Max iPhone-11-Pro-Max iPhone-16-Plus iPhone-16-Pro-Max; do
+    type="com.apple.CoreSimulator.SimDeviceType.$model"
+    if device=$(xcrun simctl create "iLampa UX - $model" "$type" "$runtime" 2>/dev/null); then
+        if xcrun simctl boot "$device" 2>/dev/null; then
+            echo "Visual check device: $model ($runtime)"
+            break
+        fi
+    fi
+    device=""
+done
+[[ -n "$device" ]] || { echo "No large iPhone simulator available for iOS 18" >&2; exit 1; }
+trap 'xcrun simctl shutdown "$device" >/dev/null 2>&1 || true' EXIT
+xcrun simctl bootstatus "$device" -b
+xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wifiMode active \
+    --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100
+
+out="$PWD/build/ux-review"
+mkdir -p "$out/screens"
+bundle="$out/NativeLiteUX.xcresult"
+status=0
+xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device" \
+    -parallel-testing-enabled NO -resultBundlePath "$bundle" CODE_SIGNING_ALLOWED=NO || status=$?
+if [[ -d "$bundle" ]]; then
+    xcrun xcresulttool export attachments --path "$bundle" --output-path "$out/screens" || true
+fi
+exit "$status"
