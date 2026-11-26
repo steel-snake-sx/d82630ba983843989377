@@ -166,7 +166,11 @@ private struct LibraryScreen: View {
                     resultsQuery: searchResultsQuery,
                     loading: searchLoading,
                     artwork: artwork(for:),
-                    onSubmitSearch: { _ in searchReload = UUID() },
+                    onSubmitSearch: { _ in
+                        if !searchLoading && searchResults.isEmpty && searchResultsQuery == searchRefreshID.query {
+                            searchReload = UUID()
+                        }
+                    },
                     onBrowseCategory: { selected in
                         category = selected
                         selectedTab = 0
@@ -977,9 +981,13 @@ private struct LibraryScreen: View {
         let wanted = homeRefreshID
         homeLoading = true
         homeMessages = []
-        let result = await fetchBatches(wanted: wanted, search: "")
+        let showProgress = homeItems.isEmpty
+        let result = await fetchBatches(wanted: wanted, search: "") { items in
+            guard showProgress, !Task.isCancelled, wanted == homeRefreshID, homeItems != items else { return }
+            homeItems = items
+        }
         guard !Task.isCancelled, wanted == homeRefreshID else { return }
-        homeItems = result.items
+        if !result.items.isEmpty || result.messages.isEmpty { homeItems = result.items }
         homeMessages = result.messages
         homeLoading = false
     }
@@ -995,17 +1003,24 @@ private struct LibraryScreen: View {
             return
         }
         searchLoading = true
-        do { try await Task.sleep(for: .milliseconds(350)) }
+        do { try await Task.sleep(for: .milliseconds(250)) }
         catch { return }
         guard !Task.isCancelled, wanted == searchRefreshID else { return }
-        let result = await fetchBatches(wanted: wanted, search: q)
+        let result = await fetchBatches(wanted: wanted, search: q) { items in
+            guard !Task.isCancelled, wanted == searchRefreshID else { return }
+            if searchResultsQuery != q || searchResults != items {
+                searchResults = items
+                searchResultsQuery = q
+            }
+        }
         guard !Task.isCancelled, wanted == searchRefreshID else { return }
         searchResults = result.items
         searchResultsQuery = q
         searchLoading = false
     }
 
-    private func fetchBatches(wanted: RefreshID, search: String) async -> (items: [LibraryItem], messages: [String]) {
+    private func fetchBatches(wanted: RefreshID, search: String,
+                              onProgress: ([LibraryItem]) -> Void) async -> (items: [LibraryItem], messages: [String]) {
         let tmdb = tmdbToken
         let kodik = kodikToken
         let videoHub = videoHubBearer
@@ -1081,34 +1096,47 @@ private struct LibraryScreen: View {
                 guard let url = entry.url else { continue }
                 group.addTask { await Self.catalogBatch(name: entry.name, rank: 30 + index) {
                     let rows = try await MediaFeed(session: catalogSession).load(from: url, bearer: entry.token)
-                    return search.isEmpty ? rows : rows.filter { item in
-                        item.title.localizedStandardContains(search) || item.originalTitle?.localizedStandardContains(search) == true
-                    }
+                    return rows
                 } }
             }
 
             var batches: [CatalogBatch] = []
+            var resolvingAliases = false
+            var visible = await Self.catalogCards(base: base, batches: batches, search: search)
+            if !visible.isEmpty { onProgress(visible) }
             for await batch in group {
                 if Task.isCancelled { group.cancelAll(); return ([], []) }
-                batches.append(batch)
-            }
-            batches.sort { $0.rank < $1.rank }
-            if !search.isEmpty, let tmdbBatch = batches.first(where: { $0.rank == 0 }), !tmdbBatch.items.isEmpty,
-               let cinemetaBatch = batches.first(where: { $0.rank == 2 }), !cinemetaBatch.items.isEmpty {
-                let resolved = await CinemetaCatalog.resolveSearchAliases(cinemetaBatch.items,
-                                                                          against: tmdbBatch.items,
-                                                                          session: catalogSession)
-                if let index = batches.firstIndex(where: { $0.rank == cinemetaBatch.rank }) {
-                    batches[index] = CatalogBatch(rank: cinemetaBatch.rank, items: resolved, failure: cinemetaBatch.failure)
+                if batch.isAliasUpdate, let index = batches.firstIndex(where: { $0.rank == batch.rank }) {
+                    batches[index] = batch
+                } else {
+                    batches.append(batch)
+                }
+                guard !batch.items.isEmpty else { continue }
+                if !search.isEmpty && !resolvingAliases,
+                   let tmdb = batches.first(where: { $0.rank == 0 }), !tmdb.items.isEmpty,
+                   let cinemeta = batches.first(where: { $0.rank == 2 }), !cinemeta.items.isEmpty {
+                    resolvingAliases = true
+                    group.addTask {
+                        let resolved = await CinemetaCatalog.resolveSearchAliases(cinemeta.items, against: tmdb.items,
+                                                                                session: catalogSession)
+                        return CatalogBatch(rank: cinemeta.rank, items: resolved, failure: cinemeta.failure, isAliasUpdate: true)
+                    }
+                }
+                batches.sort { $0.rank < $1.rank }
+                let rows = await Self.catalogCards(base: base, batches: batches, search: search)
+                if !Task.isCancelled && rows != visible {
+                    visible = rows
+                    onProgress(rows)
                 }
             }
-            let cards = Self.catalogCards(base: base, batches: batches, search: search)
-            return (cards, batches.compactMap(\.failure))
+            return (visible, batches.sorted { $0.rank < $1.rank }.compactMap(\.failure))
         }
     }
 
-    nonisolated private static func catalogCards(base: [LibraryItem], batches: [CatalogBatch], search: String) -> [LibraryItem] {
-        guard search.isEmpty else { return CatalogIdentity.merged(base + batches.flatMap(\.items)) }
+    nonisolated private static func catalogCards(base: [LibraryItem], batches: [CatalogBatch], search: String) async -> [LibraryItem] {
+        guard search.isEmpty else {
+            return CatalogTitleSearch.rank(CatalogIdentity.merged(base + batches.flatMap(\.items)), query: search)
+        }
         let catalogs = batches.map { CatalogIdentityShelf(id: String($0.rank), title: "", items: $0.items) }
         return CatalogIdentity.merged(base + CatalogIdentityShelf.interleaved(catalogs))
     }
@@ -1136,6 +1164,7 @@ private struct LibraryScreen: View {
         let rank: Int
         let items: [LibraryItem]
         let failure: String?
+        var isAliasUpdate = false
     }
 
     nonisolated private static func catalogBatch(name: String, rank: Int,

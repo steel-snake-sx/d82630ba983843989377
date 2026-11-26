@@ -221,12 +221,9 @@ enum CatalogIdentity {
     }
 
     static func titleKeys(_ item: LibraryItem) -> Set<String> {
-        let locale = Locale(identifier: "en_US_POSIX")
-        return Set([item.title, item.originalTitle].compactMap { title in
-            nonblank(title).map {
-                $0.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
-                    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            }
+        let names = [item.title, item.originalTitle].compactMap { $0 } + (item.alternateTitles ?? [])
+        return Set(names.compactMap { title in
+            nonblank(title).map { CatalogTitleSearch.tokens($0).joined(separator: " ") }
         })
     }
 

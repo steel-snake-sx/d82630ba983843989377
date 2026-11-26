@@ -97,7 +97,7 @@ extension CinemetaCatalog {
                     && !titles.isDisjoint(with: CatalogIdentity.titleKeys(candidate))
             }
             return potential ? (index, reference) : nil
-        }.prefix(4)
+        }.prefix(8)
         guard !candidates.isEmpty else { return items }
         return await withTaskGroup(of: (Int, Int?).self) { group in
             for (index, reference) in candidates {

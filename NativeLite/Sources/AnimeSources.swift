@@ -126,7 +126,8 @@ struct ShikimoriCatalog {
                                 rating: row.score, episodeCount: row.episodes, originalTitle: original,
                                 genres: row.genres?.filter { $0.kind == "genre" }.compactMap {
                                     CatalogIdentity.nonblank($0.russian) ?? CatalogIdentity.nonblank($0.name)
-                                })
+                                 }, alternateTitles: [row.russian, row.english, row.name, row.japanese]
+                                    .compactMap(CatalogIdentity.nonblank).filter { $0 != title && $0 != original })
         }
     }
 }
@@ -300,7 +301,7 @@ struct AniLibriaSource {
 
     static func decodeCatalog(_ data: Data, root: String = AniLibriaSource.root) throws -> [LibraryItem] {
         struct Release: Decodable {
-            struct Name: Decodable { let main: String?; let english: String? }
+            struct Name: Decodable { let main: String?; let english: String?; let alternative: String? }
             struct Poster: Decodable { let src: String? }
             struct Kind: Decodable { let value: String? }
             struct External: Decodable { let id: Int?; let rating: Double? }
@@ -330,7 +331,8 @@ struct AniLibriaSource {
                                 kind: kind, anime: true, year: row.year,
                                 rating: row.mal?.rating, episodeCount: row.episodes_total,
                                 aniLibriaIDs: allowed ? [row.id] : nil,
-                                originalTitle: original == name ? nil : original)
+                                 originalTitle: original == name ? nil : original,
+                                 alternateTitles: CatalogIdentity.nonblank(row.name.alternative).map { [$0] })
         }
     }
 

@@ -76,6 +76,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var backdrop: String?
     var genres: [String]?
     var catalogTMDBID: Int?
+    var alternateTitles: [String]?
 
     static func animeID(mal: Int?, fallback: String) -> String {
         guard let mal, mal > 0 else { return fallback }
@@ -120,6 +121,11 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             result[i].originalTitle = result[i].originalTitle ?? item.originalTitle
             result[i].backdrop = result[i].backdrop ?? item.backdrop
             result[i].catalogTMDBID = result[i].catalogTMDBID ?? item.catalogTMDBID
+            let aliases = (result[i].alternateTitles ?? []) + [item.title, item.originalTitle].compactMap { $0 }
+                + (item.alternateTitles ?? [])
+            var seenTitles = Set([result[i].title, result[i].originalTitle].compactMap { $0 })
+            let distinct = aliases.filter { seenTitles.insert($0).inserted }
+            if !distinct.isEmpty { result[i].alternateTitles = distinct }
             if let genres = item.genres, !genres.isEmpty {
                 let existing = result[i].genres ?? []
                 var known = Set(existing.map { $0.lowercased() })
