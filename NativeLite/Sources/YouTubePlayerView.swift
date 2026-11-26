@@ -136,10 +136,13 @@ struct YouTubePlayerView: View {
             .onAppear(perform: startPlayback)
             .onDisappear(perform: stopPlayback)
             .onChange(of: scenePhase) { _, phase in
-                guard phase != .active else { return }
+                if phase == .active {
+                    startCountdown()
+                    return
+                }
                 playback.captureProgress()
+                suspendCountdown()
                 if phase == .background {
-                    cancelCountdown()
                     playback.cancelSwitch()
                     if playback.requiresForeground && !playback.isUsingOrStartingPiP { dismiss() }
                 }
@@ -156,8 +159,8 @@ struct YouTubePlayerView: View {
                 if enabled { showControls() } else { scheduleHide() }
             }
             .onChange(of: playback.isSwitching) { _, switching in
-                if switching { cancelCountdown(); showControls() }
-                else { scheduleHide() }
+                if switching { suspendCountdown(); showControls() }
+                else { scheduleHide(); startCountdown() }
             }
             .onChange(of: autoNext) { _, enabled in
                 if enabled { startCountdown() } else { cancelCountdown() }
