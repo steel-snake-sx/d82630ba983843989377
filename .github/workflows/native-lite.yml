@@ -23,7 +23,7 @@ jobs:
           brew install xcodegen
           xcodegen generate
       - name: Check Lite on iOS 18
-        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-') }}
+        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-') && !startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-profile-') }}
         run: |
           set -euo pipefail
           ID=$(xcrun simctl list devices available -j | python3 -c '
@@ -76,6 +76,20 @@ jobs:
         env:
           UX_ONLY_TEST: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-episodes-') && 'NativeLiteUXTests/UXScreenTests/testEpisodeSearchAndDownloadDraft' || '' }}
         run: bash Scripts/ux-simulator.sh
+      - name: Profile a real title while scrolling on iOS 18
+        if: startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-profile-')
+        env:
+          UX_PROFILE: ${{ contains(github.ref_name, 'swiftui') && 'SwiftUI' || 'Time Profiler' }}
+          UX_ONLY_TEST: NativeLiteUXTests/UXScreenTests/testScrollRealTitleWhileSourcesResolve
+        run: bash Scripts/ux-simulator.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-profile-') }}
+        with:
+          name: title-profile-${{ github.run_number }}
+          path: |
+            NativeLite/build/ux-review/*.log
+            NativeLite/build/ux-review/*.xml
+            NativeLite/build/ux-review/*.zip
       - name: Check Settings in Release on iOS 18
         id: alpha_settings
         if: ${{ startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-settings-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-alpha-') }}

@@ -130,6 +130,25 @@ final class UXScreenTests: XCTestCase {
         tab("Настройки", in: app)
     }
 
+    func testScrollRealTitleWhileSourcesResolve() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-open-cinema-enabled", "YES"]
+        app.launch()
+        let title = app.staticTexts["Синтел"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 25))
+        title.tap()
+        let back = app.buttons["Назад: Каталог"]
+        XCTAssertTrue(back.waitForExistence(timeout: 8))
+        let detail = app.scrollViews.firstMatch
+        for _ in 0..<4 {
+            detail.swipeUp(velocity: .fast)
+            detail.swipeDown(velocity: .fast)
+        }
+        XCTAssertTrue(back.isHittable)
+        XCTAssertTrue(app.buttons["ux-detail-play"].exists)
+        capture("24-scroll-real-title")
+    }
+
     func testEpisodeSearchAndDownloadDraft() {
         let app = launch(theme: "dark")
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch

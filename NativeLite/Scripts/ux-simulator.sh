@@ -44,10 +44,27 @@ if [[ -n "${UX_ONLY_TEST:-}" ]]; then
 else
     test_selection+=("-skip-testing:NativeLiteUXTests/UXScreenTests/testNarrowNavigationWithLargeText")
 fi
-xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device" \
-    -configuration "${UX_CONFIGURATION:-Debug}" \
+args=(-project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device"
+    -configuration "${UX_CONFIGURATION:-Debug}"
     -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
-    -resultBundlePath "$bundle" ${test_selection[@]+"${test_selection[@]}"} CODE_SIGNING_ALLOWED=NO || status=$?
+    ${test_selection[@]+"${test_selection[@]}"} CODE_SIGNING_ALLOWED=NO)
+if [[ -n "${UX_PROFILE:-}" ]]; then
+    xcodebuild build-for-testing "${args[@]}"
+    trace="$out/$UX_PROFILE.trace"
+    xcrun xctrace record --template "$UX_PROFILE" --all-processes --time-limit 80s \
+        --output "$trace" >"$out/$UX_PROFILE.log" 2>&1 &
+    profiler=$!
+    xcodebuild test-without-building "${args[@]}" -resultBundlePath "$bundle" || status=$?
+    kill -INT "$profiler" 2>/dev/null || true
+    wait "$profiler" || true
+    if [[ -d "$trace" ]]; then
+        xcrun xctrace export --input "$trace" --toc --output "$out/$UX_PROFILE.xml" || true
+        ditto -c -k --keepParent "$trace" "$out/$UX_PROFILE.zip"
+    fi
+    cat "$out/$UX_PROFILE.log"
+else
+    xcodebuild test "${args[@]}" -resultBundlePath "$bundle" || status=$?
+fi
 if [[ -d "$bundle" ]]; then
     if ! xcrun xcresulttool export attachments --path "$bundle" --output-path "$screens"; then
         echo "Could not export screenshot attachments for $model" >&2
