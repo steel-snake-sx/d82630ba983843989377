@@ -163,20 +163,20 @@ private final class OfflineFixtureServer: @unchecked Sendable {
                 guard let self else { return }
                 switch state {
                 case .ready:
-                    listener.stateUpdateHandler = nil
-                    if let port = listener.port { continuation.resume(returning: URL(string: "http://127.0.0.1:\(port.rawValue)")!) }
+                    self.listener.stateUpdateHandler = nil
+                    if let port = self.listener.port { continuation.resume(returning: URL(string: "http://127.0.0.1:\(port.rawValue)")!) }
                     else { continuation.resume(throwing: URLError(.cannotConnectToHost)) }
                 case .failed(let error):
-                    listener.stateUpdateHandler = nil
+                    self.listener.stateUpdateHandler = nil
                     continuation.resume(throwing: error)
                 default: break
                 }
             }
             listener.newConnectionHandler = { [weak self] connection in
                 guard let self else { connection.cancel(); return }
-                connections[ObjectIdentifier(connection)] = connection
-                connection.start(queue: queue)
-                read(connection, buffer: Data())
+                self.connections[ObjectIdentifier(connection)] = connection
+                connection.start(queue: self.queue)
+                self.read(connection, buffer: Data())
             }
             listener.start(queue: queue)
         }
@@ -198,11 +198,11 @@ private final class OfflineFixtureServer: @unchecked Sendable {
             guard let self else { c.cancel(); return }
             let all = buffer + (data ?? Data())
             if all.range(of: Data("\r\n\r\n".utf8)) != nil {
-                reply(c, request: String(decoding: all, as: UTF8.self))
+                self.reply(c, request: String(decoding: all, as: UTF8.self))
             } else if done || error != nil || all.count > 16_384 {
-                close(c)
+                self.close(c)
             } else {
-                read(c, buffer: all)
+                self.read(c, buffer: all)
             }
         }
     }

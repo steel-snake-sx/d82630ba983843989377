@@ -449,11 +449,11 @@ final class DownloadManager: NSObject, ObservableObject {
             pausing.insert(id)
             dlTask.cancel { [weak self] data in
                 Task { @MainActor in
-                    guard let self, pausing.remove(id) != nil else { return }
-                    if let data, items.contains(where: { $0.id == id && $0.fullTransfer == true }) {
-                        try? data.write(to: resumeDataURL(for: id), options: .atomic)
+                    guard let self, self.pausing.remove(id) != nil else { return }
+                    if let data, self.items.contains(where: { $0.id == id && $0.fullTransfer == true }) {
+                        try? data.write(to: self.resumeDataURL(for: id), options: .atomic)
                     }
-                    scheduleNext()
+                    self.scheduleNext()
                 }
             }
         }
@@ -648,11 +648,11 @@ final class DownloadManager: NSObject, ObservableObject {
 
         let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "HLSOffline-\(itemID.uuidString)") { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, let idx = items.firstIndex(where: { $0.id == itemID && $0.status == .downloading }) else { return }
-                items[idx].status = .queued
-                items[idx].speedBytesPerSec = 0
-                persistIndex(force: true)
-                activeTasks[itemID]?.cancel()
+                guard let self, let idx = self.items.firstIndex(where: { $0.id == itemID && $0.status == .downloading }) else { return }
+                self.items[idx].status = .queued
+                self.items[idx].speedBytesPerSec = 0
+                self.persistIndex(force: true)
+                self.activeTasks[itemID]?.cancel()
             }
         }
         defer {
