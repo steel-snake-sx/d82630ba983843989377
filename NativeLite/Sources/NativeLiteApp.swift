@@ -1006,9 +1006,9 @@ private struct LibraryScreen: View {
     private func loadSearchCatalog() async {
         let wanted = searchRefreshID
         let q = wanted.query
-        guard !q.isEmpty else {
+        guard !CatalogTitleSearch.tokens(q).isEmpty else {
             searchResults = []
-            searchResultsQuery = nil
+            searchResultsQuery = q.isEmpty ? nil : q
             searchLoading = false
             return
         }

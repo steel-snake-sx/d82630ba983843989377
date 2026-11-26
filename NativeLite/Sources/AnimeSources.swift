@@ -164,6 +164,7 @@ struct AniLibriaSource {
         let path = text.isEmpty ? "anime/releases/latest" : "app/search/releases"
         var lastError: Error = MediaLocationError.invalidCatalog
         for base in await orderedRoots() {
+            try Task.checkCancellation()
             var parts = URLComponents(string: "\(base)/api/v1/\(path)")!
             parts.queryItems = text.isEmpty ? [.init(name: "limit", value: "20")]
                 : [.init(name: "query", value: String(text.prefix(120)))]
@@ -176,6 +177,7 @@ struct AniLibriaSource {
                 }
                 return items
             } catch {
+                try Task.checkCancellation()
                 lastError = error
                 DebugDiagnosticsStore.log("AniLibria", "stage=catalog domain=\(URL(string: base)?.host ?? "") err=\(NetworkFailureKind.classify(error).shortLabel)")
             }
