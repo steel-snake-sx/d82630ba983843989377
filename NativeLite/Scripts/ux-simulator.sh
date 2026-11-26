@@ -34,8 +34,9 @@ xcrun simctl status_bar "$device" override --time "9:41" --dataNetwork wifi --wi
     --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState discharging --batteryLevel 100
 
 out="$PWD/build/ux-review"
-mkdir -p "$out/screens"
 bundle="$out/NativeLiteUX${UX_SMALL_PHONE:+-small}.xcresult"
+screens="$out/screens/$model"
+mkdir -p "$screens"
 status=0
 test_selection=()
 if [[ -n "${UX_ONLY_TEST:-}" ]]; then
@@ -47,8 +48,11 @@ xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination 
     -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
     -resultBundlePath "$bundle" ${test_selection[@]+"${test_selection[@]}"} CODE_SIGNING_ALLOWED=NO || status=$?
 if [[ -d "$bundle" ]]; then
-    xcrun xcresulttool export attachments --path "$bundle" --output-path "$out/screens" || true
-    python3 - "$out/screens" <<'PY'
+    if ! xcrun xcresulttool export attachments --path "$bundle" --output-path "$screens"; then
+        echo "Could not export screenshot attachments for $model" >&2
+        exit 1
+    fi
+    python3 - "$screens" <<'PY'
 import json, re, shutil, sys
 from pathlib import Path
 
@@ -66,8 +70,8 @@ if manifest.exists():
                     shutil.copyfile(source, target)
 PY
 fi
-if [[ "$status" == 0 ]] && [[ -z "$(find "$out/screens" -iname '*.png' -print -quit)" ]]; then
-    echo "UI tests completed without any exported screenshots" >&2
+if [[ "$status" == 0 ]] && [[ -z "$(find "$screens" -iname '*.png' -print -quit)" ]]; then
+    echo "UI tests completed without any exported screenshots for $model" >&2
     exit 1
 fi
 exit "$status"
