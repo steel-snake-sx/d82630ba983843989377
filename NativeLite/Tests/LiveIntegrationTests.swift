@@ -186,10 +186,8 @@ final class LiveIntegrationTests: XCTestCase {
         for item in downloader.items {
             print("AniLibria offline \(item.quality) status=\(item.status.rawValue) bytes=\(item.bytesDownloaded) error=\(item.errorMessage ?? "-")")
         }
-        if downloader.items.contains(where: { $0.errorMessage?.contains("HTTP 403") == true }) {
-            throw XCTSkip("AniLibria denied at least one rendition on the CI route; see per-quality result.")
-        }
-        for item in downloader.items {
+        let denied = downloader.items.filter { $0.errorMessage?.contains("HTTP 403") == true }
+        for item in downloader.items where !denied.contains(item) {
             let local = try XCTUnwrap(item.localPlaybackURL, "Not completed: \(item.quality), \(item.errorMessage ?? item.status.rawValue)")
             let raw = try String(contentsOf: local, encoding: .utf8)
             let playlist = HLSOfflinePlaylist.parseMediaPlaylist(raw, baseURL: local)
@@ -198,6 +196,9 @@ final class LiveIntegrationTests: XCTestCase {
                 $0.isFileURL && FileManager.default.fileExists(atPath: $0.path)
             })
             XCTAssertGreaterThan(item.bytesDownloaded, 1_000_000)
+        }
+        if !denied.isEmpty {
+            throw XCTSkip("AniLibria denied \(denied.map(\.quality).joined(separator: ", ")) on the CI route; see per-quality result.")
         }
     }
 

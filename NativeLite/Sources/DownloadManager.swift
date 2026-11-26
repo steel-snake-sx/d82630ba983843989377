@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -556,6 +557,7 @@ final class DownloadManager: NSObject, ObservableObject {
             guard !parsed.segmentURLs.isEmpty, mediaText.contains("#EXT-X-ENDLIST") else {
                 throw URLError(.cannotParseResponse)
             }
+            try preparePartialBundle(at: folderURL, playlist: parsed)
 
             var replacements: [URL: String] = [:]
             var totalDownloadedBytes: Int64 = 0
@@ -609,6 +611,24 @@ final class DownloadManager: NSObject, ObservableObject {
             markCompleted(id: itemID, relativePath: localPlaylistRel, finalBytes: StorageManager.directorySize(at: folderURL))
     }
 
+    private func preparePartialBundle(at folder: URL, playlist: HLSOfflinePlaylist.MediaPlaylist) throws {
+        let identityFile = folder.appendingPathComponent(".playlist-resources-v1")
+        let resources = playlist.segmentURLs + playlist.keyURLs + playlist.mapURLs
+        let identity = SHA256.hash(data: Data((playlist.rawContent + "\n"
+            + resources.map(\.absoluteString).joined(separator: "\n")).utf8))
+        let fingerprint = Data(identity)
+        if (try? Data(contentsOf: identityFile)) != fingerprint {
+            let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            for file in files where file.lastPathComponent.range(
+                of: #"^(?:seg_\d+\.[^/]+|init_\d+\.mp4|key_\d+\.bin|index\.m3u8)$"#,
+                options: .regularExpression
+            ) != nil {
+                try FileManager.default.removeItem(at: file)
+            }
+            try fingerprint.write(to: identityFile, options: .atomic)
+        }
+    }
+
     private func fetchTextWithFallback(url: URL, sourceHint: String, stage: String) async throws -> (String, URL) {
         let (data, finalURL) = try await fetchHLSResource(url: url, sourceHint: sourceHint, stage: stage)
         guard let text = String(data: data, encoding: .utf8)?
@@ -643,19 +663,15 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let http = response as? HTTPURLResponse, let final = http.url,
                       httpsURL(final.absoluteString) != nil else { throw URLError(.badServerResponse) }
                 if !(200...299).contains(http.statusCode) {
-                    let error = HLSHTTPFailure(status: http.statusCode, stage: stage, host: final.host ?? "")
-                    if [401, 403, 451].contains(http.statusCode) { throw error }
-                    lastError = error
-                    continue
+                    throw HLSHTTPFailure(status: http.statusCode, stage: stage, host: final.host ?? "")
                 }
-                guard !data.isEmpty else {
-                    lastError = URLError(.zeroByteResource)
-                    continue
+                guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+                let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                guard !contentType.contains("text/html"), !contentType.contains("application/json") else {
+                    throw URLError(.cannotParseResponse)
                 }
                 return (data, final)
-            } catch let error as HLSHTTPFailure {
-                throw error
-            } catch {
+            } catch where NetworkManager.canRetryMediaTransport(error) {
                 lastError = error
             }
         }

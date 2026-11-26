@@ -216,7 +216,7 @@ final class StreamProxyServer: @unchecked Sendable {
 
             do {
                 let (data, response) = try await upstreamSession.data(for: req)
-                guard let http = response as? HTTPURLResponse else { continue }
+                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 if (200...299).contains(http.statusCode) {
                     let final = http.url ?? candidate
                     let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
@@ -227,9 +227,8 @@ final class StreamProxyServer: @unchecked Sendable {
                     }
                     return (data, final, ctype, http.statusCode)
                 }
-                lastError = MediaLocationError.http(http.statusCode)
-                if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 451 { break }
-            } catch {
+                throw MediaLocationError.http(http.statusCode)
+            } catch where NetworkManager.canRetryMediaTransport(error) {
                 lastError = error
             }
         }

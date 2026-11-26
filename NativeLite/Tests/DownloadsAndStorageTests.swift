@@ -155,6 +155,9 @@ final class DownloadsAndStorageTests: XCTestCase {
             HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: "720p")?.url.absoluteString,
             "https://cdn.example/video/720/index.m3u8"
         )
+        XCTAssertNil(HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: "2160p"))
+        XCTAssertEqual(DisplayQualityFilter.renditionKey("FHD"), DisplayQualityFilter.renditionKey("1080p"))
+        XCTAssertNotEqual(DisplayQualityFilter.renditionKey("1080p Ultra"), DisplayQualityFilter.renditionKey("1080p"))
 
         let media = """
         #EXTM3U

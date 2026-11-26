@@ -270,22 +270,15 @@ struct BatchDownloadSheet: View {
     private func findExactMatch(in variants: [(sourceName: String, link: MediaLink)]) -> MediaLink? {
         let wantedSource = canonicalSource(selection.sourceName)
         let wantedVoice = selection.voice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let wantedQuality = selection.quality.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let wantedHeight = DisplayQualityFilter.height(from: selection.quality)
+        let wantedQuality = DisplayQualityFilter.renditionKey(selection.quality)
 
         return variants.first { entry in
             guard canonicalSource(entry.sourceName) == wantedSource else { return false }
             let entryVoice = (entry.link.voice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.link.title)
                 .lowercased()
             guard entryVoice == wantedVoice else { return false }
-            let entryQuality = (StreamQuality.declaredLabel(for: entry.link) ?? "Авто")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-            if entryQuality == wantedQuality { return true }
-            if let wantedHeight, let entryHeight = DisplayQualityFilter.height(from: entryQuality) {
-                return entryHeight == wantedHeight
-            }
-            return false
+            let entryQuality = DisplayQualityFilter.renditionKey(StreamQuality.declaredLabel(for: entry.link) ?? "Авто")
+            return entryQuality == wantedQuality
         }?.link
     }
 

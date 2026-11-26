@@ -285,8 +285,10 @@ struct OnlineResolver {
                     }
 
                     // 5. AniLibria
-                    if config.aniLibriaEnabled, (isAnime || (item.kind == .series && item.genres?.isEmpty != false)),
-                       !titleCandidates.isEmpty {
+                    // General TV catalogs do not always classify an anime as
+                    // animation. Let AniLibria's title/type/season matcher
+                    // decide instead of excluding those cards up front.
+                    if config.aniLibriaEnabled, (isAnime || item.kind == .series), !titleCandidates.isEmpty {
                         let targetEp = episode ?? 1
                         group.addTask {
                             await resolveAniLibria(item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp)

@@ -317,6 +317,15 @@ final class NetworkManager: ObservableObject {
         return request
     }
 
+    nonisolated static func canRetryMediaTransport(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .networkConnectionLost:
+            return true
+        default: return false
+        }
+    }
+
     nonisolated static func playbackHeaders(for url: URL, hint: String? = nil) -> [String: String] {
         var headers: [String: String] = [
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
