@@ -169,12 +169,25 @@ struct CollapsSource {
         let after = text[ccRange.upperBound...]
         guard let start = after.firstIndex(of: "["),
               let end = matchingBracket(in: after, from: start) else { return [] }
+        let arraySlice = String(after[start...end])
         struct CC: Decodable { let url: String?; let name: String? }
-        guard let data = String(after[start...end]).data(using: .utf8),
-              let list = try? JSONDecoder().decode([CC].self, from: data) else { return [] }
-        return list.compactMap { item in
-            guard let url = item.url.flatMap(httpsURL)?.absoluteString,
-                  let name = item.name, !name.isEmpty else { return nil }
+        if let data = arraySlice.data(using: .utf8),
+           let list = try? JSONDecoder().decode([CC].self, from: data) {
+            return list.compactMap { item in
+                guard let url = item.url.flatMap(httpsURL)?.absoluteString,
+                      let name = item.name, !name.isEmpty else { return nil }
+                return ExternalSubtitle(label: name, url: url)
+            }
+        }
+        // Fallback for unquoted JS keys like `{ url: "...", name: "..." }`
+        let objPattern = #"\{[^}]*\}"#
+        guard let regex = try? NSRegularExpression(pattern: objPattern) else { return [] }
+        return regex.matches(in: arraySlice, range: NSRange(arraySlice.startIndex..., in: arraySlice)).compactMap { m in
+            guard let r = Range(m.range, in: arraySlice) else { return nil }
+            let obj = String(arraySlice[r])
+            guard let rawURL = extractString(key: "url", in: obj),
+                  let url = httpsURL(rawURL)?.absoluteString,
+                  let name = extractString(key: "name", in: obj), !name.isEmpty else { return nil }
             return ExternalSubtitle(label: name, url: url)
         }
     }
