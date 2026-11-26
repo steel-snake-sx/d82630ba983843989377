@@ -44,7 +44,7 @@ if (( with_torrent )); then
         "SWIFT_OBJC_BRIDGING_HEADER=$PWD/TorrentProbe/LocalTorrent.h"
         'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) NATIVE_TORRENT'
         "OTHER_LDFLAGS=\$(inherited) -lc++ -framework CoreFoundation -framework SystemConfiguration \"$work/torrent/libNativeLiteTorrent.a\""
-        LD_GENERATE_MAP_FILE=YES "LD_MAP_FILE_PATH=$work/NativeLite-LinkMap.txt"
+        LD_GENERATE_MAP_FILE=YES "LD_MAP_FILE_PATH=$work/\$(TARGET_NAME)-LinkMap.txt"
     )
     verify+=(--with-torrent)
 fi
