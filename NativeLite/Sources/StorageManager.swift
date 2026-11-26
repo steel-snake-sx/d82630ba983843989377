@@ -196,213 +196,386 @@ final class StorageManager: ObservableObject {
     }
 }
 
-/// Settings -> ПРИЛОЖЕНИЕ -> Хранилище screen.
+/// Storage presentation shared by Settings and the offline library.
 struct StorageSettingsView: View {
     @ObservedObject private var storage = StorageManager.shared
     @ObservedObject private var downloads = DownloadManager.shared
 
-    @State private var showCustomDownloadLimit = false
-    @State private var customDownloadGBText = ""
-    @State private var showCustomTorrentLimit = false
-    @State private var customTorrentGBText = ""
-    @State private var deleteConfirmTitle: DownloadTitleGroup?
+    let back: String
+    let onOpenDownloads: (() -> Void)?
+
+    @State private var dialog: Dialog?
+    @State private var customGBText = ""
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    init(back: String = "Настройки", onOpenDownloads: (() -> Void)? = nil) {
+        self.back = back
+        self.onOpenDownloads = onOpenDownloads
+    }
 
     var body: some View {
-        Form {
+        UXLibraryPage {
+            UXHeading("Хранилище")
+                .padding(.bottom, 15)
+            storageCard
+                .padding(.bottom, 22)
             usageSection
-            downloadLimitSection
-            torrentLimitSection
+                .padding(.bottom, 22)
+            limitsSection
+                .padding(.bottom, 22)
             cacheActionsSection
             downloadedContentSection
         }
-        .navigationTitle("Хранилище")
+        .uxSubnavigation("Хранилище", back: back)
         .onAppear { storage.refreshUsage() }
-        .alert("Указать лимит загрузок (ГБ)", isPresented: $showCustomDownloadLimit) {
-            TextField("Например: 15", text: $customDownloadGBText)
-                .keyboardType(.decimalPad)
-            Button("Сохранить") {
-                if let val = Double(customDownloadGBText.replacingOccurrences(of: ",", with: ".")), val > 0 {
-                    storage.limits.downloadLimitGB = val
+        .refreshable { await MainActor.run { storage.refreshUsage() } }
+        .alert(dialog?.title ?? "", isPresented: Binding(
+            get: { dialog != nil },
+            set: { if !$0 { dialog = nil } }
+        ), presenting: dialog) { presented in
+            switch presented {
+            case .custom(let kind):
+                TextField("Значение в ГБ", text: $customGBText)
+                    .keyboardType(.decimalPad)
+                Button("Сохранить") {
+                    if let value = customGB { setLimit(value, for: kind) }
                 }
-            }
-            Button("Отмена", role: .cancel) {}
-        }
-        .alert("Указать лимит торрент-кеша (ГБ)", isPresented: $showCustomTorrentLimit) {
-            TextField("Например: 4", text: $customTorrentGBText)
-                .keyboardType(.decimalPad)
-            Button("Сохранить") {
-                if let val = Double(customTorrentGBText.replacingOccurrences(of: ",", with: ".")), val > 0 {
-                    storage.limits.torrentCacheLimitGB = val
-                }
-            }
-            Button("Отмена", role: .cancel) {}
-        }
-        .alert(item: $deleteConfirmTitle) { group in
-            Alert(
-                title: Text("Удалить «\(group.title)»?"),
-                message: Text("Все скачанные серии и файлы этого произведения будут удалены с устройства."),
-                primaryButton: .destructive(Text("Удалить")) {
-                    downloads.deleteTitle(mediaID: group.mediaID)
+                .disabled(customGB == nil)
+            case .remove(let removal):
+                Button("Удалить", role: .destructive) {
+                    if let season = removal.season {
+                        downloads.deleteSeason(mediaID: removal.mediaID, season: season)
+                    } else {
+                        downloads.deleteTitle(mediaID: removal.mediaID)
+                    }
                     storage.refreshUsage()
-                },
-                secondaryButton: .cancel(Text("Отмена"))
-            )
+                }
+            case .clearTorrent:
+                Button("Очистить", role: .destructive) { storage.clearTorrentCache() }
+            case .clearTemp:
+                Button("Очистить", role: .destructive) { storage.clearTemporaryFiles() }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { presented in
+            Text(presented.message)
+        }
+    }
+
+    private enum LimitKind {
+        case downloads, torrent
+
+        var title: String {
+            switch self {
+            case .downloads: return "Постоянные загрузки"
+            case .torrent: return "Торрент-кеш"
+            }
+        }
+
+        var presets: [Double] {
+            switch self {
+            case .downloads: return StorageLimitsSettings.downloadPresetsGB
+            case .torrent: return StorageLimitsSettings.torrentPresetsGB
+            }
+        }
+    }
+
+    private enum Dialog {
+        case custom(LimitKind)
+        case remove(UXDownloadRemoval)
+        case clearTorrent
+        case clearTemp
+
+        var title: String {
+            switch self {
+            case .custom(.downloads): return "Лимит загрузок"
+            case .custom(.torrent): return "Лимит торрент-кеша"
+            case .remove(let removal): return removal.prompt
+            case .clearTorrent: return "Очистить торрент-кеш?"
+            case .clearTemp: return "Очистить временные файлы?"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .custom: return "Укажите положительное значение в ГБ."
+            case .remove(let removal): return removal.message
+            case .clearTorrent: return "Будут удалены неиспользуемые файлы торрент-кеша. Офлайн-загрузки сохранятся."
+            case .clearTemp: return "Будут удалены временные файлы и кеш сетевых ответов. Офлайн-загрузки сохранятся."
+            }
+        }
+    }
+
+    private struct UsageSegment: Identifiable {
+        var id: String { title }
+        let title: String
+        let bytes: Int64
+        let color: Color
+    }
+
+    private var segments: [UsageSegment] {
+        [
+            UsageSegment(title: "Загрузки", bytes: storage.report.downloadsBytes, color: UXColor.accent),
+            UsageSegment(title: "Торрент-кеш", bytes: storage.report.torrentCacheBytes,
+                         color: UXColor.adaptive(dark: 0x5AB49D, light: 0x287C69)),
+            UsageSegment(title: "Временные", bytes: storage.report.tempFilesBytes,
+                         color: UXColor.adaptive(dark: 0xD0A45C, light: 0x985C22))
+        ]
+    }
+
+    private var storageCard: some View {
+        UXGroup {
+            VStack(alignment: .leading, spacing: 13) {
+                HStack {
+                    Text("Занято приложением")
+                        .font(.footnote)
+                        .foregroundStyle(UXColor.muted)
+                    Spacer()
+                    if storage.isScanning {
+                        ProgressView()
+                            .tint(UXColor.accent)
+                            .accessibilityLabel("Проверка хранилища")
+                    }
+                }
+                Text(StorageManager.formatBytes(storage.report.totalAppBytes))
+                    .font(.largeTitle.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundStyle(UXColor.text)
+                    .accessibilityLabel("Всего занято: \(StorageManager.formatBytes(storage.report.totalAppBytes))")
+                usageBar
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) { legendItems }
+                        .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 5) { legendItems }
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private var usageBar: some View {
+        GeometryReader { geometry in
+            let total = Double(storage.report.totalAppBytes)
+            HStack(spacing: 0) {
+                if total > 0 {
+                    ForEach(segments) { segment in
+                        Rectangle().fill(segment.color)
+                            .frame(width: geometry.size.width * (Double(max(0, segment.bytes)) / total))
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .background(UXColor.line)
+            .clipShape(Capsule())
+        }
+        .frame(height: 12)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var legendItems: some View {
+        ForEach(segments) { segment in
+            HStack(spacing: 4) {
+                Circle().fill(segment.color).frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(segment.title)
+                    .font(.caption2)
+                    .foregroundStyle(UXColor.muted)
+            }
+            .accessibilityHidden(true)
         }
     }
 
     private var usageSection: some View {
-        Section {
-            LabeledContent("Загруженные видео", value: StorageManager.formatBytes(storage.report.downloadsBytes))
-            LabeledContent("Торрент-кеш", value: StorageManager.formatBytes(storage.report.torrentCacheBytes))
-            LabeledContent("Временные файлы", value: StorageManager.formatBytes(storage.report.tempFilesBytes))
-            LabeledContent("Всего занято", value: StorageManager.formatBytes(storage.report.totalAppBytes))
-                .fontWeight(.semibold)
+        UXSettingsSection("Занятое место") {
+            usageRow("Скачанные видео", value: StorageManager.formatBytes(storage.report.downloadsBytes))
+            UXRule()
+            usageRow("Торрент-кеш", value: StorageManager.formatBytes(storage.report.torrentCacheBytes))
+            UXRule()
+            usageRow("Временные файлы", value: StorageManager.formatBytes(storage.report.tempFilesBytes))
             if storage.report.deviceFreeBytes > 0 {
-                LabeledContent("Свободно на устройстве", value: StorageManager.formatBytes(storage.report.deviceFreeBytes))
+                UXRule()
+                usageRow("Свободно на устройстве", value: StorageManager.formatBytes(storage.report.deviceFreeBytes))
             }
-        } header: {
-            HStack {
-                Text("Занятое место")
-                Spacer()
-                if storage.isScanning {
-                    ProgressView().scaleEffect(0.75)
-                }
-            }
-        } footer: {
-            Text("Место под лимит не резервируется заранее — файлы занимают только фактический размер на диске.")
         }
     }
 
-    private var downloadLimitSection: some View {
-        Section {
-            limitRow(label: "Без ограничения", isSelected: storage.limits.downloadLimitGB == nil) {
-                storage.limits.downloadLimitGB = nil
+    private func usageRow(_ title: String, value: String) -> some View {
+        rowLayout {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(UXColor.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(UXColor.muted)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 8)
+        .frame(minHeight: 54)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var limitsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            UXSettingsSection("Лимиты") {
+                limitRow(.downloads)
+                UXRule()
+                limitRow(.torrent)
             }
-            ForEach(StorageLimitsSettings.downloadPresetsGB, id: \.self) { gb in
-                limitRow(label: "\(Int(gb)) ГБ", isSelected: storage.limits.downloadLimitGB == gb) {
-                    storage.limits.downloadLimitGB = gb
-                }
-            }
-            let isCustom = storage.limits.downloadLimitGB.map { !StorageLimitsSettings.downloadPresetsGB.contains($0) } ?? false
-            Button {
-                customDownloadGBText = storage.limits.downloadLimitGB.map { String(Int($0)) } ?? ""
-                showCustomDownloadLimit = true
-            } label: {
-                HStack {
-                    Text(isCustom && storage.limits.downloadLimitGB != nil
-                         ? "Своё значение (\(String(format: "%.1f", storage.limits.downloadLimitGB!)) ГБ)"
-                         : "Своё значение…")
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isCustom { Image(systemName: "checkmark").foregroundStyle(.blue) }
-                }
-            }
-        } header: {
-            Text("Лимит постоянных загрузок")
-        } footer: {
-            Text("При достижении лимита приложение предупредит пользователя и не будет автоматически удалять скачанные фильмы и серии.")
+            Text("Лимиты не резервируют место заранее. Постоянные загрузки не удаляются автоматически.")
+                .font(.footnote)
+                .foregroundStyle(UXColor.muted)
+                .padding(.horizontal, 3)
         }
     }
 
-    private var torrentLimitSection: some View {
-        Section("Лимит торрент-кеша") {
-            limitRow(label: "Без ограничения", isSelected: storage.limits.torrentCacheLimitGB == nil) {
-                storage.limits.torrentCacheLimitGB = nil
-            }
-            ForEach(StorageLimitsSettings.torrentPresetsGB, id: \.self) { gb in
-                limitRow(label: "\(Int(gb)) ГБ", isSelected: storage.limits.torrentCacheLimitGB == gb) {
-                    storage.limits.torrentCacheLimitGB = gb
+    private func limitRow(_ kind: LimitKind) -> some View {
+        let current = limit(for: kind)
+        return rowLayout {
+            Text(kind.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(UXColor.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Menu {
+                limitAction(nil, kind: kind, current: current)
+                ForEach(kind.presets, id: \.self) { preset in
+                    limitAction(preset, kind: kind, current: current)
                 }
-            }
-            let isCustom = storage.limits.torrentCacheLimitGB.map { !StorageLimitsSettings.torrentPresetsGB.contains($0) } ?? false
-            Button {
-                customTorrentGBText = storage.limits.torrentCacheLimitGB.map { String(Int($0)) } ?? ""
-                showCustomTorrentLimit = true
+                Button("Своё значение…", systemImage: "pencil") {
+                    customGBText = current.map { String($0) } ?? ""
+                    dialog = .custom(kind)
+                }
             } label: {
-                HStack {
-                    Text(isCustom && storage.limits.torrentCacheLimitGB != nil
-                         ? "Своё значение (\(String(format: "%.1f", storage.limits.torrentCacheLimitGB!)) ГБ)"
-                         : "Своё значение…")
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isCustom { Image(systemName: "checkmark").foregroundStyle(.blue) }
+                HStack(spacing: 7) {
+                    Text(limitLabel(current))
+                        .multilineTextAlignment(.leading)
+                        .monospacedDigit()
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
                 }
+                .font(.footnote)
+                .foregroundStyle(UXColor.text)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .background { RoundedRectangle(cornerRadius: 8).strokeBorder(UXColor.line) }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .accessibilityLabel("Лимит: \(kind.title)")
+            .accessibilityValue(limitLabel(current))
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 5)
+    }
+
+    private func rowLayout<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
+        return layout { content() }
+    }
+
+    private var customGB: Double? {
+        let text = customGBText.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(text), value.isFinite, value * 1_073_741_824 >= 1,
+              (value * 1_073_741_824).rounded() < Double(Int64.max) else { return nil }
+        return value
+    }
+
+    private func limit(for kind: LimitKind) -> Double? {
+        switch kind {
+        case .downloads: return storage.limits.downloadLimitGB
+        case .torrent: return storage.limits.torrentCacheLimitGB
+        }
+    }
+
+    private func setLimit(_ value: Double?, for kind: LimitKind) {
+        switch kind {
+        case .downloads: storage.limits.downloadLimitGB = value
+        case .torrent: storage.limits.torrentCacheLimitGB = value
+        }
+    }
+
+    private func limitLabel(_ value: Double?) -> String {
+        guard let value else { return "Без ограничения" }
+        return "\(value.formatted(.number.precision(.fractionLength(0...3)))) ГБ"
+    }
+
+    private func limitAction(_ value: Double?, kind: LimitKind, current: Double?) -> some View {
+        Button {
+            setLimit(value, for: kind)
+        } label: {
+            if current == value { Label(limitLabel(value), systemImage: "checkmark") }
+            else { Text(limitLabel(value)) }
         }
     }
 
     private var cacheActionsSection: some View {
-        Section("Очистка кеша") {
-            Button(role: .destructive) {
-                storage.clearTorrentCache()
-            } label: {
-                Label("Очистить торрент-кеш", systemImage: "trash")
+        UXSettingsSection("Управление") {
+            if let onOpenDownloads {
+                Button(action: onOpenDownloads) {
+                    UXRowLabel(title: "Открыть загрузки", icon: "arrow.down.to.line", chevron: true)
+                }
+                .buttonStyle(.plain)
+                UXRule()
             }
-
             Button(role: .destructive) {
-                storage.clearTemporaryFiles()
+                dialog = .clearTorrent
             } label: {
-                Label("Очистить временные файлы", systemImage: "broom")
+                cacheAction("Очистить торрент-кеш", symbol: "trash")
             }
+            .buttonStyle(.plain)
+            UXRule()
+            Button(role: .destructive) {
+                dialog = .clearTemp
+            } label: {
+                cacheAction("Очистить временные файлы", symbol: "broom")
+            }
+            .buttonStyle(.plain)
         }
+    }
+
+    private func cacheAction(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(UXDownloadStyle.danger)
+            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+            .padding(.horizontal, 13)
+            .contentShape(Rectangle())
     }
 
     @ViewBuilder private var downloadedContentSection: some View {
         let groups = downloads.groupedByTitle()
         if !groups.isEmpty {
-            Section("Загруженные произведения") {
+            UXSettingsSection("Загруженные произведения") {
                 ForEach(groups) { group in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(group.title).font(.subheadline.weight(.semibold))
-                                Text("\(group.items.count) файл(ов) · \(StorageManager.formatBytes(group.totalBytes))")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button(role: .destructive) {
-                                deleteConfirmTitle = group
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
+                    if group.id != groups.first?.id { UXRule() }
+                    HStack(spacing: 0) {
+                        UXLibraryRow(group.title,
+                                     subtitle: "Файлов: \(group.items.count) · \(StorageManager.formatBytes(group.totalBytes))",
+                                     trailingSymbol: nil) { EmptyView() }
+                        DownloadControl(symbol: "trash", title: "Удалить «\(group.title)»",
+                                        color: UXDownloadStyle.danger, role: .destructive) {
+                            dialog = .remove(UXDownloadRemoval(mediaID: group.mediaID, title: group.title))
                         }
-                        let seasons = group.seasons
-                        if seasons.count > 1 || (seasons.first?.season ?? 0) > 0 {
-                            ForEach(seasons) { s in
-                                HStack {
-                                    Text(s.label).font(.caption).foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text(StorageManager.formatBytes(s.totalBytes)).font(.caption).foregroundStyle(.secondary)
-                                    Button("Удалить сезон", role: .destructive) {
-                                        if let num = s.season {
-                                            downloads.deleteSeason(mediaID: group.mediaID, season: num)
-                                            storage.refreshUsage()
-                                        }
-                                    }
-                                    .font(.caption)
-                                    .buttonStyle(.borderless)
+                    }
+                    ForEach(group.seasons.filter { $0.season != nil }) { season in
+                        if let num = season.season {
+                            UXRule()
+                            HStack(spacing: 0) {
+                                UXLibraryRow(season.label, subtitle: StorageManager.formatBytes(season.totalBytes),
+                                             trailingSymbol: nil) { EmptyView() }
+                                .padding(.leading, 10)
+                                DownloadControl(symbol: "trash", title: "Удалить сезон \(num): \(group.title)",
+                                                color: UXDownloadStyle.danger, role: .destructive) {
+                                    dialog = .remove(UXDownloadRemoval(mediaID: group.mediaID, title: group.title, season: num))
                                 }
                             }
                         }
                     }
-                    .padding(.vertical, 4)
                 }
             }
-        }
-    }
-
-    private func limitRow(label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Text(label).foregroundStyle(.primary)
-                Spacer()
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(.blue)
-                        .fontWeight(.semibold)
-                }
-            }
+            .padding(.top, 22)
         }
     }
 }

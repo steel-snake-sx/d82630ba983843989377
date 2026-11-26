@@ -54,6 +54,7 @@ private struct LibraryScreen: View {
 
     @StateObject private var xray = XrayCoreService.shared
     @State private var selectedTab = 0
+    @State private var showDownloads = false
     @State private var searchQuery = ""
     @State private var category: CatalogCategory = .all
 
@@ -182,7 +183,9 @@ private struct LibraryScreen: View {
                     removeSaved: removeSaved,
                     removeHistory: removeHistory,
                     clearHistory: { historyData = Data() },
-                    playOffline: playOfflineDownload
+                    playOffline: playOfflineDownload,
+                    onOpenSettings: { selectedTab = 3 },
+                    downloadsPresented: $showDownloads
                 ) { item, episode in
                     detail(item, episode: episode, backTitle: "Моё")
                 }
@@ -282,7 +285,9 @@ private struct LibraryScreen: View {
                 settingsLink("Каталоги", "Метаданные и подборки", "square.3.layers.3d", UXColor.muted) { catalogsSettingsView }
             }
             UXSettingsSection("Приложение") {
-                settingsLink("Загрузки и хранилище", "Загрузки, лимиты, очистка кеша", "internaldrive", .teal) { StorageSettingsView() }
+                settingsLink("Загрузки и хранилище", "Загрузки, лимиты, очистка кеша", "internaldrive", .teal) {
+                    StorageSettingsView(onOpenDownloads: { selectedTab = 2; showDownloads = true })
+                }
                 UXRule()
                 settingsLink("Оформление", "Тема и акцент", "sun.max", .orange) { appearanceSettingsView }
                 UXRule()
@@ -1072,7 +1077,7 @@ private struct LibraryScreen: View {
         streamLaunchTask?.cancel()
         streamLaunchTask = nil
         let libItem = download.toLibraryItem()
-        let epID = historyEpisodeID(for: download)
+        let epID = UXOfflineHistory.episodeID(for: download, in: history)
 
         let group = DownloadManager.shared.groupedByTitle().first { $0.mediaID == download.mediaID }
         let completed = (group?.items ?? []).filter { $0.episode != nil && $0.localPlaybackURL != nil }
@@ -1110,10 +1115,10 @@ private struct LibraryScreen: View {
             previousEpisode: prevPeer.map { peer in { playOfflineDownload(peer) } },
             nextEpisode: nextPeer.map { peer in { playOfflineDownload(peer) } },
             episodeChoices: choices,
-            variant: recordVariant(for: libItem, episodeID: epID),
+            variant: UXOfflineHistory.record(for: download, in: history)?.variant,
             declaredQuality: download.quality
         )
-        let record = matchingHistory(for: libItem, episodeID: epID)
+        let record = UXOfflineHistory.record(for: download, in: history)
         let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
         playback = PlayerLaunchItem(
             url: fileURL,
@@ -1204,27 +1209,6 @@ private struct LibraryScreen: View {
         let records = history
         return records.first { $0.target == WatchTarget(itemID: item.id, episodeID: episodeID) }
             ?? records.first { $0.episodeID == episodeID && CatalogIdentity.matches($0.item, item) }
-    }
-
-    private func recordVariant(for item: LibraryItem, episodeID: String?) -> PlaybackVariantPreference? {
-        matchingHistory(for: item, episodeID: episodeID)?.variant
-    }
-
-    private func historyEpisodeID(for download: DownloadItem) -> String? {
-        guard let episode = download.episode else { return nil }
-        if let id = download.historyEpisodeID { return id }
-        let fallback = "offline-\(download.season ?? 1)-\(episode)"
-        // Legacy downloads didn't have a provider episode ID. Only bridge a
-        // previously recorded unambiguous episode on the exact same title card.
-        let labelPrefix = "Сезон \(download.season ?? 1) · Серия \(episode)"
-        let hits = Set(history.compactMap { record -> String? in
-            guard record.item.id == download.mediaID, let id = record.episodeID, !id.hasPrefix("offline-"),
-                  let label = record.episodeLabel,
-                  label == labelPrefix || label.hasPrefix(labelPrefix + " ·") || label.hasPrefix(labelPrefix + " —")
-            else { return nil }
-            return id
-        })
-        return hits.count == 1 ? hits.first : fallback
     }
 
     private func recordProgress(_ context: WatchContext?, seconds: Double, duration: Double,

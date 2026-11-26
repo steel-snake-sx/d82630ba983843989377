@@ -1,0 +1,194 @@
+import CoreMotion
+import SwiftUI
+import UIKit
+
+@MainActor
+enum PlayerOrientationPolicy {
+    static let settingKey = "ux-rotation-locked-v1"
+    private static var players: [String: (owner: UUID, direction: PlayerScreenDirection)] = [:]
+    private static var lastLandscapes: [String: PlayerScreenDirection] = [:]
+
+    static func supportedOrientations(for window: UIWindow?) -> UIInterfaceOrientationMask {
+        if let scene = window?.windowScene, let player = players[scene.session.persistentIdentifier] {
+            return player.direction.mask
+        }
+        return appRotationLocked ? .portrait : .allButUpsideDown
+    }
+
+    private static var appRotationLocked: Bool {
+        UserDefaults.standard.object(forKey: settingKey) as? Bool ?? true
+    }
+
+    static func lastLandscape(in scene: UIWindowScene) -> PlayerScreenDirection {
+        lastLandscapes[scene.session.persistentIdentifier] ?? .landscapeRight
+    }
+
+    static func remember(_ direction: PlayerScreenDirection, in scene: UIWindowScene) {
+        if direction.isLandscape { lastLandscapes[scene.session.persistentIdentifier] = direction }
+    }
+
+    static func setPlayer(_ direction: PlayerScreenDirection, owner: UUID, in scene: UIWindowScene) {
+        players[scene.session.persistentIdentifier] = (owner, direction)
+        refresh(scene, request: direction.mask)
+    }
+
+    static func releasePlayer(owner: UUID, in scene: UIWindowScene) {
+        let id = scene.session.persistentIdentifier
+        guard players[id]?.owner == owner else { return }
+        players.removeValue(forKey: id)
+        refreshApp(in: scene)
+    }
+
+    static func refreshApp(in scene: UIWindowScene) {
+        guard players[scene.session.persistentIdentifier] == nil else { return }
+        refresh(scene, request: appRotationLocked ? .portrait : nil)
+    }
+
+    private static func refresh(_ scene: UIWindowScene, request: UIInterfaceOrientationMask?) {
+        if let root = (scene.keyWindow ?? scene.windows.first)?.rootViewController {
+            // UIKit consults both the application and the covering controller.
+            var controller: UIViewController? = root
+            while let current = controller {
+                current.setNeedsUpdateOfSupportedInterfaceOrientations()
+                controller = current.presentedViewController
+            }
+        }
+        if let request {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: request)) { _ in
+                // iOS may decline geometry changes (e.g. system orientation lock
+                // or windowed layouts). The player uses its in-place fallback.
+            }
+        }
+    }
+}
+
+private extension PlayerScreenDirection {
+    init(interface: UIInterfaceOrientation) {
+        switch interface {
+        case .landscapeLeft: self = .landscapeLeft
+        case .landscapeRight: self = .landscapeRight
+        case .portraitUpsideDown: self = .upsideDown
+        default: self = .portrait
+        }
+    }
+
+    var mask: UIInterfaceOrientationMask {
+        switch self {
+        case .portrait: .portrait
+        case .landscapeLeft: .landscapeLeft
+        case .landscapeRight: .landscapeRight
+        case .upsideDown: .portraitUpsideDown
+        }
+    }
+}
+
+@MainActor
+final class PlayerOrientation: ObservableObject {
+    @Published private(set) var direction = PlayerScreenDirection.portrait
+    @Published private(set) var quarterTurns = 0
+    private let owner = UUID()
+    private let motion = CMMotionManager()
+    private weak var scene: UIWindowScene?
+    private var fallback: Task<Void, Never>?
+    private var active = false
+
+    func start() {
+        guard !active else { return }
+        active = true
+        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        if motion.isDeviceMotionAvailable {
+            motion.deviceMotionUpdateInterval = 0.25
+            // Read only at the instant of an explicit manual rotation.
+            motion.startDeviceMotionUpdates()
+        }
+        request()
+    }
+
+    func attach(to newScene: UIWindowScene) {
+        if newScene !== scene {
+            if let scene { PlayerOrientationPolicy.releasePlayer(owner: owner, in: scene) }
+            scene = newScene
+            request()
+        }
+        if PlayerScreenDirection(interface: newScene.interfaceOrientation) == direction {
+            applyFallback()
+        } else if fallback == nil && active {
+            applyFallback()
+        }
+    }
+
+    func stop() {
+        guard active else { return }
+        active = false
+        fallback?.cancel()
+        fallback = nil
+        motion.stopDeviceMotionUpdates()
+        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+        if let scene { PlayerOrientationPolicy.releasePlayer(owner: owner, in: scene) }
+    }
+
+    func setLandscape(_ enabled: Bool) {
+        guard direction.isLandscape != enabled else { return }
+        if enabled {
+            let previous = scene.map { PlayerOrientationPolicy.lastLandscape(in: $0) } ?? .landscapeRight
+            if let g = motion.deviceMotion?.gravity {
+                direction = .resolveLandscape(x: g.x, y: g.y, z: g.z, otherwise: previous)
+            } else {
+                switch UIDevice.current.orientation {
+                case .landscapeLeft: direction = .landscapeRight
+                case .landscapeRight: direction = .landscapeLeft
+                default: direction = previous
+                }
+            }
+        } else {
+            direction = .portrait
+        }
+        request()
+    }
+
+    private func request() {
+        guard active, let scene else { return }
+        fallback?.cancel()
+        PlayerOrientationPolicy.setPlayer(direction, owner: owner, in: scene)
+        guard PlayerScreenDirection(interface: scene.interfaceOrientation) != direction else {
+            applyFallback()
+            return
+        }
+        // Give a native transition a chance to land before rotating the video
+        // and its hit targets in place. Both paths keep the same player view.
+        fallback = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(380))
+            guard !Task.isCancelled else { return }
+            self?.applyFallback()
+        }
+    }
+
+    private func applyFallback() {
+        fallback?.cancel()
+        fallback = nil
+        guard active, let scene else { return }
+        let turns = direction.quarterTurns(relativeTo: .init(interface: scene.interfaceOrientation))
+        if quarterTurns != turns { quarterTurns = turns }
+        if direction.isLandscape { PlayerOrientationPolicy.remember(direction, in: scene) }
+    }
+}
+
+struct PlayerSceneProbe: UIViewRepresentable {
+    var onScene: (UIWindowScene) -> Void
+
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ view: Probe, context: Context) { view.onScene = onScene; view.notify() }
+
+    final class Probe: UIView {
+        var onScene: ((UIWindowScene) -> Void)?
+        override func didMoveToWindow() { super.didMoveToWindow(); notify() }
+        override func layoutSubviews() { super.layoutSubviews(); notify() }
+
+        func notify() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let scene = window?.windowScene else { return }
+                onScene?(scene)
+            }
+        }
+    }
+}

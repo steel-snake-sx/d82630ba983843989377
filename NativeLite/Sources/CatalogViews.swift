@@ -6,9 +6,18 @@ enum CatalogCategory: String, CaseIterable, Identifiable {
     case movies = "Фильмы"
     case series = "Сериалы"
     case anime = "Аниме"
+    case favorites = "Избранное"
     case archive = "Архив"
 
     var id: Self { self }
+
+    var sectionTitle: String {
+        switch self {
+        case .all: return "Популярное сейчас"
+        case .favorites: return "Мой список"
+        default: return rawValue
+        }
+    }
 
     func includes(_ item: LibraryItem) -> Bool {
         switch self {
@@ -16,166 +25,160 @@ enum CatalogCategory: String, CaseIterable, Identifiable {
         case .movies: return item.kind == .movie
         case .series: return item.kind == .series
         case .anime: return item.anime == true
-        case .archive: return PublicMediaSource.handles(item.id)
+        case .favorites: return false // Membership comes from the user's saved catalog.
+        case .archive: return PublicMediaSource.handles(item.id) || OpenCinemaSource.handles(item.id)
         }
     }
 }
 
 struct CategoryChips: View {
     @Binding var category: CatalogCategory
+    @State private var scrollTarget: CatalogCategory?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+        ScrollView(.horizontal) {
+            HStack(spacing: 7) {
                 ForEach(CatalogCategory.allCases) { choice in
                     Button { category = choice } label: {
                         Text(choice.rawValue)
-                            .font(.subheadline.bold())
+                            .font(.footnote.weight(.semibold))
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(category == choice ? Color.blue : Color(uiColor: .secondarySystemBackground))
-                            .foregroundStyle(category == choice ? Color.white : Color.primary)
-                            .cornerRadius(18)
+                            .padding(.vertical, 9)
+                            .background(category == choice ? UXColor.text : UXColor.surface, in: Capsule())
+                            .foregroundStyle(category == choice ? UXColor.background : UXColor.muted)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(category == choice ? .isSelected : [])
+                    .id(choice)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .scrollTargetLayout()
         }
-        .background(Color(uiColor: .systemBackground))
+        .scrollPosition(id: $scrollTarget)
+        .scrollIndicators(.hidden)
+        .onChange(of: category, initial: true) { _, newValue in
+            if newValue != .all || scrollTarget != nil { scrollTarget = newValue }
+        }
     }
 }
 
-/// Native 3-column poster catalog matching original iLampa's `CatalogView`.
 struct LiteCatalogScreen<Detail: View>: View {
     let items: [LibraryItem]
-    let itemsQuery: String?
     let loading: Bool
     let messages: [String]
-    @Binding var query: String
     @Binding var category: CatalogCategory
+    let saved: [LibraryItem]
+    let history: [WatchRecord]
     let artwork: (LibraryItem) -> PersonalArtwork?
     let onReload: () -> Void
-    let onSearchSubmit: (String) -> Void
-    let detail: (LibraryItem) -> Detail
+    let onOpenSearch: () -> Void
+    let detail: (LibraryItem, String?) -> Detail
 
-    @FocusState private var searchFocused: Bool
-    @State private var homeItems: [LibraryItem] = []
-
-    init(items: [LibraryItem], itemsQuery: String?, loading: Bool, messages: [String],
-         query: Binding<String>, category: Binding<CatalogCategory>,
-         artwork: @escaping (LibraryItem) -> PersonalArtwork?,
-         onReload: @escaping () -> Void,
-         onSearchSubmit: @escaping (String) -> Void = { _ in },
-         @ViewBuilder detail: @escaping (LibraryItem) -> Detail) {
+    init(items: [LibraryItem], loading: Bool, messages: [String], category: Binding<CatalogCategory>,
+         saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
+         onReload: @escaping () -> Void, onOpenSearch: @escaping () -> Void,
+         @ViewBuilder detail: @escaping (LibraryItem, String?) -> Detail) {
         self.items = items
-        self.itemsQuery = itemsQuery
         self.loading = loading
         self.messages = messages
-        _query = query
         _category = category
+        self.saved = saved
+        self.history = history
         self.artwork = artwork
         self.onReload = onReload
-        self.onSearchSubmit = onSearchSubmit
+        self.onOpenSearch = onOpenSearch
         self.detail = detail
     }
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12)
-    ]
-
     var body: some View {
-        VStack(spacing: 0) {
-            // Search bar matching original iLampa CatalogView
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Поиск фильмов, сериалов, аниме…", text: $query)
-                    .focused($searchFocused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                    .onSubmit {
-                        let submitted = query.trimmingCharacters(in: .whitespacesAndNewlines)
-                        searchFocused = false
-                        if !submitted.isEmpty { onSearchSubmit(submitted) }
-                    }
-                    .accessibilityIdentifier("catalogSearchEntry")
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                        searchFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityLabel("Очистить запрос")
+        UXLibraryPage {
+            HStack(alignment: .center) {
+                UXHeading("Каталог", subtitle: "Фильмы, сериалы и аниме")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: onOpenSearch) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.title3)
+                        .foregroundStyle(UXColor.accent)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Поиск")
+                .accessibilityIdentifier("catalogSearchEntry")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-
             CategoryChips(category: $category)
-            Divider()
+                .padding(.top, 10)
+                .padding(.bottom, 12)
 
-            let visible = homeItems.filter(category.includes)
-            ScrollView {
-                if loading && visible.isEmpty {
-                    ProgressView("Загрузка каталога…")
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 48)
-                } else if visible.isEmpty {
-                    ContentUnavailableView(
-                        category == .all ? "Каталог пуст" : "Нет материалов в этой категории",
-                        systemImage: "film.stack",
-                        description: Text("Потяните вниз для обновления или выберите другую категорию.")
-                    )
-                    .padding(.top, 40)
-                } else {
-                    LazyVGrid(columns: columns, spacing: 14) {
-                        ForEach(visible) { item in
-                            NavigationLink { detail(item) } label: {
-                                PosterTile(item: item, artwork: artwork(item))
-                            }
-                            .buttonStyle(.plain)
+            if category == .all, let record = history.first(where: \.canResume) {
+                let item = CatalogIdentity.enriched(record.item, from: items)
+                NavigationLink {
+                    detail(item, record.episodeID)
+                } label: {
+                    CatalogContinueHero(record: record, item: item, artwork: artwork(item))
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 28)
+            }
+
+            UXSectionTitle(category.sectionTitle)
+                .padding(.bottom, 10)
+            catalogGrid
+
+            if category != .favorites, !messages.isEmpty {
+                DisclosureGroup("Не все каталоги ответили") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                            Text(message).frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    .padding(16)
+                    .padding(.top, 8)
+                }
+                .font(.footnote)
+                .foregroundStyle(UXColor.muted)
+                .tint(UXColor.accent)
+                .padding(.top, 16)
+            }
+        }
+        .refreshable { await MainActor.run { onReload() } }
+        .toolbar(.hidden, for: .navigationBar)
+    }
+
+    @ViewBuilder private var catalogGrid: some View {
+        let visible = category == .favorites
+            ? saved.map { CatalogIdentity.enriched($0, from: items) }
+            : items.filter(category.includes)
+        if loading && visible.isEmpty && category != .favorites {
+            ProgressView("Загрузка каталога…")
+                .tint(UXColor.accent)
+                .foregroundStyle(UXColor.muted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 32)
+        } else if visible.isEmpty {
+            UXLibraryEmpty(
+                category == .favorites ? "В избранном пока ничего нет"
+                    : category == .all ? "Каталог пуст" : "Нет материалов в этой категории",
+                subtitle: category == .favorites ? "Добавьте фильм или сериал с его страницы."
+                    : "Потяните вниз для обновления или выберите другую категорию.",
+                symbol: category == .favorites ? "bookmark" : "film.stack"
+            )
+        } else {
+            CatalogPosterGrid {
+                ForEach(visible) { item in
+                    NavigationLink { detail(item, nil) } label: {
+                        PosterTile(item: item, artwork: artwork(item),
+                                   progress: history.first { CatalogIdentity.matches($0.item, item) }?.fraction)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .refreshable { await MainActor.run { onReload() } }
-            .scrollDismissesKeyboard(.interactively)
-        }
-        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
-        .navigationTitle("Каталог")
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { searchFocused = true } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-            }
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("Готово") { searchFocused = false }
-            }
-        }
-        .onChange(of: items, initial: true) { _, published in
-            if itemsQuery == "" { homeItems = published }
-        }
-        .onChange(of: itemsQuery) { _, tag in
-            if tag == "" { homeItems = items }
         }
     }
 }
 
-/// Dedicated Search tab matching original iLampa's `SearchView`.
 struct LiteSearchScreen<Detail: View>: View {
     @Binding var query: String
     let results: [LibraryItem]
@@ -183,299 +186,270 @@ struct LiteSearchScreen<Detail: View>: View {
     let loading: Bool
     let artwork: (LibraryItem) -> PersonalArtwork?
     let onSubmitSearch: (String) -> Void
+    let onBrowseCategory: ((CatalogCategory) -> Void)?
     let detail: (LibraryItem) -> Detail
 
-    @AppStorage("save_search_history") private var saveSearchHistory = true
+    @AppStorage(UXSearchHistory.enabledKey) private var saveSearchHistory = true
+    @AppStorage(UXSearchHistory.queriesKey) private var queryHistoryData = Data()
+    @AppStorage(UXSearchHistory.openedKey) private var openedHistoryData = Data()
     @FocusState private var isFocused: Bool
-    @State private var recentSearches: [String] = UserDefaults.standard.stringArray(forKey: "ilampa_recent_searches") ?? []
 
-    private let suggestions = [
-        "Фильмы 2026", "Топ сериалов", "Новинки", "Marvel", "Аниме", "Детективы", "Фантастика"
-    ]
-
-    private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12)
-    ]
+    init(query: Binding<String>, results: [LibraryItem], resultsQuery: String?, loading: Bool,
+         artwork: @escaping (LibraryItem) -> PersonalArtwork?, onSubmitSearch: @escaping (String) -> Void,
+         onBrowseCategory: ((CatalogCategory) -> Void)? = nil,
+         @ViewBuilder detail: @escaping (LibraryItem) -> Detail) {
+        _query = query
+        self.results = results
+        self.resultsQuery = resultsQuery
+        self.loading = loading
+        self.artwork = artwork
+        self.onSubmitSearch = onSubmitSearch
+        self.onBrowseCategory = onBrowseCategory
+        self.detail = detail
+    }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var recentQueries: [String] { UXSearchHistory.decode(queryHistoryData, as: String.self) }
+    private var recentOpens: [LibraryItem] { UXSearchHistory.decode(openedHistoryData, as: LibraryItem.self) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Фильмы, сериалы, аниме...", text: $query)
-                    .textInputAutocapitalization(.sentences)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .focused($isFocused)
-                    .onSubmit { submit(query) }
-                    .accessibilityIdentifier("catalogSearchInput")
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                        isFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-
-            if !trimmedQuery.isEmpty {
-                if loading && results.isEmpty {
-                    ProgressView("Ищем в каталоге…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if results.isEmpty && resultsQuery == trimmedQuery {
-                    ContentUnavailableView("Ничего не найдено", systemImage: "magnifyingglass",
-                                           description: Text("Попробуйте другое название."))
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(results) { item in
-                                NavigationLink { detail(item) } label: {
-                                    PosterTile(item: item, artwork: artwork(item))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(16)
-                    }
-                    .scrollDismissesKeyboard(.interactively)
-                }
+        UXLibraryPage {
+            UXHeading("Поиск")
+                .padding(.bottom, 14)
+            searchField
+            if trimmedQuery.isEmpty {
+                idleContent
             } else {
-                List {
-                    Section("Быстрый выбор") {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(suggestions, id: \.self) { chip in
-                                    Button {
-                                        query = chip
-                                        submit(chip)
-                                    } label: {
-                                        Text(chip)
-                                            .font(.subheadline)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(Color(uiColor: .secondarySystemBackground))
-                                            .foregroundStyle(.primary)
-                                            .cornerRadius(16)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                    }
+                searchResults
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear { UXSearchHistory.migrate() }
+    }
 
-                    Section("История поиска") {
-                        Toggle("Сохранять запросы", isOn: $saveSearchHistory)
-                        if saveSearchHistory && !recentSearches.isEmpty {
-                            ForEach(recentSearches, id: \.self) { item in
-                                Button {
-                                    query = item
-                                    submit(item)
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "clock").foregroundStyle(.secondary)
-                                        Text(item).foregroundStyle(.primary)
-                                        Spacer()
-                                        Image(systemName: "arrow.up.left").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
+    private var searchField: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(UXColor.muted)
+                .accessibilityHidden(true)
+            TextField("Фильмы, сериалы, аниме", text: $query)
+                .font(.subheadline)
+                .foregroundStyle(UXColor.text)
+                .tint(UXColor.accent)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+                .focused($isFocused)
+                .onSubmit { submit(query) }
+                .accessibilityIdentifier("catalogSearchInput")
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    isFocused = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.footnote)
+                        .foregroundStyle(UXColor.muted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Очистить запрос")
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, query.isEmpty ? 14 : 0)
+        .frame(minHeight: 44)
+        .background(UXColor.surface, in: .rect(cornerRadius: 12))
+    }
+
+    @ViewBuilder private var idleContent: some View {
+        if saveSearchHistory {
+            UXLibrarySectionHeader(title: "Недавние запросы") {
+                if !recentQueries.isEmpty {
+                    Button { queryHistoryData = Data() } label: { UXLibrarySectionAction("Очистить") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Очистить недавние запросы")
+                }
+            }
+            .padding(.top, 22)
+
+            if recentQueries.isEmpty {
+                historyNote("История запросов пуста.")
+            } else {
+                UXGroup {
+                    ForEach(Array(recentQueries.enumerated()), id: \.offset) { index, entry in
+                        if index > 0 { UXRule() }
+                        Button {
+                            query = entry
+                            submit(entry)
+                        } label: {
+                            UXLibraryRow(entry) {
+                                Image(systemName: "clock").foregroundStyle(UXColor.text)
                             }
-                            .onDelete { offsets in
-                                recentSearches.remove(atOffsets: offsets)
-                                UserDefaults.standard.set(recentSearches, forKey: "ilampa_recent_searches")
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                removeQuery(entry)
+                            } label: {
+                                Label("Удалить запрос", systemImage: "trash")
                             }
-                            Button("Очистить историю поиска", role: .destructive) {
-                                recentSearches.removeAll()
-                                UserDefaults.standard.removeObject(forKey: "ilampa_recent_searches")
+                        }
+                        .accessibilityAction(named: Text("Удалить запрос")) { removeQuery(entry) }
+                    }
+                }
+            }
+
+            UXLibrarySectionHeader(title: "Недавно открытые") {
+                if !recentOpens.isEmpty {
+                    Button { openedHistoryData = Data() } label: { UXLibrarySectionAction("Очистить") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Очистить недавно открытые")
+                }
+            }
+            .padding(.top, 22)
+
+            if recentOpens.isEmpty {
+                historyNote("Откройте произведение из поиска, чтобы оно появилось здесь.")
+            } else {
+                CatalogPosterGrid {
+                    ForEach(recentOpens) { item in
+                        resultLink(item) { PosterTile(item: item, artwork: artwork(item)) }
+                    }
+                }
+            }
+        }
+
+        UXSectionTitle("Быстрый выбор")
+            .padding(.top, 24)
+            .padding(.bottom, 7)
+        ScrollView(.horizontal) {
+            HStack(spacing: 7) {
+                ForEach([CatalogCategory.anime, .movies, .all]) { category in
+                    Button {
+                        isFocused = false
+                        if let onBrowseCategory { onBrowseCategory(category) }
+                        else { query = category.rawValue; submit(query) }
+                    } label: {
+                        quickChip(category.rawValue)
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(suggestions, id: \.self) { preset in
+                    Button {
+                        query = preset
+                        submit(preset)
+                    } label: {
+                        quickChip(preset)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private var suggestions: [String] {
+        let year = Calendar.current.component(.year, from: .now)
+        return ["Фильмы \(year)", "Топ сериалов", "Новинки", "Marvel", "Детективы", "Фантастика"]
+    }
+
+    @ViewBuilder private var searchResults: some View {
+        let current = resultsQuery == trimmedQuery
+        let busy = loading || !current
+        UXLibrarySectionHeader(title: "Результаты") {
+            if !busy {
+                Text(results.count.formatted(.number)).foregroundStyle(UXColor.muted)
+            }
+        }
+        .padding(.top, 25)
+        .padding(.bottom, 10)
+
+        if busy && (!current || results.isEmpty) {
+            ProgressView("Ищем в каталоге…")
+                .tint(UXColor.accent)
+                .foregroundStyle(UXColor.muted)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 30)
+        } else if results.isEmpty {
+            UXLibraryEmpty("Ничего не найдено", subtitle: "Попробуйте другое название.", symbol: "magnifyingglass")
+        } else {
+            UXGroup {
+                LazyVStack(spacing: 0) {
+                    ForEach(results) { item in
+                        if item.id != results.first?.id { UXRule() }
+                        resultLink(item) {
+                            UXLibraryRow(item.title, subtitle: mediaSubtitle(item, includeKind: true)) {
+                                LitePoster(address: item.poster, artwork: artwork(item))
+                                    .frame(width: 42, height: 63)
                             }
                         }
                     }
                 }
-                .scrollDismissesKeyboard(.interactively)
             }
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-        .navigationTitle("Поиск")
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("Готово") { isFocused = false }
+    }
+
+    private func resultLink<Label: View>(_ item: LibraryItem, @ViewBuilder label: () -> Label) -> some View {
+        NavigationLink {
+            SearchOpenedDetail(content: detail(item)) {
+                isFocused = false
+                guard saveSearchHistory else { return }
+                if !trimmedQuery.isEmpty { recordQuery(query) }
+                openedHistoryData = UXSearchHistory.encode(UXSearchHistory.recording(opened: item, in: recentOpens))
             }
-        }
+        } label: { label() }
+        .buttonStyle(.plain)
+    }
+
+    private func quickChip(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.semibold))
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(UXColor.text)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background { RoundedRectangle(cornerRadius: 10).strokeBorder(UXColor.line) }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+    }
+
+    private func historyNote(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(UXColor.muted)
+            .padding(.top, 8)
+    }
+
+    private func removeQuery(_ entry: String) {
+        queryHistoryData = UXSearchHistory.encode(recentQueries.filter { $0 != entry })
+    }
+
+    private func recordQuery(_ raw: String) {
+        guard saveSearchHistory else { return }
+        queryHistoryData = UXSearchHistory.encode(UXSearchHistory.recording(query: raw, in: recentQueries))
     }
 
     private func submit(_ raw: String) {
         isFocused = false
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        if saveSearchHistory {
-            recentSearches.removeAll { $0 == clean }
-            recentSearches.insert(clean, at: 0)
-            if recentSearches.count > 12 { recentSearches.removeLast() }
-            UserDefaults.standard.set(recentSearches, forKey: "ilampa_recent_searches")
-        }
+        recordQuery(clean)
         onSubmitSearch(clean)
     }
 }
 
-/// Native "Моё" screen matching original iLampa's `MyLibraryView`.
-struct LiteMyLibraryScreen<Detail: View>: View {
-    let saved: [LibraryItem]
-    let history: [WatchRecord]
-    let artwork: (LibraryItem) -> PersonalArtwork?
-    let removeSaved: (IndexSet) -> Void
-    let removeHistory: (IndexSet) -> Void
-    let clearHistory: () -> Void
-    let playOffline: (DownloadItem) -> Void
-    let detail: (LibraryItem, String?) -> Detail
-
-    @ObservedObject private var downloads = DownloadManager.shared
-    @State private var showClearAlert = false
-
-    private var downloadsSubtitle: String {
-        let completed = downloads.completedCount
-        if completed == 0 && downloads.activeCount == 0 {
-            return "Офлайн-медиатека"
-        }
-        let totalBytes = downloads.items
-            .filter { $0.status == .completed }
-            .reduce(0) { $0 + $1.bytesDownloaded }
-        return "Скачано: \(completed) · \(StorageManager.formatBytes(totalBytes))"
-    }
-
-    init(saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
-         removeSaved: @escaping (IndexSet) -> Void, removeHistory: @escaping (IndexSet) -> Void,
-         clearHistory: @escaping () -> Void = {},
-         playOffline: @escaping (DownloadItem) -> Void = { _ in },
-         @ViewBuilder detail: @escaping (LibraryItem, String?) -> Detail) {
-        self.saved = saved
-        self.history = history
-        self.artwork = artwork
-        self.removeSaved = removeSaved
-        self.removeHistory = removeHistory
-        self.clearHistory = clearHistory
-        self.playOffline = playOffline
-        self.detail = detail
-    }
+private struct SearchOpenedDetail<Content: View>: View {
+    let content: Content
+    let didOpen: () -> Void
+    @State private var recorded = false
 
     var body: some View {
-        List {
-            Section {
-                NavigationLink {
-                    DownloadsView(history: history, playOffline: playOffline)
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.blue)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Загрузки")
-                                .font(.headline)
-                                .foregroundStyle(.primary)
-                            Text(downloadsSubtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if downloads.activeCount > 0 {
-                            Text("\(downloads.activeCount) акт.")
-                                .font(.caption.monospacedDigit().bold())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.blue.opacity(0.14), in: Capsule())
-                                .foregroundStyle(.blue)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-
-            let resumable = history.filter(\.canResume)
-            if !resumable.isEmpty {
-                Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 14) {
-                            ForEach(resumable) { record in
-                                NavigationLink { detail(record.item, record.episodeID) } label: {
-                                    ContinueTile(record: record, artwork: artwork(record.item))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                } header: {
-                    Label("Продолжить просмотр", systemImage: "play.circle.fill")
-                }
-            }
-
-            Section {
-                if saved.isEmpty {
-                    VStack(spacing: 6) {
-                        Image(systemName: "bookmark").font(.title2).foregroundStyle(.secondary)
-                        Text("В избранном пока ничего нет").font(.subheadline).foregroundStyle(.secondary)
-                        Text("Нажмите значок закладки на странице фильма или сериала.")
-                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                } else {
-                    ForEach(saved) { item in
-                        NavigationLink { detail(item, nil) } label: {
-                            CatalogMediaRow(item: item, artwork: artwork(item))
-                        }
-                    }
-                    .onDelete(perform: removeSaved)
-                }
-            } header: {
-                Label("Избранное и закладки", systemImage: "bookmark.fill")
-            }
-
-            Section {
-                if history.isEmpty {
-                    VStack(spacing: 6) {
-                        Image(systemName: "clock.arrow.circlepath").font(.title2).foregroundStyle(.secondary)
-                        Text("История просмотров пуста").font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                } else {
-                    ForEach(history) { record in
-                        NavigationLink { detail(record.item, record.episodeID) } label: {
-                            CatalogMediaRow(item: record.item, artwork: artwork(record.item),
-                                            subtitle: record.episodeLabel, progress: record.canResume ? record.fraction : nil)
-                        }
-                    }
-                    .onDelete(perform: removeHistory)
-                }
-            } header: {
-                HStack {
-                    Label("История просмотров", systemImage: "clock.arrow.circlepath")
-                    Spacer()
-                    if !history.isEmpty {
-                        Button("Очистить") { showClearAlert = true }
-                            .font(.caption)
-                    }
-                }
-            }
-        }
-        .navigationTitle("Моё")
-        .alert("Очистить историю?", isPresented: $showClearAlert) {
-            Button("Очистить", role: .destructive) { clearHistory() }
-            Button("Отмена", role: .cancel) {}
+        content.onAppear {
+            guard !recorded else { return }
+            recorded = true
+            didOpen()
         }
     }
 }
@@ -498,14 +472,14 @@ private final class RoutedImageCache: @unchecked Sendable {
     }
 }
 
-/// Poster/backdrop image loader that respects `RoutedNetworkCore` split routing (Direct / Xray / DoH)
-/// instead of `SwiftUI.AsyncImage` (`URLSession.shared`).
+/// Respects RoutedNetworkCore split routing, unlike `AsyncImage`.
 struct RoutedRemoteImage: View {
     let url: URL
     var contentMode: ContentMode = .fill
     var placeholderSymbol: String = "film"
 
     @ObservedObject private var xray = XrayCoreService.shared
+    @State private var loadedURL: URL?
     @State private var loadedImage: UIImage?
     @State private var failed = false
 
@@ -516,19 +490,18 @@ struct RoutedRemoteImage: View {
 
     var body: some View {
         Group {
-            if let img = loadedImage ?? RoutedImageCache.shared.image(for: url) {
-                Image(uiImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
+            if let img = (loadedURL == url ? loadedImage : nil) ?? RoutedImageCache.shared.image(for: url) {
+                Image(uiImage: img).resizable().aspectRatio(contentMode: contentMode)
             } else {
                 Image(systemName: failed ? "photo" : placeholderSymbol)
                     .font(.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(UXColor.muted)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task(id: LoadKey(url: url, xrayPort: xray.activeHTTPPort)) {
             if let cached = RoutedImageCache.shared.image(for: url) {
+                loadedURL = url
                 loadedImage = cached
                 failed = false
                 return
@@ -540,13 +513,14 @@ struct RoutedRemoteImage: View {
             req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             do {
                 let (data, resp) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: "Постер")
-                guard !Task.isCancelled,
-                      let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                guard !Task.isCancelled else { return }
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                       let uiImage = UIImage(data: data) else {
                     failed = true
                     return
                 }
                 RoutedImageCache.shared.store(uiImage, for: url, byteCount: data.count)
+                loadedURL = url
                 loadedImage = uiImage
             } catch {
                 guard !Task.isCancelled else { return }
@@ -567,11 +541,11 @@ struct LitePoster: View {
 
     var body: some View {
         CatalogArtwork(address: address, artwork: artwork, ratio: 2 / 3)
-            .clipShape(.rect(cornerRadius: 8))
+            .clipShape(.rect(cornerRadius: 9))
     }
 }
 
-private struct CatalogArtwork: View {
+struct CatalogArtwork: View {
     let address: String?
     let artwork: PersonalArtwork?
     let ratio: CGFloat
@@ -589,13 +563,11 @@ private struct CatalogArtwork: View {
 
     var body: some View {
         Rectangle()
-            .fill(Color(uiColor: .secondarySystemBackground))
+            .fill(UXColor.surface)
             .aspectRatio(ratio, contentMode: .fit)
             .overlay {
                 GeometryReader { bounds in
-                    image
-                        .frame(width: bounds.size.width, height: bounds.size.height)
-                        .clipped()
+                    image.frame(width: bounds.size.width, height: bounds.size.height).clipped()
                 }
             }
             .accessibilityHidden(true)
@@ -613,17 +585,17 @@ private struct CatalogArtwork: View {
             if let authenticatedImage, authenticatedImage.identity == personalArtwork.identity {
                 Image(uiImage: authenticatedImage.image).resizable().scaledToFill()
             } else {
-                placeholder("film")
+                placeholder
             }
         } else if let url = address.flatMap(httpsURL) {
             RoutedRemoteImage(url: url, contentMode: .fill, placeholderSymbol: "film")
         } else {
-            placeholder("film")
+            placeholder
         }
     }
 
-    private func placeholder(_ symbol: String) -> some View {
-        Image(systemName: symbol).font(.body).foregroundStyle(.secondary)
+    private var placeholder: some View {
+        Image(systemName: "film").font(.body).foregroundStyle(UXColor.muted)
     }
 }
 
@@ -633,86 +605,144 @@ struct PersonalArtwork {
     var identity: String { "\(source.connection.id.uuidString):\(itemID)" }
 }
 
-/// Poster card matching original iLampa's `CatalogView` card layout (2:3 poster, yellow rating pill, caption bold title, year).
+struct CatalogPosterGrid<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ViewBuilder let content: () -> Content
+
+    private var columns: [GridItem] {
+        let count = dynamicTypeSize >= .accessibility3 ? 1 : dynamicTypeSize.isAccessibilitySize ? 2 : 3
+        return Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10, alignment: .top), count: count)
+    }
+
+    var body: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 15, content: content)
+    }
+}
+
 struct PosterTile: View {
     let item: LibraryItem
     var artwork: PersonalArtwork? = nil
+    var progress: Double? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             LitePoster(address: item.poster, artwork: artwork)
                 .overlay(alignment: .topTrailing) {
                     if let rating = validRating(item) {
                         Text(rating.formatted(.number.precision(.fractionLength(1))))
-                            .font(.caption2.bold())
+                            .font(.caption2.weight(.semibold))
                             .monospacedDigit()
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(Color.black.opacity(0.75))
+                            .background(.black.opacity(0.8), in: .rect(cornerRadius: 5))
                             .foregroundStyle(.yellow)
-                            .cornerRadius(4)
                             .padding(4)
                             .accessibilityHidden(true)
                     }
                 }
+                .overlay(alignment: .bottom) {
+                    if let progress, progress > 0 {
+                        UXLibraryProgress(fraction: progress, decorative: true)
+                            .padding(.horizontal, 4)
+                            .padding(.bottom, 1)
+                    }
+                }
             Text(item.title)
-                .font(.caption.bold())
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(UXColor.text)
+                .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(mediaSubtitle(item))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            let subtitle = mediaSubtitle(item)
+            if !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(UXColor.muted)
+                    .lineLimit(1)
+            }
         }
+        .multilineTextAlignment(.leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityValue(ratingAccessibilityValue(item))
     }
 }
 
-private struct CatalogMediaRow: View {
+struct CatalogContinueHero: View {
+    let record: WatchRecord
     let item: LibraryItem
     let artwork: PersonalArtwork?
-    var subtitle: String? = nil
-    var progress: Double? = nil
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        HStack(spacing: 12) {
-            LitePoster(address: item.poster, artwork: artwork).frame(width: 44)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title).font(.body.bold()).foregroundStyle(.primary).lineLimit(1)
-                HStack(spacing: 6) {
-                    Text(subtitle ?? mediaSubtitle(item)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    if let rating = validRating(item) {
-                        Text("•").foregroundStyle(.secondary)
-                        Text("★ \(rating.formatted(.number.precision(.fractionLength(1))))")
-                            .font(.caption.bold())
-                            .foregroundStyle(.yellow)
+        VStack(spacing: 0) {
+            CatalogArtwork(address: item.backdrop ?? item.poster, artwork: artwork, ratio: 25 / 16)
+                .overlay(alignment: .bottomLeading) {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        LinearGradient(stops: [.init(color: .clear, location: 0.28), .init(color: .black.opacity(0.94), location: 1)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .overlay(alignment: .bottomLeading) {
+                                callout(titleColor: .white, mutedColor: Color.white.opacity(0.87))
+                                    .padding(15)
+                            }
                     }
                 }
-                if let progress {
-                    ProgressView(value: progress).tint(.blue).accessibilityHidden(true)
-                }
+            if dynamicTypeSize.isAccessibilitySize {
+                callout(titleColor: UXColor.text, mutedColor: UXColor.muted)
+                    .padding(14)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 2)
+        .background(UXColor.surface)
+        .clipShape(.rect(cornerRadius: 16))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(record.fraction.formatted(.percent.precision(.fractionLength(0))))
+    }
+
+    private func callout(titleColor: Color, mutedColor: Color) -> some View {
+        HStack(alignment: .bottom, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Продолжить просмотр")
+                    .font(.caption2.weight(.bold))
+                    .tracking(0.7)
+                    .textCase(.uppercase)
+                    .foregroundStyle(mutedColor)
+                Text(item.title)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                Text(record.episodeLabel ?? "\(uxWatchTimestamp(record.seconds)) просмотрено")
+                    .font(.caption)
+                    .foregroundStyle(mutedColor)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !dynamicTypeSize.isAccessibilitySize {
+                Image(systemName: "play.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.black)
+                    .frame(width: 44, height: 44)
+                    .background(.white, in: Circle())
+                    .accessibilityHidden(true)
+            }
+        }
     }
 }
 
-private func mediaSubtitle(_ item: LibraryItem) -> String {
-    if let year = item.year {
-        return year.formatted(.number.grouping(.never))
+func mediaSubtitle(_ item: LibraryItem, includeKind: Bool = false) -> String {
+    let year = item.year?.formatted(.number.grouping(.never))
+    if let year, !includeKind { return year }
+    let kind: String? = if item.anime == true {
+        "Аниме"
+    } else {
+        switch item.kind {
+        case .movie: "Фильм"
+        case .series: "Сериал"
+        case .special: "Спецвыпуск"
+        case nil: nil
+        }
     }
-    if item.anime == true { return "Аниме" }
-    switch item.kind {
-    case .movie: return "Фильм"
-    case .series: return "Сериал"
-    case .special: return "Спецвыпуск"
-    case nil: return ""
-    }
+    return [year, kind].compactMap { $0 }.joined(separator: " · ")
 }
 
 private func validRating(_ item: LibraryItem) -> Double? {
@@ -723,50 +753,4 @@ private func validRating(_ item: LibraryItem) -> Double? {
 private func ratingAccessibilityValue(_ item: LibraryItem) -> Text {
     guard let rating = validRating(item) else { return Text("") }
     return Text("Оценка \(rating.formatted(.number.precision(.fractionLength(1)))) из 10")
-}
-
-struct ContinueTile: View {
-    let record: WatchRecord
-    var artwork: PersonalArtwork? = nil
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack {
-                CatalogArtwork(address: record.item.backdrop ?? record.item.poster, artwork: artwork, ratio: 16 / 9)
-                    .frame(width: 160, height: 95)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .overlay(Color.black.opacity(0.25).clipShape(RoundedRectangle(cornerRadius: 10)))
-
-                Image(systemName: "play.circle.fill")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.white.opacity(0.9))
-
-                VStack {
-                    Spacer()
-                    ProgressView(value: record.fraction)
-                        .tint(.blue)
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 6)
-                }
-            }
-            .frame(width: 160, height: 95)
-
-            Text(record.item.title)
-                .font(.caption.bold())
-                .lineLimit(1)
-                .frame(width: 160, alignment: .leading)
-
-            HStack {
-                Text(record.episodeLabel ?? "Продолжить")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Text(record.fraction.formatted(.percent.precision(.fractionLength(0))))
-                    .font(.caption2)
-                    .foregroundStyle(.blue)
-            }
-            .frame(width: 160)
-        }
-    }
 }

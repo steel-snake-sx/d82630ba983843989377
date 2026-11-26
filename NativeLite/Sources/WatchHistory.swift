@@ -11,6 +11,10 @@ struct PlayerEpisodeChoice: Identifiable {
     let label: String
     let isCurrent: Bool
     let select: () -> Void
+    var season: String? = nil
+    var number: String? = nil
+    var name: String? = nil
+    var selectWithVariant: ((PlaybackVariantPreference?) -> Void)? = nil
 }
 
 struct WatchContext {
@@ -22,6 +26,10 @@ struct WatchContext {
     var episodeChoices: [PlayerEpisodeChoice] = []
     var variant: PlaybackVariantPreference? = nil
     var declaredQuality: String? = nil
+    var playerVariantMetadata: [MediaLink: PlayerVariantMetadata] = [:]
+    var previousEpisodeWithVariant: ((PlaybackVariantPreference?) -> Void)? = nil
+    var nextEpisodeWithVariant: ((PlaybackVariantPreference?) -> Void)? = nil
+    var liveAlternatives: PlaybackAlternatives? = nil
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 

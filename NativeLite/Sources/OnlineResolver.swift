@@ -239,51 +239,70 @@ struct OnlineResolver {
         return false
     }
 
-    /// Streams each source's resolved links incrementally as soon as that source finishes,
-    /// so fast sources display immediately without waiting for slow mirrors or timeouts.
+    struct SourceUpdate: Sendable {
+        enum Phase: Sendable { case started, result, finished }
+        let sourceName: String
+        var links: [MediaLink] = []
+        var warning: String? = nil
+        let phase: Phase
+    }
+
+    /// Streams providers independently, including incremental voice results
+    /// and silent completion. Batch callers can request only one provider.
     func streamResolve(
         for item: LibraryItem,
         imdbID: String?,
         season: Int?,
-        episode: Int?
-    ) -> AsyncStream<(sourceName: String, links: [MediaLink], warning: String?)> {
+        episode: Int?,
+        onlySource: String? = nil
+    ) -> AsyncStream<SourceUpdate> {
         let titleCandidates = Self.titleCandidates(for: item)
         let isAnime = Self.isAnimeLike(item)
         let effectiveSeason = TitleMatching.effectiveSeason(for: item, selectedSeason: season)
 
         return AsyncStream { continuation in
             let worker = Task {
-                await withTaskGroup(of: (String, [MediaLink], String?).self) { group in
+                await withTaskGroup(of: (String, (String, [MediaLink], String?)).self) { group in
+                    var inFlight: [String: Int] = [:]
+                    func add(_ name: String, _ work: @escaping @Sendable () async -> (String, [MediaLink], String?)) {
+                        guard onlySource == nil || onlySource == name else { return }
+                        if inFlight[name] == nil {
+                            continuation.yield(.init(sourceName: name, phase: .started))
+                        }
+                        inFlight[name, default: 0] += 1
+                        group.addTask { (name, await work()) }
+                    }
+
                     // 1. CDN VideoHub
                     if config.cdnVideoHubEnabled, let imdbID {
-                        group.addTask {
+                        add("CDN VideoHub") {
                             await resolveCDNVideoHub(imdbID: imdbID, season: effectiveSeason, episode: episode)
                         }
                     }
 
                     // 2. Collaps
                     if config.collapsEnabled, let imdbID {
-                        group.addTask {
+                        add("Collaps") {
                             await resolveCollaps(imdbID: imdbID, season: effectiveSeason, episode: episode)
                         }
                     }
 
                     // 3. HDRezka
                     if config.hdRezkaEnabled, !titleCandidates.isEmpty {
-                        group.addTask {
+                        add("HDRezka") {
                             await resolveHDRezkaWithFallback(
                                 item: item,
                                 titles: titleCandidates,
                                 effectiveSeason: effectiveSeason,
                                 episode: episode,
-                                onLinks: { continuation.yield(("HDRezka", $0, nil)) }
+                                onLinks: { continuation.yield(.init(sourceName: "HDRezka", links: $0, phase: .result)) }
                             )
                         }
                     }
 
                     // 4. Filmix
                     if config.filmixEnabled, !titleCandidates.isEmpty {
-                        group.addTask {
+                        add("Filmix") {
                             await resolveFilmix(item: item, titles: titleCandidates, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode)
                         }
                     }
@@ -294,7 +313,7 @@ struct OnlineResolver {
                     // decide instead of excluding those cards up front.
                     if config.aniLibriaEnabled, (isAnime || item.kind == .series), !titleCandidates.isEmpty {
                         let targetEp = episode ?? 1
-                        group.addTask {
+                        add("AniLibria") {
                             await resolveAniLibria(item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp)
                         }
                     }
@@ -302,11 +321,11 @@ struct OnlineResolver {
                     // 6. Anixart + Kodik
                     if config.anixartKodikEnabled, isAnime, !titleCandidates.isEmpty {
                         let targetEp = episode ?? 1
-                        group.addTask {
+                        add("Kodik") {
                             await resolveAnixartKodik(
                                 item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp,
-                                onLinks: { continuation.yield(("Kodik", $0, nil)) },
-                                onRegionDenial: { continuation.yield(("Kodik", [], KodikStreamResolver.regionWarning)) }
+                                onLinks: { continuation.yield(.init(sourceName: "Kodik", links: $0, phase: .result)) },
+                                onRegionDenial: { continuation.yield(.init(sourceName: "Kodik", warning: KodikStreamResolver.regionWarning, phase: .result)) }
                             )
                         }
                     }
@@ -314,10 +333,10 @@ struct OnlineResolver {
                     // 7. Kodik API search (when token is configured)
                     let token = config.kodikToken.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !token.isEmpty, (isAnime || item.kodik != nil), !titleCandidates.isEmpty {
-                        group.addTask {
+                        add("Kodik") {
                             await resolveKodikAPI(
                                 token: token, titles: titleCandidates, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode,
-                                onRegionDenial: { continuation.yield(("Kodik", [], KodikStreamResolver.regionWarning)) }
+                                onRegionDenial: { continuation.yield(.init(sourceName: "Kodik", warning: KodikStreamResolver.regionWarning, phase: .result)) }
                             )
                         }
                     }
@@ -327,9 +346,9 @@ struct OnlineResolver {
                         let targetLinks = Self.kodikLinks(in: kodik, fallbackSources: item.sources, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode)
                         for embed in targetLinks.prefix(4) {
                             if let url = httpsURL(embed.url) {
-                                group.addTask {
+                                add("Kodik") {
                                     let resolved = await KodikStreamResolver.resolve(embedURL: url, voice: embed.voice, session: session) {
-                                        continuation.yield(("Kodik", [], KodikStreamResolver.regionWarning))
+                                        continuation.yield(.init(sourceName: "Kodik", warning: KodikStreamResolver.regionWarning, phase: .result))
                                     }
                                     return ("Kodik", resolved, nil)
                                 }
@@ -339,7 +358,7 @@ struct OnlineResolver {
 
                     // 8. JacRed built-in torrents
                     if config.jacRedEnabled, !titleCandidates.isEmpty {
-                        group.addTask {
+                        add("JacRed (Торренты)") {
                             let cacheKey = "\(item.id)|\(effectiveSeason ?? 0)|\(item.kind?.rawValue ?? "")"
                             if let cached = await OnlineSessionCache.shared.getJacRed(key: cacheKey) {
                                 return ("JacRed (Торренты)", cached, nil)
@@ -357,11 +376,13 @@ struct OnlineResolver {
                         }
                     }
 
-                    for await result in group {
+                    for await (name, result) in group {
                         if Task.isCancelled { break }
                         if !result.1.isEmpty || result.2 != nil {
-                            continuation.yield(result)
+                            continuation.yield(.init(sourceName: result.0, links: result.1, warning: result.2, phase: .result))
                         }
+                        inFlight[name, default: 1] -= 1
+                        if inFlight[name] == 0 { continuation.yield(.init(sourceName: name, phase: .finished)) }
                     }
                 }
                 continuation.finish()
@@ -376,11 +397,11 @@ struct OnlineResolver {
     /// Resolves movie streams or a specific episode's streams across all enabled native sources.
     func resolveStreams(for item: LibraryItem, imdbID: String?, season: Int?, episode: Int?) async -> ResolvedResult {
         var out = ResolvedResult()
-        for await (name, links, warning) in streamResolve(for: item, imdbID: imdbID, season: season, episode: episode) {
-            for link in links {
-                out.variants.append((name, link))
+        for await update in streamResolve(for: item, imdbID: imdbID, season: season, episode: episode) {
+            for link in update.links {
+                out.variants.append((update.sourceName, link))
             }
-            if let warning { out.warnings.append(warning) }
+            if let warning = update.warning { out.warnings.append(warning) }
         }
         DebugDiagnosticsStore.log(
             "Резолвер",

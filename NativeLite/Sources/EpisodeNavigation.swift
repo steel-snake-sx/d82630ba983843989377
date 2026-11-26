@@ -59,6 +59,18 @@ struct EpisodeNavigation {
         var historyLabel: String {
             [season.map { "Сезон \($0)" }, label, id.track.label].compactMap { $0 }.joined(separator: " · ")
         }
+
+        func matches(search query: String) -> Bool {
+            let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else { return true }
+            let locale = Locale(identifier: "en_US_POSIX")
+            if query.range(of: #"^\d+([.,]\d+)?$"#, options: .regularExpression) != nil,
+               let numeric = Decimal(string: query.replacingOccurrences(of: ",", with: "."), locale: locale) {
+                return number.flatMap { Decimal(string: $0.replacingOccurrences(of: ",", with: "."), locale: locale) } == numeric
+            }
+            return number?.localizedCaseInsensitiveContains(query) == true
+                || title?.localizedStandardContains(query) == true
+        }
     }
 
     struct Season: Identifiable {
@@ -76,6 +88,13 @@ struct EpisodeNavigation {
         let id: ID
         let episodes: [Episode]
         var label: String { id.key.map { "Сезон \($0)" } ?? "Без номера сезона" }
+
+        func nearby(_ selected: Episode.ID?, limit: Int = 5) -> [Episode] {
+            guard limit > 0 else { return [] }
+            let index = episodes.firstIndex { $0.id == selected } ?? 0
+            let start = min(max(0, index - limit / 2), max(0, episodes.count - limit))
+            return Array(episodes.dropFirst(start).prefix(limit))
+        }
 
         var choices: [Choice] {
             let groups = Dictionary(grouping: episodes, by: \.label)
@@ -145,6 +164,16 @@ struct EpisodeNavigation {
             if matches.count == 1, let id = matches.first, let selection = selection(for: id) { return selection }
         }
         return selection(for: tracks.count == 1 ? tracks.first : nil)
+    }
+
+    /// Presentation fallback only: history lookup remains exact and never crosses lineups.
+    func firstEpisode(for track: Track?, season: Season.ID? = nil) -> Selection {
+        guard let track, let seasons = seasonsByTrack[track] else { return .init() }
+        let chosen = seasons.first { $0.id == season }
+            ?? seasons.first { $0.id.number != 0 }
+            ?? seasons.first
+        guard let row = chosen?.episodes.first else { return .init(track: track, season: chosen?.id) }
+        return selection(for: row.id) ?? .init()
     }
 
     func neighbors(of id: Episode.ID) -> (previous: Episode.ID?, next: Episode.ID?) {

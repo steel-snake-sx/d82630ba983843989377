@@ -2,327 +2,385 @@ import SwiftUI
 
 struct DownloadVariantSelection: Identifiable {
     let id = UUID()
-    let sourceName: String
-    let voice: String
-    let quality: String
-    let link: MediaLink
-    let seasonNumber: Int?
-    let currentEpisodeNumber: Int?
-    let episodeTitle: String?
+    let initial: DetailVariant
+    let currentEpisode: EpisodeNavigation.Episode?
     let seasonEpisodes: [EpisodeNavigation.Episode]
+    let seasonLabel: String?
 }
 
-/// Prompts the user to download a single episode, selected episodes,
-/// a numeric episode range, or the whole season while locking the exact
-/// chosen source, voice, and quality.
+/// The draft is local to this sheet. The confirmation freezes an exact stream
+/// and explicit episode IDs before attempting any download resolution.
 struct BatchDownloadSheet: View {
+    private typealias Episode = EpisodeNavigation.Episode
     @Environment(\.dismiss) private var dismiss
 
-    enum Mode: String, CaseIterable, Identifiable {
+    private enum Mode: String, CaseIterable, Identifiable {
         case current = "Текущая серия"
-        case range = "Диапазон серий"
+        case range = "Диапазон"
         case selected = "Выбранные серии"
         case fullSeason = "Весь сезон"
+        var id: Self { self }
+        var symbol: String {
+            switch self {
+            case .current: "play.rectangle"
+            case .range: "arrow.left.and.right"
+            case .selected: "checkmark.circle"
+            case .fullSeason: "rectangle.stack"
+            }
+        }
+    }
 
-        var id: String { rawValue }
+    private enum RangeEndpoint: String, Identifiable {
+        case start = "С серии", end = "По серию"
+        var id: Self { self }
     }
 
     let item: LibraryItem
     let posterURL: String?
     let selection: DownloadVariantSelection
-    let imdbID: String?
-    let onlineConfig: OnlineResolver.Configuration
+    let variants: [DetailVariant]
     let session: URLSession
+    let resolveEpisode: (EpisodeNavigation.Episode, PlaybackVariantPreference.Source) async -> [DetailVariant]
     let onCompleteNotice: (String) -> Void
 
+    @State private var choice: DetailVariant?
     @State private var mode: Mode = .current
-    @State private var rangeStartIndex: Int = 0
-    @State private var rangeEndIndex: Int = 0
-    @State private var checkedEpisodeIDs: Set<EpisodeNavigation.Episode.ID> = []
-    @State private var isPreparing = false
+    @State private var rangeStart: Episode.ID?
+    @State private var rangeEnd: Episode.ID?
+    @State private var rangeEndpoint: RangeEndpoint?
+    @State private var checkedIDs: Set<Episode.ID> = []
+    @State private var prepareTask: Task<Void, Never>?
     @State private var progressText = ""
+    @State private var knownBytes: Int64?
+    @State private var measuring = false
 
-    private var episodes: [EpisodeNavigation.Episode] {
-        selection.seasonEpisodes
-    }
+    private var episodes: [Episode] { selection.seasonEpisodes }
+    private var selected: DetailVariant { choice ?? selection.initial }
+    private var all: [DetailVariant] { DetailVariant.uniqueDisplayedStreams([selection.initial] + variants.filter(\.isDirect)) }
+    private var sources: [DetailSourceGroup] { unique(all.map(\.group)) }
+    private var sourceVariants: [DetailVariant] { all.filter { $0.group == selected.group } }
+    private var voiceVariants: [DetailVariant] { sourceVariants.filter { $0.voiceKey == selected.voiceKey } }
+    private var exactRenditions: [DetailVariant] { voiceVariants.filter { $0.qualityKey == selected.qualityKey } }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                lockedVariantSection
-                if !episodes.isEmpty {
-                    modePickerSection
-                    modeDetailSection
-                } else {
-                    Section {
-                        Text("Будет скачан выбранный вариант фильма без изменения источника, озвучки и качества.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+        DetailSheet(title: "Скачать", canClose: prepareTask == nil) {
+            Text([item.title, selection.seasonLabel, selection.currentEpisode?.label].compactMap { $0 }.joined(separator: " · "))
+                .font(.subheadline).foregroundStyle(UXColor.muted)
+            VStack(alignment: .leading, spacing: 8) {
+                UXSectionTitle("Параметры загрузки")
+                variantControls
+                Text("Параметры загрузки не меняют выбранный вариант просмотра.")
+                    .font(.footnote).foregroundStyle(UXColor.muted)
+            }
+            .disabled(prepareTask != nil)
+            if !episodes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    UXSectionTitle("Что скачать")
+                    modes
+                    modeDetails
+                }
+                .disabled(prepareTask != nil)
+            }
+        } footer: {
+            footer
+        }
+        .interactiveDismissDisabled(prepareTask != nil)
+        .sheet(item: $rangeEndpoint) { endpoint in
+            let existing = endpoint == .start ? rangeStart : rangeEnd
+            DetailSheet(title: endpoint.rawValue) {
+                DetailEpisodeBrowser(episodes: episodes, currentID: existing,
+                                     selectedIDs: Set([existing].compactMap { $0 }),
+                                     watched: [], offline: []) { id in
+                    if endpoint == .start { rangeStart = id } else { rangeEnd = id }
+                    rangeEndpoint = nil
+                }
+            } footer: { EmptyView() }
+        }
+        .onAppear {
+            if rangeStart == nil, let first = episodes.first {
+                let index = selection.currentEpisode.flatMap { current in episodes.firstIndex { $0.id == current.id } } ?? 0
+                rangeStart = episodes[index].id
+                rangeEnd = episodes[min(episodes.count - 1, index + 4)].id
+                checkedIDs = [selection.currentEpisode?.id ?? first.id]
+            }
+        }
+        .onDisappear { prepareTask?.cancel() }
+        .task(id: selected) { await estimateSize(for: selected) }
+    }
+
+    private var variantControls: some View {
+        UXGroup {
+            control("Источник", value: selected.group.label) {
+                ForEach(sources) { source in
+                    menuChoice(source.label, selected: source == selected.group) {
+                        let options = all.filter { $0.group == source }
+                        guard source != selected.group else { return }
+                        let matchingVoice = options.filter { $0.voiceKey == selected.voiceKey }
+                        let eligible = matchingVoice.isEmpty ? options : matchingVoice
+                        choice = eligible.first { $0.qualityKey == selected.qualityKey } ?? eligible.first
                     }
                 }
-                if isPreparing {
-                    Section {
-                        HStack(spacing: 12) {
-                            ProgressView()
-                            Text(progressText)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+            }
+            UXRule()
+            control("Озвучка", value: selected.voiceLabel) {
+                ForEach(unique(sourceVariants.map(\.voiceKey)), id: \.self) { voice in
+                    if let first = sourceVariants.first(where: { $0.voiceKey == voice }) {
+                        menuChoice(first.voiceLabel, selected: voice == selected.voiceKey) {
+                            guard voice != selected.voiceKey else { return }
+                            let options = sourceVariants.filter { $0.voiceKey == voice }
+                            choice = options.first { $0.qualityKey == selected.qualityKey } ?? options.first
                         }
                     }
                 }
             }
-            .navigationTitle("Скачать")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }
-                        .disabled(isPreparing)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Начать") {
-                        Task { await startBatch() }
+            UXRule()
+            control("Качество", value: selected.qualityLabel) {
+                ForEach(unique(voiceVariants.map(\.qualityKey)), id: \.self) { quality in
+                    if let first = voiceVariants.first(where: { $0.qualityKey == quality }) {
+                        menuChoice(first.qualityLabel, selected: quality == selected.qualityKey) {
+                            guard quality != selected.qualityKey else { return }
+                            let options = voiceVariants.filter { $0.qualityKey == quality }
+                            choice = options.first { $0.source == selected.source } ?? options.first
+                        }
                     }
-                    .disabled(isPreparing || !canStart)
                 }
             }
-            .onAppear {
-                let currentIdx = episodes.firstIndex {
-                    $0.number.flatMap(Int.init) == selection.currentEpisodeNumber
-                } ?? 0
-                rangeStartIndex = currentIdx
-                rangeEndIndex = min(episodes.count - 1, currentIdx + 4)
-                if let current = episodes[safe: currentIdx] {
-                    checkedEpisodeIDs = [current.id]
+            if exactRenditions.count > 1 {
+                UXRule()
+                control("Версия потока", value: selected.link.title) {
+                    ForEach(Array(exactRenditions.enumerated()), id: \.element.id) { index, variant in
+                        menuChoice("\(index + 1) · \(variant.link.title)", selected: variant == selected) { choice = variant }
+                    }
                 }
             }
         }
-        .presentationDetents([.medium, .large])
     }
 
-    private var lockedVariantSection: some View {
-        Section("Выбранный вариант (фиксирован)") {
-            LabeledContent("Источник", value: selection.sourceName)
-            LabeledContent("Озвучка", value: selection.voice)
-            LabeledContent("Качество", value: selection.quality)
-        }
-    }
-
-    private var modePickerSection: some View {
-        Section("Что скачать") {
-            Picker("Режим", selection: $mode) {
-                ForEach(Mode.allCases) { m in
-                    Text(m.rawValue).tag(m)
+    private func control<Options: View>(_ title: String, value: String, @ViewBuilder options: () -> Options) -> some View {
+        Menu {
+            options()
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(title).font(.subheadline.weight(.medium)).foregroundStyle(UXColor.text)
+                    Spacer()
+                    Label(value, systemImage: "chevron.down").font(.subheadline)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.subheadline.weight(.medium)).foregroundStyle(UXColor.text)
+                    Label(value, systemImage: "chevron.down").font(.subheadline)
                 }
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+    }
+
+    private func menuChoice(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
         }
     }
 
-    @ViewBuilder private var modeDetailSection: some View {
+    private var modes: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+            ForEach(Mode.allCases) { option in
+                let active = mode == option
+                Button { mode = option } label: {
+                    Label(option.rawValue, systemImage: option.symbol)
+                        .font(.caption.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 5).padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(active ? .white : UXColor.text)
+                        .background(active ? UXColor.fill : UXColor.surface, in: .rect(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+    }
+
+    @ViewBuilder private var modeDetails: some View {
         switch mode {
-        case .current:
-            EmptyView()
+        case .current, .fullSeason: EmptyView()
         case .range:
-            Section("Диапазон (всего в сезоне: \(episodes.count))") {
-                Picker("С серии", selection: $rangeStartIndex) {
-                    ForEach(episodes.indices, id: \.self) { idx in
-                        Text(episodes[idx].label).tag(idx)
-                    }
-                }
-                Picker("По серию", selection: $rangeEndIndex) {
-                    ForEach(episodes.indices, id: \.self) { idx in
-                        Text(episodes[idx].label).tag(idx)
-                    }
-                }
+            UXGroup {
+                endpointRow(.start, id: rangeStart)
+                UXRule()
+                endpointRow(.end, id: rangeEnd)
+            }
+            if targets.isEmpty {
+                Text("Конец диапазона не может быть раньше его начала.")
+                    .font(.footnote).foregroundStyle(UXColor.muted)
             }
         case .selected:
-            Section("Отметьте серии (\(checkedEpisodeIDs.count))") {
-                ForEach(episodes) { ep in
-                    Button {
-                        if checkedEpisodeIDs.contains(ep.id) {
-                            checkedEpisodeIDs.remove(ep.id)
-                        } else {
-                            checkedEpisodeIDs.insert(ep.id)
-                        }
-                    } label: {
-                        HStack {
-                            Text(ep.label).foregroundStyle(.primary)
-                            Spacer()
-                            if checkedEpisodeIDs.contains(ep.id) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.blue)
-                            } else {
-                                Image(systemName: "circle")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-            }
-        case .fullSeason:
-            Section {
-                Text("Будут поставлены в очередь все \(episodes.count) серий сезона \(selection.seasonNumber ?? 1).")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            DetailEpisodeBrowser(episodes: episodes, currentID: selection.currentEpisode?.id,
+                                 selectedIDs: checkedIDs, watched: [], offline: []) { id in
+                if checkedIDs.contains(id) { checkedIDs.remove(id) } else { checkedIDs.insert(id) }
             }
         }
     }
 
-    private var canStart: Bool {
-        if episodes.isEmpty { return true }
+    private func endpointRow(_ endpoint: RangeEndpoint, id: Episode.ID?) -> some View {
+        Button {
+            rangeEndpoint = endpoint
+        } label: {
+            HStack {
+                Text(endpoint.rawValue).foregroundStyle(UXColor.text)
+                Spacer()
+                Text(episodes.first(where: { $0.id == id })?.label ?? "Выбрать")
+                Image(systemName: "chevron.forward").font(.caption)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var targets: [Episode] {
         switch mode {
-        case .current, .fullSeason: return true
-        case .range: return rangeStartIndex <= rangeEndIndex && !episodes.isEmpty
-        case .selected: return !checkedEpisodeIDs.isEmpty
+        case .current: return [selection.currentEpisode].compactMap { $0 }
+        case .selected: return episodes.filter { checkedIDs.contains($0.id) }
+        case .fullSeason: return episodes
+        case .range:
+            guard let start = episodes.firstIndex(where: { $0.id == rangeStart }),
+                  let end = episodes.firstIndex(where: { $0.id == rangeEnd }),
+                  start <= end else { return [] }
+            return Array(episodes[start...end])
         }
     }
 
-    @MainActor
-    private func startBatch() async {
-        if episodes.isEmpty || mode == .current {
-            let req = DownloadRequest(
-                mediaID: item.id,
-                title: item.title,
-                originalTitle: item.originalTitle,
-                posterURL: posterURL,
-                kind: item.kind ?? (episodes.isEmpty ? .movie : .series),
-                season: selection.seasonNumber,
-                episode: selection.currentEpisodeNumber,
-                episodeTitle: selection.episodeTitle,
-                sourceName: selection.sourceName,
-                voice: selection.voice,
-                quality: selection.quality,
-                remoteURL: selection.link.url,
-                subtitles: selection.link.nativeSubtitles,
-                hdRezkaDownload: selection.link.hdRezkaDownload
-            )
-            let result = DownloadManager.shared.enqueue([req])
-            let msg = result.warning ?? (result.added > 0 ? "Загрузка добавлена в очередь." : "Этот вариант уже есть в загрузках.")
-            onCompleteNotice(msg)
-            dismiss()
-            return
-        }
+    private var isSingleMedia: Bool { selection.currentEpisode == nil }
+    private var count: Int { isSingleMedia ? 1 : targets.count }
+    private var estimate: String {
+        if count == 0 { return "—" }
+        if measuring { return "Уточняем размер…" }
+        guard let knownBytes else { return "Размер неизвестен" }
+        let (total, overflow) = knownBytes.multipliedReportingOverflow(by: Int64(count))
+        return overflow ? "Размер неизвестен" : "≈ \(total.formatted(.byteCount(style: .file)))"
+    }
 
-        isPreparing = true
-        defer { isPreparing = false }
-
-        let targetEpisodes: [EpisodeNavigation.Episode] = {
-            switch mode {
-            case .current:
-                return []
-            case .range:
-                let lo = max(0, min(rangeStartIndex, rangeEndIndex))
-                let hi = min(episodes.count - 1, max(rangeStartIndex, rangeEndIndex))
-                return Array(episodes[lo...hi])
-            case .selected:
-                return episodes.filter { checkedEpisodeIDs.contains($0.id) }
-            case .fullSeason:
-                return episodes
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if prepareTask != nil {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(progressText).font(.footnote).foregroundStyle(UXColor.muted)
+                    Spacer(minLength: 8)
+                    Button("Отмена") { prepareTask?.cancel() }.frame(minHeight: 44)
+                }
+            } else {
+                HStack(alignment: .top) {
+                    Text(isSingleMedia ? "1 файл" : "Серий: \(count)")
+                    Spacer()
+                    Text(estimate).multilineTextAlignment(.trailing)
+                }
+                .font(.subheadline.weight(.semibold))
+                if count > 1 && knownBytes != nil {
+                    Text("Оценка по размеру текущей серии. Фактический объём может отличаться.")
+                        .font(.caption).foregroundStyle(UXColor.muted)
+                }
             }
-        }()
+            DetailPrimaryButton(title: "Добавить в очередь", symbol: "arrow.down.to.line") {
+                let frozen = selected
+                let frozenEpisodes = targets
+                progressText = "Подготовка загрузки…"
+                prepareTask = Task { await startBatch(frozen, episodes: frozenEpisodes) }
+            }
+            .accessibilityIdentifier("ux-batch-confirm")
+            .disabled(prepareTask != nil || count == 0)
+        }
+        .padding(.horizontal, 20).padding(.vertical, 9)
+        .background(UXColor.background)
+    }
 
-        var added = 0
-        var warning: String?
+    @MainActor private func estimateSize(for variant: DetailVariant) async {
+        knownBytes = nil
+        measuring = false
+        let raw = variant.link.hdRezkaDownload?.mp4.first ?? variant.link.url
+        guard let url = httpsURL(raw), !raw.lowercased().contains(".m3u8"),
+              DisplayQualityFilter.renditionKey(variant.quality ?? "") != "hls" else { return }
+        measuring = true
+        var request = URLRequest(url: url, timeoutInterval: 6)
+        request.httpMethod = "HEAD"
+        let routed = session === NetworkManager.sourceSession
+            ? RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: variant.group.label)
+            : session
+        let result = try? await routed.bytes(for: request)
+        guard !Task.isCancelled, variant == selected else { return }
+        measuring = false
+        guard let response = result?.1 as? HTTPURLResponse,
+              (200...299).contains(response.statusCode),
+              let final = response.url, httpsURL(final.absoluteString) != nil,
+              let type = response.mimeType?.lowercased(), type.hasPrefix("video/") || type == "application/octet-stream",
+              let length = response.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init), length > 0 else { return }
+        knownBytes = length
+    }
+
+    @MainActor private func startBatch(_ frozen: DetailVariant, episodes: [Episode]) async {
+        defer { prepareTask = nil }
+        var requests: [DownloadRequest] = []
         var missing: [String] = []
-        let resolver = OnlineResolver(session: session, config: onlineConfig)
-        func enqueue(_ request: DownloadRequest) {
-            let result = DownloadManager.shared.enqueue([request])
-            added += result.added
-            warning = warning ?? result.warning
+        if isSingleMedia {
+            requests.append(makeRequest(frozen, resolved: frozen, ep: nil))
         }
-
-        for (index, ep) in targetEpisodes.enumerated() {
-            progressText = "Подготовка серии \(index + 1) из \(targetEpisodes.count)…"
-            let epNum = ep.number.flatMap(Int.init)
-            let epSeason = ep.season.flatMap(Int.init) ?? selection.seasonNumber ?? 1
-
-            if epNum != nil, epNum == selection.currentEpisodeNumber, epSeason == (selection.seasonNumber ?? 1) {
-                enqueue(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: selection.link))
-                continue
-            }
-
-            if let localExact = findExactMatch(in: ep.links.map { (sourceName: ep.id.track.label, link: $0) }) {
-                enqueue(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: localExact))
-                continue
-            }
-
-            if let epNum {
-                if selection.link.hdRezkaDownload != nil {
-                    var request = makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: selection.link)
-                    request.resolveFromSeason = selection.seasonNumber ?? 1
-                    enqueue(request)
-                    continue
-                }
-                let resolved = await resolver.resolveStreams(
-                    for: item,
-                    imdbID: imdbID,
-                    season: epSeason,
-                    episode: epNum
-                )
-                if let exact = findExactMatch(in: resolved.variants) {
-                    enqueue(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: exact))
-                    continue
+        for (index, episode) in episodes.enumerated() {
+            guard !Task.isCancelled else { return }
+            progressText = "Подготовка серии \(index + 1) из \(episodes.count)…"
+            if episode.id == selection.currentEpisode?.id {
+                requests.append(makeRequest(frozen, resolved: frozen, ep: episode))
+            } else if frozen.link.hdRezkaDownload != nil,
+                      let season = selection.currentEpisode?.season.flatMap(Int.init),
+                      episode.season.flatMap(Int.init) != nil, episode.number.flatMap(Int.init) != nil {
+                // HDRezka's existing downloader resolves the exact translator
+                // and quality by ID, including refreshed signed MP4 routes.
+                var pending = makeRequest(frozen, resolved: frozen, ep: episode)
+                pending.resolveFromSeason = season
+                requests.append(pending)
+            } else {
+                let variants = await resolveEpisode(episode, frozen.source.identity)
+                if let exact = frozen.exactDownloadMatch(in: variants) {
+                    requests.append(makeRequest(frozen, resolved: exact, ep: episode))
+                } else {
+                    missing.append(episode.number ?? episode.label)
                 }
             }
-            missing.append(ep.number ?? ep.label)
         }
-
-        var summary = "В очередь добавлено серий: \(added)."
+        guard !Task.isCancelled else { return }
+        let result = requests.isEmpty ? (added: 0, warning: nil as String?) : DownloadManager.shared.enqueue(requests)
+        var summary = if isSingleMedia || mode == .current {
+            result.added > 0 ? "Загрузка добавлена в очередь." : "Этот вариант уже есть в загрузках."
+        } else {
+            "В очередь добавлено серий: \(result.added)."
+        }
         if !missing.isEmpty {
-            summary += " Пропущено без точного совпадения источника/озвучки/качества: \(missing.joined(separator: ", "))."
+            let preview = missing.prefix(12).joined(separator: ", ")
+            let rest = missing.count > 12 ? " и ещё \(missing.count - 12)" : ""
+            summary += "\n\nНет точного совпадения источника, озвучки и качества: \(preview)\(rest)."
         }
-        if let warning {
-            summary += "\n\n\(warning)"
-        }
+        if let warning = result.warning { summary += "\n\n\(warning)" }
         onCompleteNotice(summary)
         dismiss()
     }
 
-    private func findExactMatch(in variants: [(sourceName: String, link: MediaLink)]) -> MediaLink? {
-        let wantedSource = canonicalSource(selection.sourceName)
-        let wantedVoice = selection.voice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let wantedQuality = DisplayQualityFilter.renditionKey(selection.quality)
-
-        return variants.first { entry in
-            guard canonicalSource(entry.sourceName) == wantedSource, entry.link.opensExternally != true,
-                  case .stream? = try? PlaybackLocation(entry.link.url) else { return false }
-            let entryVoice = (entry.link.voice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.link.title)
-                .lowercased()
-            guard entryVoice == wantedVoice else { return false }
-            let entryQuality = DisplayQualityFilter.renditionKey(StreamQuality.declaredLabel(for: entry.link) ?? "Авто")
-            return entryQuality == wantedQuality
-        }?.link
+    private func makeRequest(_ frozen: DetailVariant, resolved: DetailVariant, ep: Episode?) -> DownloadRequest {
+        DownloadRequest(mediaID: item.id, title: item.title, originalTitle: item.originalTitle, posterURL: posterURL,
+                        kind: item.kind ?? (ep == nil ? .movie : .series), season: ep?.season.flatMap(Int.init),
+                        episode: ep?.number.flatMap(Int.init), episodeTitle: ep?.title, sourceName: frozen.group.label,
+                        voice: frozen.voice ?? frozen.link.title, quality: frozen.quality ?? "Авто",
+                        remoteURL: resolved.link.url, subtitles: resolved.link.nativeSubtitles,
+                        hdRezkaDownload: resolved.link.hdRezkaDownload, historyEpisodeID: ep?.id.historyID)
     }
 
-    private func canonicalSource(_ name: String) -> String {
-        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasPrefix("anilibria") { return "anilibria" }
-        return lower
-    }
-
-    private func makeRequest(ep: EpisodeNavigation.Episode, season: Int?, episodeNum: Int?, link: MediaLink) -> DownloadRequest {
-        DownloadRequest(
-            mediaID: item.id,
-            title: item.title,
-            originalTitle: item.originalTitle,
-            posterURL: posterURL,
-            kind: item.kind ?? (episodes.isEmpty ? .movie : .series),
-            season: season,
-            episode: episodeNum,
-            episodeTitle: ep.title,
-            sourceName: selection.sourceName,
-            voice: selection.voice,
-            quality: selection.quality,
-            remoteURL: link.url,
-            subtitles: link.nativeSubtitles,
-            hdRezkaDownload: link.hdRezkaDownload
-        )
-    }
-}
-
-private extension Collection {
-    subscript(safe index: Index) -> Element? {
-        indices.contains(index) ? self[index] : nil
+    private func unique<T: Hashable>(_ values: [T]) -> [T] {
+        var seen = Set<T>()
+        return values.filter { seen.insert($0).inserted }
     }
 }

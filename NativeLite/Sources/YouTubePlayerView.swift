@@ -28,878 +28,758 @@ enum OfflinePlaybackProbe {
 }
 #endif
 
-struct PlaybackAlternative: Identifiable, Hashable {
-    let id: String
-    let title: String
-    let url: URL
-    let voice: String?
-    let quality: String?
-    let subtitles: [ExternalSubtitle]
-}
-
-struct PlayerLaunchItem: Identifiable {
-    let id = UUID()
-    let url: URL
-    let title: String
-    let subtitle: String?
-    let position: Double
-    let context: WatchContext?
-    var subtitles: [ExternalSubtitle] = []
-    var alternatives: [PlaybackAlternative] = []
-    var currentVoice: String? = nil
-    var currentQuality: String? = nil
-    var headers: [String: String] = [:]
-    var stop: (() -> Void)? = nil
-}
-
-/// YouTube-inspired dual-engine native player powered by KSPlayer (`KSAVPlayer` + `KSMEPlayer`).
-/// Automatically picks Apple AVPlayer for native HLS/MP4 streams (with FFmpeg fallback)
-/// and FFmpeg + VideoToolbox (`KSMEPlayer`) for MKV, AVI, WebM, MPEG-TS, and torrent streams.
+@MainActor
 struct YouTubePlayerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @AppStorage("auto_next_episode") private var autoNext = true
+    @AppStorage("auto_next_duration") private var autoNextDuration = 10
+    @AppStorage("ux-speed-mode-v1") private var speedMode = PlayerSpeedMode.quick
 
     let item: PlayerLaunchItem
     let session: URLSession
     let switchEpisode: (@escaping () -> Void) -> Void
     let reportProgress: (Double, Double) -> Void
+    let reportVariantProgress: ((Double, Double, PlaybackVariantPreference?) -> Void)?
 
-    @StateObject private var coordinator = KSVideoPlayer.Coordinator()
-    @State private var activeURL: URL
-    @State private var options: KSOptions
-    @State private var currentVoice: String?
-    @State private var currentQuality: String?
-    @State private var activeSubtitles: [ExternalSubtitle]
-
+    @StateObject private var playback: PlayerPlaybackSession
+    @ObservedObject private var liveAlternatives: PlaybackAlternatives
+    @StateObject private var rotation = PlayerOrientation()
     @State private var controlsVisible = true
-    @State private var isLocked = false
+    @State private var screenLocked = false
+    @State private var sheet: Panel?
+    @State private var showFineSpeed = false
+    @State private var scrubTime: Double?
     @State private var hideTask: Task<Void, Never>?
-    @State private var seekIndicator: SeekDirection?
-    @State private var isScrubbing = false
-    @State private var scrubTime: Double = 0
-    @State private var currentTime: Double = 0
-    @State private var totalTime: Double = 0
-    @State private var isBuffering = true
-    @State private var playbackFailed = false
-    @State private var failureMessage: String?
-    @State private var lastSaved = Date.distantPast
-    @State private var initialSeekApplied = false
+    @State private var feedbackTask: Task<Void, Never>?
+    @State private var seekFeedback: Int?
+    @State private var externalSubtitleText: String?
+    @State private var reachedEnd = false
+    @State private var nextCountdown: Int?
+    @State private var nextTask: Task<Void, Never>?
+    @State private var switchingEpisode = false
 
-    @State private var selectedExternalSub: ExternalSubtitle?
-    @State private var externalSubText: String?
-    @State private var showSettingsSheet = false
-    @State private var showEpisodesSheet = false
-
-    private enum SeekDirection {
-        case backward, forward
+    private enum Panel: String, Identifiable {
+        case settings, sources, quality, subtitles, episodes
+        var id: Self { self }
     }
 
     init(item: PlayerLaunchItem,
          session: URLSession,
          switchEpisode: @escaping (@escaping () -> Void) -> Void,
+         reportVariantProgress: ((Double, Double, PlaybackVariantPreference?) -> Void)? = nil,
          reportProgress: @escaping (Double, Double) -> Void) {
         self.item = item
         self.session = session
         self.switchEpisode = switchEpisode
+        self.reportVariantProgress = reportVariantProgress
         self.reportProgress = reportProgress
-        _activeURL = State(initialValue: item.url)
-        _options = State(initialValue: Self.makeOptions(for: item.url, startTime: item.position, headers: item.headers))
-        _currentVoice = State(initialValue: item.currentVoice)
-        _currentQuality = State(initialValue: item.currentQuality ?? item.context?.declaredQuality)
-        _activeSubtitles = State(initialValue: item.subtitles)
-    }
-
-    private static func makeOptions(for url: URL, startTime: Double, headers: [String: String] = [:]) -> KSOptions {
-        let opts = KSOptions()
-        opts.hardwareDecode = true
-        opts.isSecondOpen = true
-        opts.isAccurateSeek = true
-        opts.isSeekedAutoPlay = true
-        opts.startPlayTime = startTime > 1 ? startTime : 0
-
-        let effectiveHeaders = headers.isEmpty ? NetworkManager.playbackHeaders(for: url) : headers
-        opts.userAgent = effectiveHeaders["User-Agent"] ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
-        if let ref = effectiveHeaders["Referer"] {
-            opts.referer = ref
-        }
-        opts.avOptions["AVURLAssetHTTPHeaderFieldsKey"] = effectiveHeaders
-        let headerBlock = effectiveHeaders.map { "\($0.key): \($0.value)" }.joined(separator: "\r\n")
-        if !headerBlock.isEmpty {
-            opts.formatContextOptions["headers"] = headerBlock + "\r\n"
-        }
-        opts.formatContextOptions["user_agent"] = opts.userAgent
-        opts.formatContextOptions["reconnect"] = 1
-        opts.formatContextOptions["reconnect_streamed"] = 1
-        opts.formatContextOptions["reconnect_delay_max"] = 5
-        opts.formatContextOptions["rw_timeout"] = 15_000_000
-
-        let ext = url.pathExtension.lowercased()
-        let isLocalhost = url.host == "127.0.0.1" || url.host == "localhost"
-        let isLocalTorrent = isLocalhost && ext != "m3u8"
-        let isLocalFileHLS = url.isFileURL && ext == "m3u8"
-        let nativeAppleContainers: Set<String> = ["m3u8", "mp4", "m4v", "mov"]
-        if !isLocalTorrent && !isLocalFileHLS && nativeAppleContainers.contains(ext) {
-            KSOptions.firstPlayerType = KSAVPlayer.self
-            KSOptions.secondPlayerType = KSMEPlayer.self
-            DebugDiagnosticsStore.log("Плеер", "engine=KSAVPlayer+KSMEPlayer urlHost=\(url.host ?? "file") ext=\(ext)")
-        } else {
-            KSOptions.firstPlayerType = KSMEPlayer.self
-            KSOptions.secondPlayerType = KSAVPlayer.self
-            DebugDiagnosticsStore.log("Плеер", "engine=KSMEPlayer(FFmpeg) urlHost=\(url.host ?? "file") ext=\(ext)")
-        }
-        return opts
+        _playback = StateObject(wrappedValue: PlayerPlaybackSession(item: item))
+        _liveAlternatives = ObservedObject(wrappedValue: item.context?.liveAlternatives ?? PlaybackAlternatives())
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            KSVideoPlayer(coordinator: coordinator, url: activeURL, options: options)
-                .ignoresSafeArea()
-
-            // Double-tap left/right & single-tap gesture layer
-            GeometryReader { geo in
-                HStack(spacing: 0) {
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            guard !isLocked else { return }
-                            skip(by: -10, direction: .backward)
-                        }
-                        .onTapGesture(count: 1) {
-                            toggleControls()
-                        }
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            guard !isLocked else { return }
-                            skip(by: 10, direction: .forward)
-                        }
-                        .onTapGesture(count: 1) {
-                            toggleControls()
-                        }
-                }
-                .frame(width: geo.size.width, height: geo.size.height)
-            }
-            .ignoresSafeArea()
-
-            // External subtitle overlay
-            if let text = externalSubText, !playbackFailed {
-                VStack {
-                    Spacer()
-                    Text(verbatim: text)
-                        .font(.body.weight(.semibold))
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 8))
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, controlsVisible && !isLocked ? 92 : 34)
-                }
-                .allowsHitTesting(false)
-            }
-
-            // Double-tap seek feedback
-            if let seekIndicator {
-                HStack {
-                    if seekIndicator == .forward { Spacer() }
-                    VStack(spacing: 6) {
-                        Image(systemName: seekIndicator == .backward ? "gobackward.10" : "goforward.10")
-                            .font(.system(size: 30, weight: .semibold))
-                        Text(seekIndicator == .backward ? "-10 сек" : "+10 сек")
-                            .font(.caption.bold())
+        GeometryReader { geometry in
+            let turns = rotation.quarterTurns
+            let swapsAxes = abs(turns) % 2 == 1
+            let layout = swapsAxes
+                ? CGSize(width: geometry.size.height, height: geometry.size.width)
+                : geometry.size
+            ZStack {
+                stage(size: layout, landscape: rotation.direction.isLandscape)
+                    .accessibilityHidden(showFineSpeed)
+                if showFineSpeed {
+                    PlayerSpeedCard(playback: playback, preferred: $speedMode, landscape: rotation.direction.isLandscape) {
+                        setSpeedCard(false)
                     }
-                    .foregroundStyle(.white)
-                    .padding(18)
-                    .background(.black.opacity(0.6), in: Circle())
-                    .padding(.horizontal, 42)
-                    if seekIndicator == .backward { Spacer() }
                 }
-                .allowsHitTesting(false)
-                .transition(.opacity)
             }
-
-            // Buffering indicator when controls are hidden
-            if isBuffering && !controlsVisible && !playbackFailed {
-                ProgressView()
-                    .scaleEffect(1.25)
-                    .tint(.white)
-                    .padding(16)
-                    .background(.black.opacity(0.5), in: Circle())
-                    .allowsHitTesting(false)
-            }
-
-            // Lock badge when locked
-            if isLocked {
-                VStack {
-                    HStack {
-                        Spacer()
-                        if controlsVisible {
-                            Button {
-                                isLocked = false
-                                scheduleAutoHide()
-                            } label: {
-                                Label("Разблокировать", systemImage: "lock.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(.black.opacity(0.75), in: Capsule())
-                            }
-                            .padding(.top, 16)
-                            .padding(.trailing, 20)
-                        }
-                    }
-                    Spacer()
-                }
-            } else if controlsVisible && !playbackFailed {
-                controlsOverlay
-                    .transition(.opacity)
-            }
-
-            if playbackFailed {
-                errorOverlay
-            }
+            .frame(width: layout.width, height: layout.height)
+            .rotationEffect(.degrees(Double(turns) * 90))
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .preferredColorScheme(.dark)
+        .background(.black.ignoresSafeArea())
+        .background(PlayerSceneProbe { rotation.attach(to: $0) }.allowsHitTesting(false))
         .statusBarHidden(true)
+        .persistentSystemOverlays(rotation.direction.isLandscape ? .hidden : .visible)
         .onAppear {
-            configureCoordinatorCallbacks()
-            scheduleAutoHide()
+            rotation.start()
+            playback.onProgress = { [weak playback] time, duration in
+                if let reportVariantProgress { reportVariantProgress(time, duration, playback?.variant.preference) }
+                else { reportProgress(time, duration) }
+            }
+            playback.onEnded = {
+                reachedEnd = true
+                showControls()
+                startCountdown()
+            }
+            playback.start()
         }
         .onDisappear {
             hideTask?.cancel()
-            captureProgress()
-            coordinator.resetPlayer()
-            item.stop?()
+            feedbackTask?.cancel()
+            nextTask?.cancel()
+            rotation.stop()
+            playback.close()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { captureProgress() }
-            if phase == .background, let stop = item.stop {
-                stop()
+            guard phase != .active else { return }
+            playback.captureProgress()
+            if phase == .background {
+                cancelCountdown()
+                playback.cancelSwitch()
+                if playback.requiresForeground && !playback.isUsingOrStartingPiP { dismiss() }
+            }
+        }
+        .onChange(of: playback.isPlaying) { _, playing in
+            if playing { scheduleHide() }
+            else if !screenLocked { showControls() }
+        }
+        .onChange(of: playback.isSwitching) { _, switching in
+            if switching { cancelCountdown(); showControls() }
+            else { scheduleHide() }
+        }
+        .onChange(of: autoNext) { _, enabled in
+            if enabled { startCountdown() } else { cancelCountdown() }
+        }
+        .onChange(of: sheet) { _, value in
+            if value == nil { scheduleHide(); startCountdown() }
+            else { hideTask?.cancel(); suspendCountdown() }
+        }
+        .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
+        .sheet(item: $sheet) { panel in panelView(panel) }
+        .alert("Не удалось открыть выбранный поток", isPresented: Binding(
+            get: { playback.failure == .selection },
+            set: { if !$0 { playback.continueCurrent() } }
+        )) {
+            Button("Вернуться к прежнему", role: .cancel) { playback.continueCurrent() }
+        } message: {
+            Text("Исходный поток остался доступен.")
+        }
+    }
+
+    private func stage(size: CGSize, landscape: Bool) -> some View {
+        // Keep this one surface in the same structural position for native
+        // rotation and the system-lock fallback. The decoder does not reload.
+        let videoHeight = landscape ? size.height : min(size.height, max(220, size.width * 9 / 16))
+        return VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            videoStage(landscape: landscape, width: size.width)
+                .frame(width: size.width, height: videoHeight)
+            portraitCaption
+                .frame(height: landscape ? 0 : min(115, max(0, size.height - videoHeight)), alignment: .topLeading)
+                .clipped()
+                .opacity(landscape ? 0 : 1)
+                .accessibilityHidden(landscape)
+            Spacer(minLength: 0)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+
+    private var portraitCaption: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(item.title).font(.title3.weight(.bold)).lineLimit(2)
+            if let line = [item.subtitle, playback.variant.voice].compactMap({ $0 }).first {
+                Text(line).font(.subheadline).foregroundStyle(.white.opacity(0.68)).lineLimit(1)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.top, 22)
+    }
+
+    private func videoStage(landscape: Bool, width: CGFloat) -> some View {
+        ZStack {
+            PlayerVideoSurface(video: playback.videoView)
+                .accessibilityHidden(true)
+            gestureSurface(width: width)
+            PlayerSubtitleOverlay(model: playback.subtitleModel, external: externalSubtitleText,
+                                  padding: controlsVisible && !screenLocked ? 92 : 18)
+                .allowsHitTesting(false)
+            if let seekFeedback {
+                HStack {
+                    if seekFeedback > 0 { Spacer() }
+                    Label(playerSeekLabel(seekFeedback), systemImage: seekFeedback < 0 ? "gobackward.10" : "goforward.10")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .padding(10)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .padding(.horizontal, landscape ? 88 : 22)
+                    if seekFeedback < 0 { Spacer() }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transition(.opacity)
+            }
+            if playback.failure == .playback {
+                failureView
+            } else if controlsVisible {
+                if screenLocked {
+                    unlockControl
+                } else {
+                    controls(landscape: landscape, width: width)
+                        .transition(.opacity)
+                }
+            } else if playback.isBuffering {
+                ProgressView().tint(.white).allowsHitTesting(false)
+                    .accessibilityLabel("Буферизация")
+            }
+            if let nextCountdown {
+                nextPrompt(nextCountdown)
+            }
+            if playback.isSwitching {
+                switchingPrompt
+            }
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+        .clipped()
+    }
+
+    private func gestureSurface(width: CGFloat) -> some View {
+        Rectangle().fill(.clear).contentShape(Rectangle())
+            .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
+                switch tap {
+                case .first(let value):
+                    if !screenLocked { skip(value.location.x < width / 2 ? -10 : 10) }
+                case .second(let value):
+                    let step = value.location.x < width / 2 ? -10 : 10
+                    if !screenLocked, let seekFeedback, (seekFeedback > 0) == (step > 0) { skip(step) }
+                    else { toggleControls() }
+                }
+            })
+            .simultaneousGesture(DragGesture(minimumDistance: 26).onChanged { _ in
+                hideTask?.cancel()
+            }.onEnded { value in
+                if !screenLocked, abs(value.translation.height) > 42,
+                   abs(value.translation.height) > 1.45 * abs(value.translation.width) {
+                    rotation.setLandscape(value.translation.height < 0)
+                }
+                scheduleHide()
+            })
+            .simultaneousGesture(MagnifyGesture().onChanged { _ in
+                hideTask?.cancel()
+            }.onEnded { value in
+                guard !screenLocked else { return }
+                if value.magnification > 1.10 { playback.setFill(true) }
+                else if value.magnification < 0.90 { playback.setFill(false) }
+                scheduleHide()
+            })
+            .accessibilityHidden(true)
+    }
+
+    private func controls(landscape: Bool, width: CGFloat) -> some View {
+        let gutter: CGFloat = landscape ? 18 : 8
+        return ZStack {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 90)
+                Spacer(minLength: 0)
+                LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 99)
+            }
+            .allowsHitTesting(false)
+
+            transport
+                .offset(y: landscape ? 0 : -1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+
+            speedCapsule(landscape: landscape)
+                .padding(.leading, gutter + (landscape ? 8 : 1))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: landscape ? .leading : .topLeading)
+                .padding(.top, landscape ? 0 : 46)
+
+            VStack(spacing: 0) {
+                topBar(width: width, landscape: landscape)
+                Spacer(minLength: 0)
+                bottomBar(landscape: landscape)
+            }
+            .padding(.horizontal, gutter)
+        }
+    }
+
+    private func topBar(width: CGFloat, landscape: Bool) -> some View {
+        HStack(alignment: .top, spacing: landscape ? 7 : 0) {
+            icon("chevron.down", label: "Закрыть плеер") {
+                cancelCountdown()
+                playback.captureProgress()
                 dismiss()
             }
-        }
-        .task(id: selectedExternalSub) {
-            externalSubText = nil
-            guard let selected = selectedExternalSub, let url = httpsURL(selected.url) else { return }
-            do {
-                let data = try await boundedHTTPSData(session: session, url: url, limit: 1024 * 1024)
-                let timeline = try ExternalSubtitleTimeline(data: data)
-                while !Task.isCancelled, selectedExternalSub == selected {
-                    let t = coordinator.playerLayer?.player.currentPlaybackTime ?? currentTime
-                    let sample = timeline.text(at: t)
-                    if externalSubText != sample { externalSubText = sample }
-                    try await Task.sleep(for: .milliseconds(160))
-                }
-            } catch {}
-        }
-        .sheet(isPresented: $showSettingsSheet) {
-            settingsSheet
-        }
-        .sheet(isPresented: $showEpisodesSheet) {
-            episodesSheet
-        }
-    }
-
-    // MARK: - Controls Overlay
-
-    private var controlsOverlay: some View {
-        VStack(spacing: 0) {
-            // Top bar
-            HStack(spacing: 12) {
-                Button {
-                    captureProgress()
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 17, weight: .semibold))
-                        .frame(width: 40, height: 40)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    let sub = [item.subtitle, currentVoice, currentQuality].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                    if !sub.isEmpty {
-                        Text(sub)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.8))
-                            .lineLimit(1)
-                    }
-                }
-
-                Spacer()
-
-                Button {
-                    isLocked = true
-                    controlsVisible = true
-                    scheduleAutoHide()
-                } label: {
-                    Image(systemName: "lock.open")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 38, height: 38)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-
-                Button {
-                    coordinator.isScaleAspectFill.toggle()
-                    scheduleAutoHide()
-                } label: {
-                    Image(systemName: coordinator.isScaleAspectFill ? "rectangle.arrowtriangle.2.inward" : "rectangle.arrowtriangle.2.outward")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 38, height: 38)
-                        .background(.black.opacity(0.45), in: Circle())
-                }
-
-                if let choices = item.context?.episodeChoices, choices.count > 1 {
-                    Button {
-                        showEpisodesSheet = true
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 16, weight: .medium))
-                            .frame(width: 38, height: 38)
-                            .background(.black.opacity(0.45), in: Circle())
-                    }
-                }
-
-                Button {
-                    showSettingsSheet = true
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 38, height: 38)
-                        .background(.black.opacity(0.45), in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title).font(.subheadline.weight(.bold)).lineLimit(1)
+                if let label = item.subtitle ?? playback.variant.voice {
+                    Text(label).font(.caption2).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
                 }
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
-            .padding(.bottom, 24)
-            .background(
-                LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .top, endPoint: .bottom)
-                    .allowsHitTesting(false)
-            )
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .layoutPriority(1)
 
-            Spacer()
-
-            // Center transport bar
-            HStack(spacing: 34) {
-                if let prev = item.context?.previousEpisode {
-                    Button {
-                        switchToEpisode(prev)
-                    } label: {
-                        Image(systemName: "backward.end.fill")
-                            .font(.system(size: 24))
-                            .frame(width: 48, height: 48)
-                    }
+            if hasNextEpisode && (landscape || width >= 390) {
+                icon(autoNext ? "play.rectangle.fill" : "play.rectangle",
+                     label: autoNext ? "Выключить автопереход" : "Включить автопереход") { autoNext.toggle() }
+            }
+            if landscape || width >= 350 {
+                icon("captions.bubble", label: "Субтитры") { sheet = .subtitles }
+            }
+            if let quality = playback.variant.quality, landscape || width >= 375 {
+                Button { sheet = .quality } label: {
+                    Text(quality.split(separator: " ").first.map { String($0) } ?? quality)
+                        .font(.caption.weight(.bold)).lineLimit(1).frame(minWidth: 44, minHeight: 44)
                 }
-
-                Button {
-                    skip(by: -10, direction: .backward)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 26))
-                        .frame(width: 48, height: 48)
-                }
-
-                Button {
-                    if coordinator.state.isPlaying {
-                        coordinator.playerLayer?.pause()
-                    } else {
-                        coordinator.playerLayer?.play()
-                    }
-                    scheduleAutoHide()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(.black.opacity(0.55))
-                            .frame(width: 68, height: 68)
-                        if isBuffering {
-                            ProgressView()
-                                .tint(.white)
-                                .scaleEffect(1.2)
-                        } else {
-                            Image(systemName: coordinator.state.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 30))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                }
-
-                Button {
-                    skip(by: 10, direction: .forward)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 26))
-                        .frame(width: 48, height: 48)
-                }
-
-                if let next = item.context?.nextEpisode {
-                    Button {
-                        switchToEpisode(next)
-                    } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 24))
-                            .frame(width: 48, height: 48)
-                    }
+                .accessibilityLabel("Качество: \(quality)")
+            }
+            if playback.canUsePiP {
+                icon(playback.isPiPActive ? "pip.exit" : "pip.enter", label: "Картинка в картинке") {
+                    playback.togglePiP()
+                    scheduleHide()
                 }
             }
-            .foregroundStyle(.white)
-
-            Spacer()
-
-            // Bottom scrubber & quick actions
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    Text(formatDuration(isScrubbing ? scrubTime : currentTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white)
-
-                    Slider(
-                        value: Binding(
-                            get: { isScrubbing ? scrubTime : currentTime },
-                            set: { newVal in
-                                isScrubbing = true
-                                scrubTime = newVal
-                                scheduleAutoHide()
-                            }
-                        ),
-                        in: 0...max(totalTime, 1),
-                        onEditingChanged: { editing in
-                            if !editing {
-                                isScrubbing = false
-                                currentTime = scrubTime
-                                coordinator.seek(time: scrubTime)
-                            }
-                        }
-                    )
-                    .tint(.red)
-
-                    Text(formatDuration(totalTime))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.8))
+            VStack(spacing: 0) {
+                icon("gearshape", label: "Параметры плеера", size: 18) { sheet = .settings }
+                Button { setSpeedCard(true) } label: {
+                    Text(speedText(playback.speed))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-
-                HStack(spacing: 16) {
-                    Menu {
-                        let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-                        ForEach(rates, id: \.self) { rate in
-                            Button {
-                                coordinator.playbackRate = rate
-                            } label: {
-                                HStack {
-                                    Text(String(format: "%.2gx", rate))
-                                    if abs(coordinator.playbackRate - rate) < 0.01 {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label(String(format: "%.2gx", coordinator.playbackRate), systemImage: "speedometer")
-                            .font(.caption.weight(.semibold))
-                    }
-
-                    if !qualityOptions.isEmpty {
-                        Button {
-                            showSettingsSheet = true
-                        } label: {
-                            Label(currentQuality ?? "Качество", systemImage: "slider.horizontal.3")
-                                .font(.caption.weight(.semibold))
-                        }
-                    }
-
-                    if !activeSubtitles.isEmpty || !(coordinator.playerLayer?.player.tracks(mediaType: .subtitle).isEmpty ?? true) {
-                        Button {
-                            showSettingsSheet = true
-                        } label: {
-                            Label("Субтитры", systemImage: "captions.bubble")
-                                .font(.caption.weight(.semibold))
-                        }
-                    }
-
-                    Spacer()
-                }
-                .foregroundStyle(.white.opacity(0.92))
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 20)
-            .padding(.bottom, 16)
-            .background(
-                LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
-                    .allowsHitTesting(false)
-            )
-        }
-    }
-
-    private var errorOverlay: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 38))
-                .foregroundStyle(.orange)
-            Text("Не удалось открыть поток")
-                .font(.headline)
-                .foregroundStyle(.white)
-            if let failureMessage, !failureMessage.isEmpty {
-                Text(failureMessage)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-            }
-            HStack(spacing: 12) {
-                Button("Повторить") {
-                    playbackFailed = false
-                    failureMessage = nil
-                    isBuffering = true
-                    options = Self.makeOptions(for: activeURL, startTime: currentTime)
-                    coordinator.playerLayer?.set(url: activeURL, options: options)
-                }
-                .buttonStyle(.borderedProminent)
-                Button("Закрыть") { dismiss() }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-            }
-        }
-        .padding(24)
-        .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 16))
-        .padding(.horizontal, 24)
-    }
-
-    // MARK: - Settings Sheet (Quality, Voice, Audio Tracks, Subtitles)
-
-    private var qualityOptions: [PlaybackAlternative] {
-        let sameVoice = item.alternatives.filter {
-            currentVoice == nil || $0.voice == nil || $0.voice == currentVoice
-        }
-        var seen = Set<String>()
-        return sameVoice.filter {
-            let key = ($0.quality ?? $0.title) + "|" + $0.url.absoluteString
-            return seen.insert(key).inserted
-        }
-    }
-
-    private var voiceOptions: [PlaybackAlternative] {
-        var seen = Set<String>()
-        return item.alternatives.filter { alt in
-            let v = alt.voice ?? alt.title
-            return seen.insert(v).inserted
-        }
-    }
-
-    private var episodesSheet: some View {
-        let choices = item.context?.episodeChoices ?? []
-        return NavigationStack {
-            List(choices) { choice in
-                Button {
-                    showEpisodesSheet = false
-                    if !choice.isCurrent {
-                        switchToEpisode(choice.select)
-                    }
-                } label: {
-                    HStack {
-                        Text(choice.label).foregroundStyle(.primary)
-                        Spacer()
-                        if choice.isCurrent {
-                            Image(systemName: "checkmark").foregroundStyle(.blue)
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Серии")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Готово") { showEpisodesSheet = false }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private var settingsSheet: some View {
-        NavigationStack {
-            List {
-                qualitySection
-                voiceSection
-                audioTracksSection
-                subtitlesSection
-                playbackRateSection
-            }
-            .navigationTitle("Параметры плеера")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Готово") { showSettingsSheet = false }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    @ViewBuilder private var qualitySection: some View {
-        if qualityOptions.count > 1 {
-            Section("Качество") {
-                ForEach(qualityOptions) { alt in
-                    Button {
-                        switchAlternative(alt)
-                        showSettingsSheet = false
-                    } label: {
-                        HStack {
-                            Text(alt.quality ?? alt.title).foregroundStyle(.primary)
-                            Spacer()
-                            if alt.url == activeURL {
-                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                            }
-                        }
-                    }
-                }
+                .accessibilityLabel("Точная скорость: \(speedText(playback.speed))")
+                .accessibilityIdentifier("ux-speed-open")
             }
         }
     }
 
-    @ViewBuilder private var voiceSection: some View {
-        if voiceOptions.count > 1 {
-            Section("Озвучка") {
-                ForEach(voiceOptions) { alt in
-                    Button {
-                        switchAlternative(alt)
-                        showSettingsSheet = false
-                    } label: {
-                        HStack {
-                            Text(alt.voice ?? alt.title).foregroundStyle(.primary)
-                            Spacer()
-                            if (alt.voice ?? alt.title) == currentVoice {
-                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var audioTracksSection: some View {
-        if let audioTracks = coordinator.playerLayer?.player.tracks(mediaType: .audio), !audioTracks.isEmpty {
-            Section("Аудиодорожка") {
-                ForEach(0..<audioTracks.count, id: \.self) { index in
-                    let track = audioTracks[index]
-                    Button {
-                        coordinator.playerLayer?.player.select(track: track)
-                        showSettingsSheet = false
-                    } label: {
-                        HStack {
-                            Text(track.name.isEmpty ? "Дорожка \(track.trackID)" : track.name).foregroundStyle(.primary)
-                            Spacer()
-                            if track.isEnabled {
-                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var subtitlesSection: some View {
-        let embedded = coordinator.subtitleModel.subtitleInfos
-        return Section("Субтитры") {
+    private var transport: some View {
+        HStack(spacing: 24) {
+            icon("gobackward.10", label: "Назад 10 секунд", size: 21) { skip(-10) }
+                .disabled(!playback.canSeek)
             Button {
-                selectedExternalSub = nil
-                coordinator.subtitleModel.selectedSubtitleInfo = nil
-                showSettingsSheet = false
+                cancelCountdown()
+                reachedEnd = false
+                playback.togglePlayback()
+                scheduleHide()
             } label: {
-                HStack {
-                    Text("Выкл").foregroundStyle(.primary)
-                    Spacer()
-                    if selectedExternalSub == nil && coordinator.subtitleModel.selectedSubtitleInfo == nil {
-                        Image(systemName: "checkmark").foregroundStyle(.blue)
+                ZStack {
+                    if playback.isBuffering {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 25, weight: .semibold))
+                    }
+                }
+                .frame(width: 56, height: 48)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
+            icon("goforward.10", label: "Вперёд 10 секунд", size: 21) { skip(10) }
+                .disabled(!playback.canSeek)
+        }
+    }
+
+    private func speedCapsule(landscape: Bool) -> some View {
+        let height: CGFloat = landscape ? 44 : 28
+        return VStack(spacing: 0) {
+            speedStep("plus", label: "Ускорить на 0,25", amount: 25, height: height)
+            Button {
+                playback.setSpeed(100)
+                scheduleHide()
+            } label: {
+                Text(speedText(playback.speed)).font(.caption2.weight(.bold).monospacedDigit())
+                    .frame(width: 44, height: height).contentShape(Rectangle())
+            }
+            .accessibilityLabel("Сбросить скорость: \(speedText(playback.speed))")
+            .accessibilityIdentifier("ux-speed-rail-value")
+            speedStep("minus", label: "Замедлить на 0,25", amount: -25, height: height)
+        }
+        .background(.black.opacity(0.57), in: Capsule())
+    }
+
+    private func speedStep(_ name: String, label: String, amount: Int, height: CGFloat) -> some View {
+        Button {
+            playback.setSpeed(PlayerUXRules.speed(playback.speed, adding: amount))
+            scheduleHide()
+        } label: {
+            Image(systemName: name).font(.system(size: 13, weight: .semibold))
+                .frame(width: 44, height: height).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(amount > 0 ? "ux-speed-rail-plus" : "ux-speed-rail-minus")
+        .disabled(PlayerUXRules.speed(playback.speed, adding: amount) == playback.speed)
+    }
+
+    private func bottomBar(landscape: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("\(playerClock(scrubTime ?? playback.times.current)) / \(playerClock(playback.times.duration))")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .accessibilityHidden(true)
+                Spacer()
+                icon(rotation.direction.isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                     label: orientationLabel, size: 14) { toggleOrientation() }
+                    .accessibilityIdentifier("ux-player-rotate")
+            }
+            .padding(.leading, 5)
+            .frame(height: landscape ? 40 : 34)
+            PlayerScrubber(times: playback.times, time: scrubTime ?? playback.times.current,
+                           canSeek: playback.canSeek && !playback.isSwitching, scrubbing: scrubTime != nil,
+                           hitHeight: landscape ? 44 : 34,
+                           change: { time in scrubTime = time; suspendCountdown(); hideTask?.cancel() },
+                           finish: { time in
+                               reachedEnd = false
+                               scrubTime = nil
+                               playback.seek(to: time)
+                               scheduleHide()
+                           })
+            .padding(.horizontal, 5)
+            HStack(spacing: 0) {
+                if canPickSource {
+                    Button { sheet = .sources } label: {
+                        HStack(spacing: 4) {
+                            Text(sourceLine).lineLimit(1)
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .medium))
+                        }
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Источник: \(sourceLine)")
+                } else {
+                    Text(sourceLine).lineLimit(1).padding(.leading, 6)
+                }
+                Spacer(minLength: 5)
+                if !episodes.isEmpty {
+                    Button { sheet = .episodes } label: {
+                        Label("Серии", systemImage: "list.bullet")
+                            .labelStyle(.titleAndIcon).lineLimit(1)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                 }
             }
+            .foregroundStyle(.white.opacity(0.92))
+            .font(.caption2.weight(.medium))
+            .frame(height: landscape ? 36 : 31)
+        }
+    }
 
-            ForEach(activeSubtitles, id: \.self) { sub in
+    private var failureView: some View {
+        VStack(spacing: 7) {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+            Text("Не удалось открыть поток").font(.subheadline.weight(.semibold))
+            HStack(spacing: 14) {
+                Button("Повторить") { playback.retry() }
+                Button("Закрыть") { dismiss() }
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+        }
+        .padding(14)
+        .background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var switchingPrompt: some View {
+        VStack {
+            HStack(spacing: 8) {
+                ProgressView().tint(.white)
+                Text("Открываем источник…").font(.caption.weight(.medium))
+                Button("Отмена") { playback.cancelSwitch() }.font(.caption.weight(.semibold))
+                    .frame(minHeight: 44)
+            }
+            .padding(.horizontal, 10)
+            .background(.black.opacity(0.84), in: Capsule())
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.top, 46)
+    }
+
+    private var unlockControl: some View {
+        VStack {
+            HStack {
+                Spacer()
                 Button {
-                    coordinator.subtitleModel.selectedSubtitleInfo = nil
-                    selectedExternalSub = sub
-                    showSettingsSheet = false
+                    screenLocked = false
+                    scheduleHide()
                 } label: {
-                    HStack {
-                        Text(sub.label).foregroundStyle(.primary)
-                        Spacer()
-                        if selectedExternalSub == sub {
-                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                    Label("Разблокировать", systemImage: "lock.fill")
+                        .font(.caption.weight(.semibold)).padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(.black.opacity(0.74), in: Capsule())
+                }
+            }
+            Spacer()
+        }
+        .padding(10)
+    }
+
+    private func nextPrompt(_ seconds: Int) -> some View {
+        VStack(spacing: 5) {
+            Text("Следующая серия через \(seconds) с").font(.subheadline.weight(.semibold))
+            HStack {
+                Button("Отмена") { cancelCountdown() }
+                Button("Смотреть") { stepEpisode(next: true) }
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+        }
+        .padding(12)
+        .background(.black.opacity(0.9), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func icon(_ name: String, label: String, size: CGFloat = 16, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: size, weight: .medium))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+    }
+
+    private var episodes: [PlayerEpisodeChoice] { item.context?.episodeChoices ?? [] }
+    private var hasNextEpisode: Bool { item.context?.nextEpisodeWithVariant != nil || item.context?.nextEpisode != nil }
+    private var hasPreviousEpisode: Bool { item.context?.previousEpisodeWithVariant != nil || item.context?.previousEpisode != nil }
+    private var orientationLabel: String { rotation.direction.isLandscape ? "Вернуть портретный режим" : "Развернуть видео" }
+    private var variants: [PlaybackAlternative] {
+        guard !item.isOffline else { return [playback.variant] }
+        let options = liveAlternatives.links.isEmpty ? item.alternatives : liveAlternatives.playerOptions
+        return [playback.variant] + options.filter { !$0.sameVariant(as: playback.variant) }
+    }
+    private var canPickSource: Bool { !item.isOffline && variants.count > 1 }
+    private var sourceLine: String {
+        [playback.variant.sourceName, playback.variant.voice, playback.variant.quality].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func panelView(_ panel: Panel) -> some View {
+        switch panel {
+        case .episodes:
+            PlayerEpisodesPanel(choices: episodes) { choice in
+                guard !choice.isCurrent else { sheet = nil; return }
+                if let select = choice.selectWithVariant {
+                    let preference = playback.variant.preference
+                    leaveForEpisode { select(preference) }
+                } else {
+                    leaveForEpisode(choice.select)
+                }
+            }
+        case .sources:
+            PlayerSourcesPanel(variants: variants, current: playback.variant, startWithCurrentSource: false) { choice in
+                sheet = nil
+                playback.beginSwitch(to: choice)
+            }
+        case .quality:
+            panelNavigation("Качество") {
+                let choices = variants.filter { $0.sourceName == playback.variant.sourceName && $0.voice == playback.variant.voice }
+                Section {
+                    ForEach(choices) { option in
+                        Button {
+                            sheet = nil
+                            playback.beginSwitch(to: option)
+                        } label: {
+                            playerSelectionRow(option.quality ?? "Качество не указано", selected: option.sameVariant(as: playback.variant))
+                        }
+                    }
+                } footer: {
+                    Text("Позиция сохраняется при переключении.")
+                }
+            }
+        case .subtitles:
+            panelNavigation("Субтитры") {
+                PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
+            }
+        case .settings:
+            panelNavigation("Параметры плеера") {
+                Section {
+                    if playback.isSwitching {
+                        Button("Отменить смену источника", role: .cancel) { playback.cancelSwitch(); sheet = nil }
+                    }
+                    Button(orientationLabel, systemImage: "rectangle.landscape.rotate") { sheet = nil; toggleOrientation() }
+                    Button(playback.isFilling ? "Вписать видео" : "Заполнить кадр", systemImage: "arrow.up.left.and.arrow.down.right") {
+                        playback.setFill(!playback.isFilling)
+                        sheet = nil
+                    }
+                    Button("Блокировка управления", systemImage: "lock") { sheet = nil; screenLocked = true; scheduleHide() }
+                    if canPickSource {
+                        NavigationLink {
+                            PlayerSourceRows(variants: variants, current: playback.variant, startWithCurrentSource: false) {
+                                sheet = nil
+                                playback.beginSwitch(to: $0)
+                            }
+                        } label: {
+                            Label("Источник", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
+                        NavigationLink {
+                            PlayerSourceRows(variants: variants, current: playback.variant, startWithCurrentSource: true) {
+                                sheet = nil
+                                playback.beginSwitch(to: $0)
+                            }
+                        } label: {
+                            Label("Озвучка", systemImage: "waveform")
+                        }
+                    }
+                    NavigationLink {
+                        List { PlayerSpeedPanel(playback: playback, preferred: $speedMode) }
+                            .navigationTitle("Скорость")
+                            .navigationBarTitleDisplayMode(.inline)
+                    } label: {
+                        Label("Скорость", systemImage: "speedometer")
+                    }
+                    if hasNextEpisode {
+                        Toggle("Автопереход к следующей серии", isOn: $autoNext)
+                        Button("Следующая серия") { stepEpisode(next: true) }
+                    }
+                    if hasPreviousEpisode {
+                        Button("Предыдущая серия") { stepEpisode(next: false) }
+                    }
+                }
+                if !playback.audioTracks.isEmpty {
+                    Section("Аудиодорожка") {
+                        ForEach(playback.audioTracks, id: \.trackID) { track in
+                            Button {
+                                playback.selectAudio(track)
+                                sheet = nil
+                            } label: {
+                                playerSelectionRow(track.name.isEmpty ? "Дорожка \(track.trackID)" : track.name,
+                                                   selected: playback.audioTrackID == track.trackID)
+                            }
                         }
                     }
                 }
-            }
-
-            ForEach(0..<embedded.count, id: \.self) { index in
-                let info = embedded[index]
-                Button {
-                    selectedExternalSub = nil
-                    coordinator.subtitleModel.selectedSubtitleInfo = info
-                    if let track = info as? MediaPlayerTrack {
-                        coordinator.playerLayer?.player.select(track: track)
-                    }
-                    showSettingsSheet = false
-                } label: {
-                    HStack {
-                        Text(info.name).foregroundStyle(.primary)
-                        Spacer()
-                        if coordinator.subtitleModel.selectedSubtitleInfo?.subtitleID == info.subtitleID {
-                            Image(systemName: "checkmark").foregroundStyle(.blue)
-                        }
-                    }
-                }
+                PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
             }
         }
     }
 
-    private var playbackRateSection: some View {
-        let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-        return Section("Скорость воспроизведения") {
-            ForEach(rates, id: \.self) { rate in
-                Button {
-                    coordinator.playbackRate = rate
-                    showSettingsSheet = false
-                } label: {
-                    HStack {
-                        Text(String(format: "%.2gx", rate)).foregroundStyle(.primary)
-                        Spacer()
-                        if abs(coordinator.playbackRate - rate) < 0.01 {
-                            Image(systemName: "checkmark").foregroundStyle(.blue)
-                        }
-                    }
-                }
-            }
+    private func panelNavigation<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            List(content: content)
+                .scrollContentBackground(.hidden)
+                .background(UXColor.background)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Готово") { sheet = nil } } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationCornerRadius(24)
+    }
+
+    private func toggleOrientation() {
+        rotation.setLandscape(!rotation.direction.isLandscape)
+        scheduleHide()
+    }
+
+    private func showControls() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = true }
+        scheduleHide()
+    }
+
+    private func toggleControls() {
+        if controlsVisible {
+            hideTask?.cancel()
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = false }
+        } else { showControls() }
+    }
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        guard controlsVisible, playback.isPlaying, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
+              !playback.isSwitching, nextCountdown == nil else { return }
+        hideTask = Task {
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, sheet == nil, !showFineSpeed, scrubTime == nil,
+                  playback.isPlaying, !playback.isSwitching, nextCountdown == nil else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = false }
         }
     }
 
-    // MARK: - Helpers
-
-    private func configureCoordinatorCallbacks() {
-        coordinator.onStateChanged = { layer, state in
-            DispatchQueue.main.async {
-                switch state {
-                case .preparing, .buffering:
-                    isBuffering = true
-                case .readyToPlay:
-                    isBuffering = false
-                    playbackFailed = false
-                    let engineName = String(describing: type(of: layer.player))
-                    DebugDiagnosticsStore.log("Плеер", "readyToPlay engine=\(engineName) host=\(activeURL.host ?? "file")")
-                    if !initialSeekApplied && item.position > 1 {
-                        initialSeekApplied = true
-                        coordinator.seek(time: item.position)
-                    }
-                    if let subDS = layer.player.subtitleDataSouce {
-                        coordinator.subtitleModel.addSubtitle(dataSouce: subDS)
-                    }
-                case .bufferFinished, .paused:
-                    isBuffering = false
-                case .playedToTheEnd:
-                    isBuffering = false
-                    captureProgress()
-                    if let next = item.context?.nextEpisode {
-                        switchToEpisode(next)
-                    }
-                case .error:
-                    isBuffering = false
-                    playbackFailed = true
-                    DebugDiagnosticsStore.log("Плеер", "state=.error urlHost=\(activeURL.host ?? "file")")
-                default:
-                    break
-                }
-            }
+    private func skip(_ amount: Int) {
+        guard playback.canSeek else { return }
+        cancelCountdown()
+        reachedEnd = false
+        playback.seek(to: playback.times.current + Double(amount))
+        let previous = seekFeedback ?? 0
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+            seekFeedback = (previous > 0) == (amount > 0) ? previous + amount : amount
         }
-
-        coordinator.onPlay = { current, total in
-            DispatchQueue.main.async {
-                if !isScrubbing { currentTime = current }
-                if total.isFinite && total > 0 { totalTime = total }
-                if Date().timeIntervalSince(lastSaved) >= 5 {
-                    captureProgress()
-                    lastSaved = .now
-                }
-            }
+        feedbackTask?.cancel()
+        feedbackTask = Task {
+            try? await Task.sleep(for: .milliseconds(760))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { seekFeedback = nil }
         }
+        scheduleHide()
+    }
 
-        coordinator.onFinish = { _, error in
-            DispatchQueue.main.async {
-                if let error {
-                    isBuffering = false
-                    playbackFailed = true
-                    failureMessage = error.localizedDescription
-                    DebugDiagnosticsStore.log("Плеер", "finishError host=\(activeURL.host ?? "file") err=\(error.localizedDescription)")
-                }
+    private func startCountdown() {
+        guard reachedEnd, autoNext, scenePhase == .active, sheet == nil, !showFineSpeed, scrubTime == nil, !playback.isSwitching,
+              canStepAutomatically, nextTask == nil, !switchingEpisode else { return }
+        let duration = min(60, max(1, autoNextDuration))
+        nextCountdown = duration
+        nextTask = Task {
+            for seconds in stride(from: duration, through: 1, by: -1) {
+                nextCountdown = seconds
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, scenePhase == .active, sheet == nil else { return }
             }
+            nextCountdown = nil
+            nextTask = nil
+            stepEpisode(next: true)
         }
     }
 
-    private func switchAlternative(_ alt: PlaybackAlternative) {
-        let resumeAt = currentTime
-        activeURL = alt.url
-        currentVoice = alt.voice ?? currentVoice
-        currentQuality = alt.quality ?? currentQuality
-        if !alt.subtitles.isEmpty { activeSubtitles = alt.subtitles }
-        options = Self.makeOptions(for: alt.url, startTime: resumeAt, headers: NetworkManager.playbackHeaders(for: alt.url, hint: alt.voice ?? alt.title))
-        initialSeekApplied = true
-        isBuffering = true
-        coordinator.playerLayer?.set(url: alt.url, options: options)
+    private var canStepAutomatically: Bool {
+        guard hasNextEpisode else { return false }
+        if item.context?.nextEpisodeWithVariant != nil { return playback.variant.preference != nil }
+        return !playback.hasSwitched
     }
 
-    private func switchToEpisode(_ action: @escaping () -> Void) {
-        captureProgress()
+    private func setSpeedCard(_ visible: Bool) {
+        showFineSpeed = visible
+        if visible { hideTask?.cancel(); suspendCountdown() }
+        else { scheduleHide(); startCountdown() }
+    }
+
+    private func suspendCountdown() {
+        nextTask?.cancel()
+        nextTask = nil
+        nextCountdown = nil
+    }
+
+    private func cancelCountdown() {
+        suspendCountdown()
+        reachedEnd = false
+    }
+
+    private func stepEpisode(next: Bool) {
+        let modern = next ? item.context?.nextEpisodeWithVariant : item.context?.previousEpisodeWithVariant
+        let legacy = next ? item.context?.nextEpisode : item.context?.previousEpisode
+        if let modern {
+            let preference = playback.variant.preference
+            leaveForEpisode { modern(preference) }
+        } else if let legacy { leaveForEpisode(legacy) }
+    }
+
+    private func leaveForEpisode(_ action: @escaping () -> Void) {
+        guard !switchingEpisode else { return }
+        switchingEpisode = true
+        cancelCountdown()
+        playback.captureProgress()
         switchEpisode(action)
         dismiss()
     }
 
-    private func skip(by seconds: Int, direction: SeekDirection) {
-        let target = max(0, min(totalTime > 0 ? totalTime : .greatestFiniteMagnitude, currentTime + Double(seconds)))
-        currentTime = target
-        coordinator.seek(time: target)
-        withAnimation(.easeOut(duration: 0.15)) { seekIndicator = direction }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-            withAnimation { seekIndicator = nil }
-        }
-        scheduleAutoHide()
-    }
-
-    private func toggleControls() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            controlsVisible.toggle()
-        }
-        if controlsVisible { scheduleAutoHide() }
-    }
-
-    private func scheduleAutoHide() {
-        hideTask?.cancel()
-        hideTask = Task {
-            try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, !isScrubbing, !showSettingsSheet else { return }
-            if coordinator.state.isPlaying || isLocked {
-                await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
-                }
+    private func showExternalSubtitle(_ subtitle: ExternalSubtitle?) async {
+        externalSubtitleText = nil
+        guard let subtitle, let url = httpsURL(subtitle.url) else { return }
+        do {
+            let data = try await boundedHTTPSData(session: session, url: url, limit: 1024 * 1024)
+            let timeline = try ExternalSubtitleTimeline(data: data)
+            while !Task.isCancelled, playback.externalSubtitle == subtitle {
+                externalSubtitleText = timeline.text(at: playback.times.current)
+                try await Task.sleep(for: .milliseconds(160))
             }
-        }
+        } catch {}
     }
+}
 
-    private func captureProgress() {
-        guard totalTime >= 15, currentTime >= 3 else { return }
-        reportProgress(currentTime, totalTime)
-    }
-
-    private func formatDuration(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
-        let total = Int(seconds)
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
-    }
+private func playerSeekLabel(_ seconds: Int) -> String {
+    "\(seconds > 0 ? "+" : "−")\(abs(seconds)) сек"
 }
