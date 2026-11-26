@@ -1,5 +1,6 @@
 import Foundation
 import LibXray
+import Network
 
 enum XrayRoutingMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case smart = "smart"
@@ -29,7 +30,66 @@ struct XrayNode: Identifiable, Codable, Hashable, Sendable {
     var security: String
     var host: String
     var port: String
-    var latencyMs: Int?
+    var tcpLatencyMs: Int?
+    var connectLatencyMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, rawLink, scheme, transport, security, host, port
+        case tcpLatencyMs, connectLatencyMs, latencyMs
+    }
+
+    init(
+        id: UUID,
+        name: String,
+        rawLink: String,
+        scheme: String,
+        transport: String,
+        security: String,
+        host: String,
+        port: String,
+        tcpLatencyMs: Int? = nil,
+        connectLatencyMs: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.rawLink = rawLink
+        self.scheme = scheme
+        self.transport = transport
+        self.security = security
+        self.host = host
+        self.port = port
+        self.tcpLatencyMs = tcpLatencyMs
+        self.connectLatencyMs = connectLatencyMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        rawLink = try c.decode(String.self, forKey: .rawLink)
+        scheme = try c.decode(String.self, forKey: .scheme)
+        transport = try c.decode(String.self, forKey: .transport)
+        security = try c.decode(String.self, forKey: .security)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(String.self, forKey: .port)
+        tcpLatencyMs = try c.decodeIfPresent(Int.self, forKey: .tcpLatencyMs)
+        connectLatencyMs = try c.decodeIfPresent(Int.self, forKey: .connectLatencyMs)
+            ?? c.decodeIfPresent(Int.self, forKey: .latencyMs)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(rawLink, forKey: .rawLink)
+        try c.encode(scheme, forKey: .scheme)
+        try c.encode(transport, forKey: .transport)
+        try c.encode(security, forKey: .security)
+        try c.encode(host, forKey: .host)
+        try c.encode(port, forKey: .port)
+        try c.encodeIfPresent(tcpLatencyMs, forKey: .tcpLatencyMs)
+        try c.encodeIfPresent(connectLatencyMs, forKey: .connectLatencyMs)
+    }
 
     var specSummary: String {
         [scheme.uppercased(), transport, security]
@@ -60,8 +120,9 @@ enum XrayServiceError: LocalizedError {
 }
 
 /// Manages in-process Xray-core (`LibXray`) lifecycle, subscription import, share-link parsing
-/// (including XHTTP/SplitHTTP, TCP, WS, gRPC, REALITY, TLS), latency checks, and local HTTP/SOCKS5
-/// loopback proxies so URLSession & StreamProxyServer can split-route per domain without NetworkExtension.
+/// (including XHTTP/SplitHTTP, TCP, WS, gRPC, REALITY, TLS), TCP + Connect latency checks,
+/// and local HTTP/SOCKS5 loopback proxies so URLSession & StreamProxyServer can split-route
+/// per domain without NetworkExtension.
 @MainActor
 final class XrayCoreService: ObservableObject {
     static let shared = XrayCoreService()
@@ -72,6 +133,7 @@ final class XrayCoreService: ObservableObject {
         static let selectedNodeID = "xray-selected-node-v1"
         static let keychainSubscriptionAccount = "xray-subscription-v1"
         static let keychainNodesAccount = "xray-nodes-v1"
+        static let nodesFileName = "xray-nodes-v1.json"
     }
 
     @Published var enabled: Bool {
@@ -117,19 +179,33 @@ final class XrayCoreService: ObservableObject {
         return nodes.first
     }
 
+    private static var nodesFileURL: URL {
+        let dir = StoragePaths.appSupportDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(StorageKeys.nodesFileName)
+    }
+
     private init() {
         let defaults = UserDefaults.standard
         self.enabled = defaults.bool(forKey: StorageKeys.enabled)
         self.routingMode = defaults.string(forKey: StorageKeys.routingMode)
             .flatMap(XrayRoutingMode.init(rawValue:)) ?? .smart
         self.subscriptionURL = AddonSettings.load(StorageKeys.keychainSubscriptionAccount).first ?? ""
-        if let encodedNodes = AddonSettings.load(StorageKeys.keychainNodesAccount).first,
-           let data = Data(base64Encoded: encodedNodes),
+
+        if let data = try? Data(contentsOf: Self.nodesFileURL),
            let decoded = try? JSONDecoder().decode([XrayNode].self, from: data) {
             self.nodes = decoded
+        } else if let encodedNodes = AddonSettings.load(StorageKeys.keychainNodesAccount).first,
+                  let data = Data(base64Encoded: encodedNodes),
+                  let decoded = try? JSONDecoder().decode([XrayNode].self, from: data) {
+            self.nodes = decoded
+            if let encoded = try? JSONEncoder().encode(decoded) {
+                try? encoded.write(to: Self.nodesFileURL, options: .atomic)
+            }
         } else {
             self.nodes = []
         }
+
         self.selectedNodeID = defaults.string(forKey: StorageKeys.selectedNodeID).flatMap(UUID.init(uuidString:))
             ?? nodes.first?.id
         self.xrayVersionText = (try? Self.fetchXrayVersion()) ?? ""
@@ -158,9 +234,7 @@ final class XrayCoreService: ObservableObject {
                 saveSubscriptionURL(subURL.absoluteString)
             } else {
                 parsedNodes = try Self.parseNodes(fromSubscriptionText: trimmed)
-                if trimmed.lowercased().hasPrefix("vless://") || trimmed.lowercased().hasPrefix("vmess://")
-                    || trimmed.lowercased().hasPrefix("trojan://") || trimmed.lowercased().hasPrefix("ss://")
-                    || trimmed.lowercased().hasPrefix("hy2://") || trimmed.lowercased().hasPrefix("hysteria2://") {
+                if Self.looksLikeShareLinks(trimmed) {
                     saveSubscriptionURL("")
                 }
             }
@@ -213,24 +287,70 @@ final class XrayCoreService: ObservableObject {
         lastError = nil
     }
 
-    func pingAllNodes() async {
-        guard !nodes.isEmpty else { return }
+    func pingTCPNodes() async {
+        guard !nodes.isEmpty, !isBusy else { return }
+        isBusy = true
+        lastError = nil
+        defer { isBusy = false }
+
+        let currentNodes = nodes
+        let pings = await Self.measureTCPBatch(for: currentNodes)
+
+        var updated = nodes
+        for (idx, node) in updated.enumerated() {
+            if let delay = pings[node.id] {
+                updated[idx].tcpLatencyMs = delay
+            }
+        }
+        saveNodes(updated)
+    }
+
+    func pingConnectNodes() async {
+        guard !nodes.isEmpty, !isBusy else { return }
         isBusy = true
         lastError = nil
         defer { isBusy = false }
 
         let currentNodes = nodes
         let pings = await Task.detached(priority: .userInitiated) {
-            Self.measurePingBatch(for: currentNodes)
+            Self.measureConnectBatch(for: currentNodes)
         }.value
 
         var updated = nodes
         for (idx, node) in updated.enumerated() {
             if let delay = pings[node.id] {
-                updated[idx].latencyMs = delay
+                updated[idx].connectLatencyMs = delay
             }
         }
         saveNodes(updated)
+    }
+
+    func pingAllNodes() async {
+        guard !nodes.isEmpty, !isBusy else { return }
+        isBusy = true
+        lastError = nil
+        defer { isBusy = false }
+
+        let currentNodes = nodes
+        let tcpPings = await Self.measureTCPBatch(for: currentNodes)
+        var afterTCP = nodes
+        for (idx, node) in afterTCP.enumerated() {
+            if let delay = tcpPings[node.id] {
+                afterTCP[idx].tcpLatencyMs = delay
+            }
+        }
+        saveNodes(afterTCP)
+
+        let connectPings = await Task.detached(priority: .userInitiated) {
+            Self.measureConnectBatch(for: currentNodes)
+        }.value
+        var afterConnect = nodes
+        for (idx, node) in afterConnect.enumerated() {
+            if let delay = connectPings[node.id] {
+                afterConnect[idx].connectLatencyMs = delay
+            }
+        }
+        saveNodes(afterConnect)
     }
 
     func startSelectedNode() async {
@@ -244,8 +364,13 @@ final class XrayCoreService: ObservableObject {
         lastError = nil
         defer { isBusy = false }
 
+        let routingRules = RoutedNetworkCore.shared.xrayDomainRoutingInputs()
         let result = await Task.detached(priority: .userInitiated) {
-            Self.startCore(for: node.rawLink)
+            Self.startCore(
+                for: node.rawLink,
+                directDomains: routingRules.directDomains,
+                proxyDomains: routingRules.proxyDomains
+            )
         }.value
 
         switch result {
@@ -263,6 +388,13 @@ final class XrayCoreService: ObservableObject {
             DebugDiagnosticsStore.log("Xray", "start failed node='\(node.name)' err=\(error.localizedDescription)")
         }
         syncNetworkManager()
+    }
+
+    func applyManualRoutingUpdate() async {
+        syncNetworkManager()
+        if enabled && isRunning {
+            await startSelectedNode()
+        }
     }
 
     func stop() {
@@ -302,8 +434,10 @@ final class XrayCoreService: ObservableObject {
     private func saveNodes(_ list: [XrayNode]) {
         nodes = list
         if list.isEmpty {
+            try? FileManager.default.removeItem(at: Self.nodesFileURL)
             _ = AddonSettings.save([], account: StorageKeys.keychainNodesAccount)
         } else if let data = try? JSONEncoder().encode(list) {
+            try? data.write(to: Self.nodesFileURL, options: .atomic)
             _ = AddonSettings.save([data.base64EncodedString()], account: StorageKeys.keychainNodesAccount)
         }
     }
@@ -385,7 +519,6 @@ final class XrayCoreService: ObservableObject {
             nodes.append(describeNode(fromShareLink: line, scheme: scheme, index: nodes.count + 1))
         }
         if nodes.isEmpty {
-            // Check if text itself is an Xray JSON config containing outbounds.
             if decodedText.hasPrefix("{"),
                let data = decodedText.data(using: .utf8),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -399,8 +532,7 @@ final class XrayCoreService: ObservableObject {
                     transport: "custom",
                     security: "",
                     host: "custom",
-                    port: "",
-                    latencyMs: nil
+                    port: ""
                 ))
             }
         }
@@ -423,7 +555,7 @@ final class XrayCoreService: ObservableObject {
                 let net = (map["net"] as? String) ?? "tcp"
                 let tls = (map["tls"] as? String) ?? ""
                 let label = !ps.isEmpty ? ps : (!add.isEmpty ? "\(add):\(port)" : "VMess #\(index)")
-                return XrayNode(id: UUID(), name: label, rawLink: link, scheme: scheme, transport: net, security: tls, host: add, port: port, latencyMs: nil)
+                return XrayNode(id: UUID(), name: label, rawLink: link, scheme: scheme, transport: net, security: tls, host: add, port: port)
             }
         }
 
@@ -446,14 +578,29 @@ final class XrayCoreService: ObservableObject {
             transport: transport,
             security: security,
             host: host,
-            port: port,
-            latencyMs: nil
+            port: port
         )
     }
 
     // MARK: - LibXray Bridge & Config Generation
 
-    nonisolated static func buildRuntimeConfig(for shareLinkOrJSON: String, httpPort: UInt16, socksPort: UInt16) throws -> String {
+    nonisolated static let defaultDirectDomains: [String] = [
+        "domain:kodikplayer.com",
+        "domain:aniqit.com",
+        "domain:kodik.info",
+        "domain:kodik.cc",
+        "domain:kodik.biz",
+        "domain:kodik.online",
+        "domain:solodcdn.com"
+    ]
+
+    nonisolated static func buildRuntimeConfig(
+        for shareLinkOrJSON: String,
+        httpPort: UInt16,
+        socksPort: UInt16,
+        directDomains: [String] = defaultDirectDomains,
+        proxyDomains: [String] = []
+    ) throws -> String {
         let proxyOutbound: [String: Any]
         let trimmed = shareLinkOrJSON.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"),
@@ -474,6 +621,36 @@ final class XrayCoreService: ObservableObject {
             }
             first["tag"] = "proxy"
             proxyOutbound = first
+        }
+
+        var rules: [[String: Any]] = [
+            [
+                "type": "field",
+                "ip": [
+                    "127.0.0.0/8",
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "::1/128",
+                    "fc00::/7"
+                ],
+                "outboundTag": "direct"
+            ]
+        ]
+        if !proxyDomains.isEmpty {
+            rules.append([
+                "type": "field",
+                "domain": proxyDomains,
+                "outboundTag": "proxy"
+            ])
+        }
+        if !directDomains.isEmpty {
+            rules.append([
+                "type": "field",
+                "domain": directDomains,
+                "outboundTag": "direct"
+            ])
         }
 
         let config: [String: Any] = [
@@ -502,34 +679,7 @@ final class XrayCoreService: ObservableObject {
             ],
             "routing": [
                 "domainStrategy": "AsIs",
-                "rules": [
-                    [
-                        "type": "field",
-                        "ip": [
-                            "127.0.0.0/8",
-                            "10.0.0.0/8",
-                            "172.16.0.0/12",
-                            "192.168.0.0/16",
-                            "169.254.0.0/16",
-                            "::1/128",
-                            "fc00::/7"
-                        ],
-                        "outboundTag": "direct"
-                    ],
-                    [
-                        "type": "field",
-                        "domain": [
-                            "domain:kodikplayer.com",
-                            "domain:aniqit.com",
-                            "domain:kodik.info",
-                            "domain:kodik.cc",
-                            "domain:kodik.biz",
-                            "domain:kodik.online",
-                            "domain:solodcdn.com"
-                        ],
-                        "outboundTag": "direct"
-                    ]
-                ]
+                "rules": rules
             ]
         ]
         let raw = try JSONSerialization.data(withJSONObject: config)
@@ -539,7 +689,11 @@ final class XrayCoreService: ObservableObject {
         return str
     }
 
-    private nonisolated static func startCore(for rawLink: String) -> Result<(http: UInt16, socks: UInt16), Error> {
+    private nonisolated static func startCore(
+        for rawLink: String,
+        directDomains: [String],
+        proxyDomains: [String]
+    ) -> Result<(http: UInt16, socks: UInt16), Error> {
         do {
             let portsData = try invokeJSON(method: "getFreePorts", payload: ["count": 2])
             guard let rawPorts = portsData["ports"] as? [Int], rawPorts.count >= 2 else {
@@ -547,7 +701,13 @@ final class XrayCoreService: ObservableObject {
             }
             let httpPort = UInt16(rawPorts[0])
             let socksPort = UInt16(rawPorts[1])
-            let configJSON = try buildRuntimeConfig(for: rawLink, httpPort: httpPort, socksPort: socksPort)
+            let configJSON = try buildRuntimeConfig(
+                for: rawLink,
+                httpPort: httpPort,
+                socksPort: socksPort,
+                directDomains: directDomains,
+                proxyDomains: proxyDomains
+            )
             _ = try? invokeJSON(method: "stopXray")
             _ = try invokeJSON(method: "runXray", payload: ["xrayJson": configJSON])
             return .success((http: httpPort, socks: socksPort))
@@ -556,39 +716,102 @@ final class XrayCoreService: ObservableObject {
         }
     }
 
-    private nonisolated static func measurePingBatch(for nodes: [XrayNode]) -> [UUID: Int] {
-        var configs: [[String: Any]] = []
-        var ids: [UUID] = []
-        for node in nodes.prefix(24) {
-            if var converted = try? invokeJSON(method: "convertShareLinksToXrayJson", payload: ["text": node.rawLink]),
-               var outbounds = converted["outbounds"] as? [[String: Any]],
-               var first = outbounds.first {
-                first["tag"] = "proxy"
-                outbounds[0] = first
-                converted["outbounds"] = outbounds
-                if let data = try? JSONSerialization.data(withJSONObject: converted),
-                   let jsonStr = String(data: data, encoding: .utf8) {
-                    configs.append(["xrayJson": jsonStr, "outboundTag": "proxy"])
-                    ids.append(node.id)
+    // MARK: - TCP Ping & Connect (Xray) Ping
+
+    nonisolated static func measureTCPBatch(for nodes: [XrayNode]) async -> [UUID: Int] {
+        var results: [UUID: Int] = [:]
+        await withTaskGroup(of: (UUID, Int).self) { group in
+            for node in nodes {
+                group.addTask {
+                    let ms = await measureSingleTCP(host: node.host, portString: node.port)
+                    return (node.id, ms)
                 }
             }
+            for await (id, ms) in group {
+                results[id] = ms
+            }
         }
-        guard !configs.isEmpty,
-              let resp = try? invokeJSON(method: "pingBatch", payload: [
-                  "configs": configs,
-                  "timeout": 4000,
-                  "url": "https://www.gstatic.com/generate_204",
-                  "warm": false
-              ]),
-              let results = resp["results"] as? [[String: Any]] else {
-            return [:]
+        return results
+    }
+
+    private nonisolated static func measureSingleTCP(host: String, portString: String) async -> Int {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty,
+              let portInt = UInt16(portString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let port = NWEndpoint.Port(rawValue: portInt) else {
+            return -1
         }
+        return await withCheckedContinuation { continuation in
+            let queue = DispatchQueue(label: "com.steelsnake.ilampa.xray.tcpping")
+            let conn = NWConnection(host: NWEndpoint.Host(trimmedHost), port: port, using: .tcp)
+            let started = Date()
+            let lock = NSLock()
+            var finished = false
+
+            func complete(_ ms: Int) {
+                lock.lock()
+                let already = finished
+                if !already { finished = true }
+                lock.unlock()
+                guard !already else { return }
+                conn.cancel()
+                continuation.resume(returning: ms)
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
+                    complete(ms)
+                case .failed, .cancelled:
+                    complete(-1)
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 3.5) {
+                complete(-1)
+            }
+        }
+    }
+
+    private nonisolated static func measureConnectBatch(for nodes: [XrayNode]) -> [UUID: Int] {
         var out: [UUID: Int] = [:]
-        for (idx, item) in results.enumerated() where idx < ids.count {
-            let ok = item["success"] as? Bool ?? false
-            let delay = item["delay"] as? Int ?? -1
-            if ok && delay > 0 {
-                out[ids[idx]] = delay
+        // Process in batches of 12 to keep Xray probe memory predictable on mobile devices.
+        for chunkStart in stride(from: 0, to: nodes.count, by: 12) {
+            let chunk = Array(nodes[chunkStart..<min(chunkStart + 12, nodes.count)])
+            var configs: [[String: Any]] = []
+            var ids: [UUID] = []
+            for node in chunk {
+                if var converted = try? invokeJSON(method: "convertShareLinksToXrayJson", payload: ["text": node.rawLink]),
+                   var outbounds = converted["outbounds"] as? [[String: Any]],
+                   var first = outbounds.first {
+                    first["tag"] = "proxy"
+                    outbounds[0] = first
+                    converted["outbounds"] = outbounds
+                    if let data = try? JSONSerialization.data(withJSONObject: converted),
+                       let jsonStr = String(data: data, encoding: .utf8) {
+                        configs.append(["xrayJson": jsonStr, "outboundTag": "proxy"])
+                        ids.append(node.id)
+                    }
+                }
+            }
+            guard !configs.isEmpty,
+                  let resp = try? invokeJSON(method: "pingBatch", payload: [
+                      "configs": configs,
+                      "timeout": 4500,
+                      "url": "https://www.gstatic.com/generate_204",
+                      "warm": false
+                  ]),
+                  let results = resp["results"] as? [[String: Any]] else {
+                for id in ids { out[id] = -1 }
+                continue
+            }
+            for (idx, item) in results.enumerated() where idx < ids.count {
+                let ok = item["success"] as? Bool ?? false
+                let delay = item["delay"] as? Int ?? -1
+                out[ids[idx]] = (ok && delay > 0) ? delay : -1
             }
         }
         return out
@@ -599,8 +822,6 @@ final class XrayCoreService: ObservableObject {
         return data["version"] as? String ?? ""
     }
 
-    private enum InternalError: Error { case invalidPayload }
-
     private nonisolated static func invokeJSON(method: String, payload: [String: Any]? = nil) throws -> [String: Any] {
         var envelope: [String: Any] = ["apiVersion": 3, "method": method]
         if let payload { envelope["payload"] = payload }
@@ -610,7 +831,7 @@ final class XrayCoreService: ObservableObject {
         }
         let respText = LibXrayInvoke(reqText)
         guard let respData = respText.data(using: .utf8),
-              let json = try JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+              let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
             throw XrayServiceError.coreError("Некорректный ответ ядра Xray.")
         }
         let ok = json["success"] as? Bool ?? false

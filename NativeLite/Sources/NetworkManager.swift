@@ -90,6 +90,100 @@ enum NetworkRouteDecision: Equatable, Sendable {
     case directWithProxyFallback
 }
 
+enum DomainRouteOverride: String, CaseIterable, Codable, Identifiable, Sendable {
+    case auto = "auto"
+    case direct = "direct"
+    case proxy = "proxy"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Авто"
+        case .direct: return "Напрямую"
+        case .proxy: return "Через Xray"
+        }
+    }
+}
+
+struct ManualServiceRoute: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let suffixes: [String]
+
+    static let builtIn: [ManualServiceRoute] = [
+        .init(id: "tmdb-api", title: "TMDB (Каталог и описания)", subtitle: "api.themoviedb.org", suffixes: ["api.themoviedb.org", "themoviedb.org", "tmdb.org"]),
+        .init(id: "tmdb-images", title: "TMDB Постеры и фоны", subtitle: "image.tmdb.org", suffixes: ["image.tmdb.org"]),
+        .init(id: "cinemeta", title: "Cinemeta и Metahub", subtitle: "v3-cinemeta.strem.io, images.metahub.space", suffixes: ["v3-cinemeta.strem.io", "images.metahub.space", "strem.io", "stremio.com"]),
+        .init(id: "kodik", title: "Kodik и видеопотоки", subtitle: "kodikplayer.com, solodcdn.com, aniqit.com", suffixes: ["kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc", "kodik.biz", "kodik.online", "solodcdn.com", "kodik-api.com"]),
+        .init(id: "anixsekai", title: "Anixart (RU-зеркала Anixsekai)", subtitle: "api-s.anixsekai.com", suffixes: ["anixsekai.com"]),
+        .init(id: "anixart", title: "Anixart (.tv)", subtitle: "api.anixart.tv", suffixes: ["api.anixart.tv"]),
+        .init(id: "cdnvideohub", title: "CDN VideoHub", subtitle: "plapi.cdnvideohub.com", suffixes: ["cdnvideohub.com"]),
+        .init(id: "hdrezka-primary", title: "HDRezka (hdrzk.org)", subtitle: "hdrzk.org", suffixes: ["hdrzk.org"]),
+        .init(id: "hdrezka-mirrors", title: "HDRezka (резервные зеркала)", subtitle: "rezka.ag, hdrezka.ag, hdrezka.me", suffixes: ["rezka.ag", "hdrezka.ag", "hdrezka.me", "hdrezka.co", "hdrezka.cm", "rezka.fi", "hdrezka-home.tv"]),
+        .init(id: "anilibria-api", title: "AniLibria API", subtitle: "anilibria.top, aniliberty.top", suffixes: ["anilibria.top", "aniliberty.top"]),
+        .init(id: "anilibria-cdn", title: "AniLibria CDN стримы", subtitle: "cache*.libria.fun", suffixes: ["libria.fun"]),
+        .init(id: "shikimori", title: "Shikimori", subtitle: "shikimori.io", suffixes: ["shikimori.io"]),
+        .init(id: "torrentio", title: "Torrentio (Stremio)", subtitle: "torrentio.strem.fun", suffixes: ["torrentio.strem.fun"]),
+        .init(id: "comet", title: "Comet (Stremio)", subtitle: "comet.feels.legal", suffixes: ["comet.feels.legal"]),
+        .init(id: "opensubtitles", title: "OpenSubtitles (Stremio)", subtitle: "opensubtitles.strem.homes", suffixes: ["opensubtitles.strem.homes"]),
+        .init(id: "jacred", title: "JacRed (Торренты)", subtitle: "jr.maxvol.pro, jac.red", suffixes: ["jr.maxvol.pro", "jac.red"]),
+        .init(id: "filmix", title: "Filmix", subtitle: "filmixapp.cyou", suffixes: ["filmixapp.cyou"])
+    ]
+
+    func matches(host: String) -> Bool {
+        suffixes.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+}
+
+struct CustomDomainRule: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    var domain: String
+    var route: DomainRouteOverride
+
+    static func normalizedDomain(from raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty else { return nil }
+        if text.contains("://"), let host = URL(string: text)?.host {
+            text = host.lowercased()
+        }
+        if let slash = text.firstIndex(of: "/") {
+            text = String(text[..<slash])
+        }
+        if let colon = text.firstIndex(of: ":") {
+            text = String(text[..<colon])
+        }
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        guard !text.isEmpty, text.contains("."), !text.contains(" ") else { return nil }
+        return text
+    }
+}
+
+struct ManualRoutingSettings: Codable, Equatable, Sendable {
+    static let storageKey = "manual-routing-v1"
+    var serviceOverrides: [String: DomainRouteOverride] = [:]
+    var customRules: [CustomDomainRule] = []
+
+    var activeRuleCount: Int {
+        serviceOverrides.values.filter { $0 != .auto }.count + customRules.filter { $0.route != .auto }.count
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> ManualRoutingSettings {
+        guard let data = defaults.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode(ManualRoutingSettings.self, from: data) else {
+            return ManualRoutingSettings()
+        }
+        return decoded
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
 struct NetworkSettings: Codable, Equatable, Sendable {
     static let storageKey = "network-settings-v1"
     var dnsMode: NetworkDNSMode = .automatic
@@ -139,6 +233,7 @@ final class RoutedNetworkCore: @unchecked Sendable {
         var routingMode: XrayRoutingMode = .smart
         var proxySession: URLSession?
         var hostsRequiringProxy: Set<String> = []
+        var manualRouting = ManualRoutingSettings()
     }
 
     private let stateLock = NSLock()
@@ -196,6 +291,80 @@ final class RoutedNetworkCore: @unchecked Sendable {
         Task { await OnlineSessionCache.shared.clearRouteFailures() }
     }
 
+    func updateManualRouting(_ manualRouting: ManualRoutingSettings) {
+        stateLock.lock()
+        state.manualRouting = manualRouting
+        state.hostsRequiringProxy.removeAll()
+        stateLock.unlock()
+        Task { await OnlineSessionCache.shared.clearRouteFailures() }
+    }
+
+    func effectiveOverride(for url: URL) -> DomainRouteOverride {
+        let host = (url.host ?? "").lowercased()
+        guard !host.isEmpty else { return .auto }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1"
+            || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("169.254.")
+            || host.hasSuffix(".local") {
+            return .direct
+        }
+        stateLock.lock()
+        let manual = state.manualRouting
+        stateLock.unlock()
+
+        for rule in manual.customRules where rule.route != .auto {
+            if host == rule.domain || host.hasSuffix("." + rule.domain) {
+                return rule.route
+            }
+        }
+        // Match the most specific service first (largest matching suffix length, e.g. image.tmdb.org before tmdb.org).
+        let matchedService = ManualServiceRoute.builtIn
+            .compactMap { service -> (id: String, matchLen: Int)? in
+                guard let longest = service.suffixes.filter({ host == $0 || host.hasSuffix("." + $0) }).map(\.count).max() else {
+                    return nil
+                }
+                return (service.id, longest)
+            }
+            .max(by: { $0.matchLen < $1.matchLen })
+        if let serviceID = matchedService?.id, let overrideRoute = manual.serviceOverrides[serviceID], overrideRoute != .auto {
+            return overrideRoute
+        }
+        return .auto
+    }
+
+    func xrayDomainRoutingInputs() -> (directDomains: [String], proxyDomains: [String]) {
+        stateLock.lock()
+        let manual = state.manualRouting
+        stateLock.unlock()
+
+        var direct = Set<String>(XrayCoreService.defaultDirectDomains)
+        var proxy = Set<String>()
+
+        for service in ManualServiceRoute.builtIn {
+            guard let overrideRoute = manual.serviceOverrides[service.id], overrideRoute != .auto else { continue }
+            for suffix in service.suffixes {
+                let entry = "domain:\(suffix)"
+                if overrideRoute == .direct {
+                    direct.insert(entry)
+                    proxy.remove(entry)
+                } else {
+                    direct.remove(entry)
+                    proxy.insert(entry)
+                }
+            }
+        }
+        for rule in manual.customRules where rule.route != .auto {
+            let entry = "domain:\(rule.domain)"
+            if rule.route == .direct {
+                direct.insert(entry)
+                proxy.remove(entry)
+            } else {
+                direct.remove(entry)
+                proxy.insert(entry)
+            }
+        }
+        return (direct.sorted(), proxy.sorted())
+    }
+
     func resetLearnedProxyHosts() {
         stateLock.lock()
         state.hostsRequiringProxy.removeAll()
@@ -233,8 +402,18 @@ final class RoutedNetworkCore: @unchecked Sendable {
         let snapshot = state
         stateLock.unlock()
 
+        let manualOverride = effectiveOverride(for: url)
         guard let proxySession = snapshot.proxySession else {
             return (Self.directSession, nil, "Прямой")
+        }
+
+        switch manualOverride {
+        case .direct:
+            return (Self.directSession, nil, "Прямой (ручн.)")
+        case .proxy:
+            return (proxySession, nil, "Xray (ручн.)")
+        case .auto:
+            break
         }
 
         let decision = Self.classifyRoute(for: url, sourceHint: sourceHint)
@@ -261,7 +440,7 @@ final class RoutedNetworkCore: @unchecked Sendable {
     }
 
     func shouldProxyPlayback(url: URL, sourceHint: String? = nil) -> Bool {
-        routePlan(for: url, sourceHint: sourceHint).primaryLabel == "Xray"
+        routePlan(for: url, sourceHint: sourceHint).primaryLabel.hasPrefix("Xray")
     }
 
     func playbackSession(for url: URL, sourceHint: String? = nil) -> URLSession {
@@ -388,6 +567,14 @@ final class NetworkManager: ObservableObject {
         }
     }
 
+    @Published var manualRouting: ManualRoutingSettings {
+        didSet {
+            manualRouting.save()
+            RoutedNetworkCore.shared.updateManualRouting(manualRouting)
+            Task { await XrayCoreService.shared.applyManualRoutingUpdate() }
+        }
+    }
+
     @Published private(set) var diagnostics: [SourceDiagnosticProbe] = []
     @Published private(set) var isProbing = false
     @Published private(set) var activeDoHStatus: String = "Не проверено"
@@ -400,7 +587,10 @@ final class NetworkManager: ObservableObject {
     }()
 
     private init() {
+        let loadedManual = ManualRoutingSettings.load()
         self.settings = NetworkSettings.load()
+        self.manualRouting = loadedManual
+        RoutedNetworkCore.shared.updateManualRouting(loadedManual)
         applyPrivacyContext()
     }
 
@@ -701,8 +891,10 @@ struct NetworkSettingsView: View {
 
 private struct XrayProxySettingsSection: View {
     @ObservedObject private var xray = XrayCoreService.shared
+    @ObservedObject private var network = NetworkManager.shared
     let session: URLSession
     @State private var inputText = ""
+    @State private var confirmClear = false
 
     var body: some View {
         Section {
@@ -727,6 +919,19 @@ private struct XrayProxySettingsSection: View {
                 }
             }
 
+            NavigationLink {
+                ManualRoutingSettingsView()
+            } label: {
+                HStack {
+                    Text("Ручная маршрутизация")
+                    Spacer()
+                    let count = network.manualRouting.activeRuleCount
+                    Text(count > 0 ? "Правил: \(count)" : "По умолчанию")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if let err = xray.lastError, !err.isEmpty {
                 Text(err)
                     .font(.caption)
@@ -735,7 +940,7 @@ private struct XrayProxySettingsSection: View {
         } header: {
             Text(xray.xrayVersionText.isEmpty ? "Xray-ядро (Split Routing)" : "Xray-ядро v\(xray.xrayVersionText)")
         } footer: {
-            Text("Отключите системный VPN: Kodik пойдёт напрямую с домашнего IP, а TMDB, постеры, Torrentio, Comet и заблокированные API — через Xray (VLESS, VMess, Trojan, SS, XHTTP/SplitHTTP, TCP, WS, gRPC, REALITY).")
+            Text("Отключите системный VPN: Kodik пойдёт напрямую, а TMDB, постеры, Torrentio, Comet и выбранные вами домены — через Xray (VLESS, VMess, Trojan, SS, XHTTP/SplitHTTP, TCP, WS, gRPC, REALITY).")
         }
 
         Section("Подписка и серверы Xray") {
@@ -744,23 +949,20 @@ private struct XrayProxySettingsSection: View {
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
 
-            HStack {
-                Button("Загрузить / Применить") {
-                    let submitted = inputText
-                    Task {
-                        await xray.importInput(submitted, session: session)
-                        if xray.lastError == nil { inputText = "" }
-                    }
+            Button("Загрузить / Применить") {
+                let submitted = inputText
+                Task {
+                    await xray.importInput(submitted, session: session)
+                    if xray.lastError == nil { inputText = "" }
                 }
-                .disabled(xray.isBusy || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .disabled(xray.isBusy || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                if !xray.subscriptionURL.isEmpty {
-                    Spacer()
-                    Button("Обновить подписку") {
-                        Task { await xray.refreshSubscription(session: session) }
-                    }
-                    .disabled(xray.isBusy)
+            if !xray.subscriptionURL.isEmpty {
+                Button("Обновить подписку") {
+                    Task { await xray.refreshSubscription(session: session) }
                 }
+                .disabled(xray.isBusy)
             }
 
             if !xray.nodes.isEmpty {
@@ -777,13 +979,19 @@ private struct XrayProxySettingsSection: View {
                                 Text(node.specSummary.isEmpty ? node.host : node.specSummary)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                if node.tcpLatencyMs != nil || node.connectLatencyMs != nil {
+                                    HStack(spacing: 8) {
+                                        if let tcp = node.tcpLatencyMs {
+                                            latencyBadge(prefix: "TCP", ms: tcp, warnThreshold: 180)
+                                        }
+                                        if let conn = node.connectLatencyMs {
+                                            latencyBadge(prefix: "Connect", ms: conn, warnThreshold: 450)
+                                        }
+                                    }
+                                    .font(.caption2.monospacedDigit())
+                                }
                             }
                             Spacer()
-                            if let ms = node.latencyMs {
-                                Text("\(ms) мс")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
                             if node.id == xray.selectedNode?.id {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(.blue)
@@ -792,19 +1000,43 @@ private struct XrayProxySettingsSection: View {
                     }
                 }
 
-                HStack {
-                    Button("Пинг серверов") {
-                        Task { await xray.pingAllNodes() }
-                    }
-                    .disabled(xray.isBusy)
-                    Spacer()
-                    Button("Очистить конфиги", role: .destructive) {
-                        xray.clearAllConfigurations()
-                    }
-                    .disabled(xray.isBusy)
+                Button("Пинг по TCP") {
+                    Task { await xray.pingTCPNodes() }
                 }
+                .disabled(xray.isBusy)
+
+                Button("Пинг по Connect (Xray)") {
+                    Task { await xray.pingConnectNodes() }
+                }
+                .disabled(xray.isBusy)
+
+                Button("Пинг по TCP и Connect") {
+                    Task { await xray.pingAllNodes() }
+                }
+                .disabled(xray.isBusy)
+
+                Button("Очистить конфиги", role: .destructive) {
+                    confirmClear = true
+                }
+                .disabled(xray.isBusy)
             }
         }
+        .alert("Удалить подписку и серверы Xray?", isPresented: $confirmClear) {
+            Button("Удалить", role: .destructive) {
+                xray.clearAllConfigurations()
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Встроенный Xray будет остановлен, а сохранённая подписка и список серверов удалены.")
+        }
+    }
+
+    private func latencyBadge(prefix: String, ms: Int, warnThreshold: Int) -> some View {
+        if ms < 0 {
+            return Text("\(prefix): недоступен").foregroundStyle(.red)
+        }
+        return Text("\(prefix): \(ms) мс")
+            .foregroundStyle(ms < warnThreshold ? Color.green : Color.orange)
     }
 
     private var statusSummary: String {
@@ -813,5 +1045,124 @@ private struct XrayProxySettingsSection: View {
             return "Активен · 127.0.0.1:\(port) · \(name)"
         }
         return xray.enabled ? "Ожидание запуска…" : "Выключен"
+    }
+}
+
+struct ManualRoutingSettingsView: View {
+    @ObservedObject private var network = NetworkManager.shared
+    @State private var domainInput = ""
+    @State private var domainRoute: DomainRouteOverride = .proxy
+    @State private var domainError: String?
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(ManualServiceRoute.builtIn) { service in
+                    Picker(selection: binding(for: service.id)) {
+                        ForEach(DomainRouteOverride.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(service.title)
+                                .font(.subheadline)
+                            Text(service.subtitle)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("Сервисы и источники")
+            } footer: {
+                Text("«Авто» следует выбранному профилю (Kodik напрямую, TMDB и торренты через Xray). «Напрямую» всегда обходит Xray; «Через Xray» принудительно направляет через ваш Xray-сервер.")
+            }
+
+            Section("Свои домены") {
+                TextField("Домен (например, example.com)", text: $domainInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+
+                Picker("Направление", selection: $domainRoute) {
+                    Text(DomainRouteOverride.proxy.title).tag(DomainRouteOverride.proxy)
+                    Text(DomainRouteOverride.direct.title).tag(DomainRouteOverride.direct)
+                }
+                .pickerStyle(.segmented)
+
+                Button("Добавить домен") {
+                    addCustomDomain()
+                }
+                .disabled(domainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if let domainError {
+                    Text(domainError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                ForEach(network.manualRouting.customRules) { rule in
+                    HStack {
+                        Text(rule.domain)
+                            .font(.subheadline)
+                        Spacer()
+                        Picker("", selection: customBinding(for: rule.id)) {
+                            Text(DomainRouteOverride.proxy.title).tag(DomainRouteOverride.proxy)
+                            Text(DomainRouteOverride.direct.title).tag(DomainRouteOverride.direct)
+                        }
+                        .labelsHidden()
+                    }
+                }
+                .onDelete { offsets in
+                    network.manualRouting.customRules.remove(atOffsets: offsets)
+                }
+            }
+
+            if network.manualRouting.activeRuleCount > 0 || !network.manualRouting.customRules.isEmpty {
+                Section {
+                    Button("Сбросить ручные правила в «Авто»", role: .destructive) {
+                        network.manualRouting = ManualRoutingSettings()
+                    }
+                }
+            }
+        }
+        .navigationTitle("Ручная маршрутизация")
+    }
+
+    private func binding(for serviceID: String) -> Binding<DomainRouteOverride> {
+        Binding(
+            get: { network.manualRouting.serviceOverrides[serviceID] ?? .auto },
+            set: { newValue in
+                if newValue == .auto {
+                    network.manualRouting.serviceOverrides.removeValue(forKey: serviceID)
+                } else {
+                    network.manualRouting.serviceOverrides[serviceID] = newValue
+                }
+            }
+        )
+    }
+
+    private func customBinding(for id: UUID) -> Binding<DomainRouteOverride> {
+        Binding(
+            get: { network.manualRouting.customRules.first(where: { $0.id == id })?.route ?? .proxy },
+            set: { newValue in
+                guard let idx = network.manualRouting.customRules.firstIndex(where: { $0.id == id }) else { return }
+                network.manualRouting.customRules[idx].route = newValue
+            }
+        )
+    }
+
+    private func addCustomDomain() {
+        domainError = nil
+        guard let normalized = CustomDomainRule.normalizedDomain(from: domainInput) else {
+            domainError = "Введите корректный домен, например example.com"
+            return
+        }
+        if let existingIdx = network.manualRouting.customRules.firstIndex(where: { $0.domain == normalized }) {
+            network.manualRouting.customRules[existingIdx].route = domainRoute
+        } else {
+            network.manualRouting.customRules.append(CustomDomainRule(id: UUID(), domain: normalized, route: domainRoute))
+        }
+        domainInput = ""
     }
 }

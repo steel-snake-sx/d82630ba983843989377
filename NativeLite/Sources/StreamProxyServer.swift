@@ -95,15 +95,25 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     static func shouldProxy(url: URL, sourceHint: String?) -> Bool {
-        if NetworkManager.isKodikMedia(url, hint: sourceHint) {
-            return false
+        let overrideRoute = RoutedNetworkCore.shared.effectiveOverride(for: url)
+        switch overrideRoute {
+        case .proxy:
+            return RoutedNetworkCore.shared.currentProxySession() != nil
+        case .direct:
+            let ext = url.pathExtension.lowercased()
+            let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+            return isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint)
+        case .auto:
+            if NetworkManager.isKodikMedia(url, hint: sourceHint) {
+                return false
+            }
+            let ext = url.pathExtension.lowercased()
+            let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+            if isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint) {
+                return true
+            }
+            return RoutedNetworkCore.shared.shouldProxyPlayback(url: url, sourceHint: sourceHint)
         }
-        let ext = url.pathExtension.lowercased()
-        let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        if isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint) {
-            return true
-        }
-        return RoutedNetworkCore.shared.shouldProxyPlayback(url: url, sourceHint: sourceHint)
     }
 
     /// Only a legacy, unsigned AniLibria playlist can use a known alternative

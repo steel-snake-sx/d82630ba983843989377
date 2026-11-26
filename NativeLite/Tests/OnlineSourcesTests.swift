@@ -329,4 +329,55 @@ final class OnlineSourcesTests: XCTestCase {
         let portsObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(portsResp.utf8)) as? [String: Any])
         XCTAssertEqual(portsObj["success"] as? Bool, true)
     }
+
+    func testManualRoutingOverridesAndXrayDomainRulesAndTCPPing() async throws {
+        let core = RoutedNetworkCore.shared
+        core.configureXrayRouting(httpPort: 18080, socksPort: 18081, routingMode: .smart)
+        defer {
+            core.updateManualRouting(ManualRoutingSettings())
+            core.configureXrayRouting(httpPort: nil, socksPort: nil, routingMode: .smart)
+        }
+
+        // Custom rule overrides Kodik to Xray and HDRezka to Direct; custom domain routes via Xray
+        var manual = ManualRoutingSettings()
+        manual.serviceOverrides["kodik"] = .proxy
+        manual.serviceOverrides["tmdb-api"] = .direct
+        manual.customRules.append(CustomDomainRule(id: UUID(), domain: "custom-tracker.example", route: .proxy))
+        core.updateManualRouting(manual)
+
+        let kodikURL = URL(string: "https://cloud.solodcdn.com/video.m3u8")!
+        XCTAssertEqual(core.routePlan(for: kodikURL, sourceHint: "Kodik").primaryLabel, "Xray (ручн.)")
+        XCTAssertTrue(StreamProxyServer.shouldProxy(url: kodikURL, sourceHint: "Kodik"))
+
+        let tmdbURL = URL(string: "https://api.themoviedb.org/3/movie/550")!
+        XCTAssertEqual(core.routePlan(for: tmdbURL).primaryLabel, "Прямой (ручн.)")
+
+        let customURL = URL(string: "https://sub.custom-tracker.example/announce")!
+        XCTAssertEqual(core.routePlan(for: customURL).primaryLabel, "Xray (ручн.)")
+
+        // Synchronized Xray JSON routing removes overridden Kodik from directDomains and places it in proxyDomains
+        let rules = core.xrayDomainRoutingInputs()
+        XCTAssertFalse(rules.directDomains.contains("domain:kodikplayer.com"))
+        XCTAssertTrue(rules.proxyDomains.contains("domain:kodikplayer.com"))
+        XCTAssertTrue(rules.proxyDomains.contains("domain:custom-tracker.example"))
+        XCTAssertTrue(rules.directDomains.contains("domain:api.themoviedb.org"))
+
+        XCTAssertEqual(CustomDomainRule.normalizedDomain(from: "https://Example.ORG/path?q=1"), "example.org")
+        XCTAssertNil(CustomDomainRule.normalizedDomain(from: "notadomain"))
+
+        // Verify TCP ping executes cleanly without mutating or clearing nodes
+        let unreachableNode = XrayNode(
+            id: UUID(),
+            name: "Closed Port",
+            rawLink: "vless://11111111-1111-4111-8111-111111111111@127.0.0.1:1?type=tcp#Closed",
+            scheme: "vless",
+            transport: "tcp",
+            security: "",
+            host: "127.0.0.1",
+            port: "1"
+        )
+        let tcpResults = await XrayCoreService.measureTCPBatch(for: [unreachableNode])
+        XCTAssertEqual(tcpResults.count, 1)
+        XCTAssertEqual(tcpResults[unreachableNode.id], -1)
+    }
 }
