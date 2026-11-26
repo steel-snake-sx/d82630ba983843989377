@@ -85,8 +85,12 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
         return FileManager.default.fileExists(atPath: file.path) ? file : nil
     }
 
+    var displaySeason: Int? {
+        TitleMatching.legacyDisplayedSeason(for: toLibraryItem(), episodeID: historyEpisodeID, stored: season)
+    }
+
     var episodeDisplayLabel: String? {
-        switch (season, episode) {
+        switch (displaySeason, episode) {
         case let (s?, e?):
             return "Сезон \(s) · Серия \(e)" + (episodeTitle.map { " — \($0)" } ?? "")
         case (nil, let e?):
@@ -132,7 +136,7 @@ struct DownloadTitleGroup: Identifiable, Sendable {
     var totalBytes: Int64 { items.reduce(0) { $0 + $1.bytesDownloaded } }
 
     var seasons: [DownloadSeasonGroup] {
-        let grouped = Dictionary(grouping: items) { $0.season }
+        let grouped = Dictionary(grouping: items) { $0.displaySeason }
         return grouped.keys
             .sorted { ($0 ?? 0) < ($1 ?? 0) }
             .map { seasonNum in
@@ -397,7 +401,7 @@ final class DownloadManager: NSObject, ObservableObject {
         for req in requests {
             let duplicateExists = items.contains { existing in
                 existing.mediaID == req.mediaID
-                    && existing.season == req.season
+                    && existing.displaySeason == req.season
                     && existing.episode == req.episode
                     && existing.sourceName == req.sourceName
                     && existing.voice == req.voice
@@ -514,7 +518,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func deleteSeason(mediaID: String, season: Int) {
-        let ids = items.filter { $0.mediaID == mediaID && $0.season == season }.map(\.id)
+        let ids = items.filter { $0.mediaID == mediaID && $0.displaySeason == season }.map(\.id)
         for id in ids { cancelAndDelete(id: id) }
     }
 

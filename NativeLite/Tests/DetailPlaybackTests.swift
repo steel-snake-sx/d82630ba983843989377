@@ -75,6 +75,32 @@ final class DetailPlaybackTests: XCTestCase {
         XCTAssertEqual(filtered.alternate.first?.available, true)
     }
 
+    func testStandaloneFrierenUsesSeasonTwoWithoutChangingProviderAndHistoryKeys() throws {
+        let title = LibraryItem(id: "mal:anime:59978", title: "Провожающая в последний путь Фрирен 2", kind: .series)
+        let track = EpisodeNavigation.Track.aniLibria(release: 10085)
+        let rows = (1...2).map {
+            EpisodeNavigation.Episode(id: .init(track: track, value: "frieren-ep-\($0)"),
+                                      season: "1", number: "\($0)", title: nil)
+        }
+        let lineup = EpisodeNavigation(rows, item: title)
+        let season = try XCTUnwrap(lineup.seasons(for: track).first)
+        let current = try XCTUnwrap(season.episodes.first)
+        XCTAssertEqual(season.label, "Сезон 2")
+        XCTAssertEqual(current.historyLabel, "Сезон 2 · Серия 1 · AniLibria · релиз 10085")
+        XCTAssertEqual(current.providerSeason, "1")
+        XCTAssertEqual(lineup.initialSelection(historyID: rows[0].id.historyID).episode, current.id)
+        XCTAssertEqual(lineup.neighbors(of: current.id).next, rows[1].id)
+
+        let legacy = WatchRecord(item: title, episodeID: rows[0].id.historyID, episodeLabel: rows[0].historyLabel,
+                                 seconds: 500, duration: 1_500, updatedAt: .now)
+        XCTAssertEqual(legacy.displayEpisodeLabel, current.historyLabel)
+        let firstSeason = LibraryItem(id: "mal:anime:52991", title: "Провожающая в последний путь Фрирен", kind: .series)
+        let combined = WatchRecord.record(in: [legacy], item: firstSeason, episodeID: current.id.historyID,
+                                          episodeLabel: "Сезон 1 · Серия 1", seconds: 60, duration: 1_500)
+        XCTAssertEqual(combined.count, 2)
+        XCTAssertEqual(combined.last?.seconds, 500)
+    }
+
     private func alternateAddon() -> DetailVariant {
         variant(source: .addon(manifestDigest: "fixture", name: "Kodik"), voice: "AniDUB", quality: "1080p Ultra", url: "2")
     }

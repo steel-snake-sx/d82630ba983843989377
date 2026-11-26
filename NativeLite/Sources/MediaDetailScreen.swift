@@ -79,7 +79,7 @@ struct MediaDetailScreen: View {
 
     private struct Continuation {
         let target: Episode.ID
-        let preference: PlaybackVariantPreference?
+        let transition: EpisodePlaybackTransition
     }
 
     private struct Lookup: Equatable {
@@ -326,7 +326,7 @@ struct MediaDetailScreen: View {
                     }
                 }
                 HStack {
-                    Text([visibleSeasonLabel(season), selectedEpisode?.number.map { "Серия \($0)" }]
+                     Text([season.label, selectedEpisode?.number.map { "Серия \($0)" }]
                         .compactMap { $0 }.joined(separator: " · "))
                         .font(.caption).foregroundStyle(UXColor.muted)
                     Spacer(minLength: 4)
@@ -356,8 +356,8 @@ struct MediaDetailScreen: View {
                     Button {
                         select(navigation.firstEpisode(for: track, season: season.id))
                     } label: {
-                        if season.id == selection.season { Label(visibleSeasonLabel(season), systemImage: "checkmark") }
-                        else { Text(visibleSeasonLabel(season)) }
+                        if season.id == selection.season { Label(season.label, systemImage: "checkmark") }
+                        else { Text(season.label) }
                     }
                 }
             }
@@ -374,7 +374,7 @@ struct MediaDetailScreen: View {
                 }
             }
         } label: {
-            Label(selectedSeason.map(visibleSeasonLabel) ?? "Сезон", systemImage: "chevron.down")
+            Label(selectedSeason?.label ?? "Сезон", systemImage: "chevron.down")
                 .font(.subheadline)
                 .multilineTextAlignment(.trailing)
                 .padding(.horizontal, 12)
@@ -383,7 +383,7 @@ struct MediaDetailScreen: View {
                 .background(UXColor.surface, in: .rect(cornerRadius: 10))
         }
         .accessibilityLabel("Сезоны и списки эпизодов")
-        .accessibilityValue(selectedSeason.map(visibleSeasonLabel) ?? "")
+        .accessibilityValue(selectedSeason?.label ?? "")
     }
 
     private var episodesSheet: some View {
@@ -404,18 +404,6 @@ struct MediaDetailScreen: View {
                 .id(season.id)
             }
         } footer: { EmptyView() }
-    }
-
-    private func visibleSeasonLabel(_ season: Season) -> String {
-        guard navigation.seasons(for: season.id.track).count == 1,
-              let local = season.id.number,
-              season.id.track != .stremio,
-              let effective = TitleMatching.effectiveSeason(for: item, selectedSeason: local),
-              effective != local else { return season.label }
-        switch season.id.track {
-        case .aniLibria, .catalog, .kodik: return "Сезон \(effective)"
-        default: return season.label
-        }
     }
 
     private func isWatched(_ episode: Episode) -> Bool {
@@ -799,7 +787,7 @@ struct MediaDetailScreen: View {
         guard let initial else { return }
         let target = DownloadVariantSelection(initial: initial, currentEpisode: selectedEpisode,
                                               seasonEpisodes: selectedSeason?.episodes ?? [],
-                                              seasonLabel: selectedSeason.map(visibleSeasonLabel))
+                                               seasonLabel: selectedSeason?.label)
         if activeSheet == nil {
             activeSheet = .download(target)
         } else {
@@ -883,7 +871,7 @@ struct MediaDetailScreen: View {
 
     private func playbackContext(for episode: Episode?, variant: Variant,
                                   preference: PlaybackVariantPreference?,
-                                  variants: [Variant]) -> WatchContext {
+                                  variants: [Variant], speed: Int?) -> WatchContext {
         let metadata = playbackMetadata(in: variants)
         guard let episode else {
             return WatchContext(item: item, episodeID: nil, episodeLabel: nil,
@@ -900,8 +888,8 @@ struct MediaDetailScreen: View {
                         id: ep.id.historyID,
                         label: ep.label,
                         isCurrent: ep.id == episode.id,
-                        select: { action(preference) },
-                        season: visibleSeasonLabel(season),
+                         select: { action(EpisodePlaybackTransition(preference: preference)) },
+                         season: season.label,
                         number: ep.number,
                         name: ep.title,
                         selectWithVariant: action
@@ -912,12 +900,10 @@ struct MediaDetailScreen: View {
         let previous = step(to: neighbors.previous, from: episode.id)
         let next = step(to: neighbors.next, from: episode.id)
         return WatchContext(item: item, episodeID: episode.id.historyID, episodeLabel: episode.historyLabel,
-                            previousEpisode: previous.map { action in { action(preference) } },
-                            nextEpisode: next.map { action in { action(preference) } },
-                            episodeChoices: choices,
+                             episodeChoices: choices,
                             variant: preference, declaredQuality: variant.quality,
                             playerVariantMetadata: metadata, previousEpisodeWithVariant: previous,
-                            nextEpisodeWithVariant: next, liveAlternatives: liveAlternatives)
+                             nextEpisodeWithVariant: next, liveAlternatives: liveAlternatives, startingSpeed: speed)
     }
 
     private func playableAlternatives(in variants: [Variant]) -> [MediaLink] {
@@ -945,7 +931,7 @@ struct MediaDetailScreen: View {
         liveAlternatives.update(playableAlternatives(in: variants), metadata: playbackMetadata(in: variants))
     }
 
-    private func playSelected(_ variant: Variant, for episode: Episode?, among variants: [Variant]) {
+    private func playSelected(_ variant: Variant, for episode: Episode?, among variants: [Variant], speed: Int? = nil) {
         guard episode?.id == selection.episode else { return }
         // Local links may be selected while other links are being resolved.
         // An explicit selection cancels any pending automatic step.
@@ -960,16 +946,17 @@ struct MediaDetailScreen: View {
         let alternatives = playableAlternatives(in: variants)
         updateLiveAlternatives(variants)
         if variant.isDirect { launchingPlayback = true }
-        play(variant.playbackLink, playbackContext(for: episode, variant: variant, preference: preference, variants: variants), alternatives)
+        play(variant.playbackLink, playbackContext(for: episode, variant: variant, preference: preference,
+                                                   variants: variants, speed: speed), alternatives)
     }
 
-    private func step(to target: Episode.ID?, from current: Episode.ID) -> ((PlaybackVariantPreference?) -> Void)? {
+    private func step(to target: Episode.ID?, from current: Episode.ID) -> ((EpisodePlaybackTransition) -> Void)? {
         guard let target else { return nil }
-        return { preference in
+        return { transition in
             guard selection.episode == current, target != current else { return }
             selectEpisode(target)
             guard selection.episode == target else { return }
-            continuation = Continuation(target: target, preference: preference)
+            continuation = Continuation(target: target, transition: transition)
             let request = lookup
             if request.needsResolution { startResolution(request) }
             else { continuePlayback(for: request, resolved: []) }
@@ -981,12 +968,18 @@ struct MediaDetailScreen: View {
               let episode = navigation.episode(pending.target) else { return }
         continuation = nil
         let local = episode.links.map { Variant(source: .track(episode.id.track), link: $0) }
-        let variants = local + resolved
-        guard let match = pending.preference?.uniqueMatch(in: variants, identifiedBy: { $0.preference }) else {
+        let variants = unique(local + resolved)
+        let available = variants.filter(\.isDirect)
+        let exact = pending.transition.preference?.uniqueMatch(in: available, identifiedBy: { $0.preference })
+        let equivalent = available.filter(pending.transition.permits)
+        let visible = DisplayQualityFilter.apply(available, settings: qualitySettings, source: { $0.source.label },
+                                                 voice: \.voice, quality: \.quality, url: { $0.link.url })
+        guard let match = exact ?? (equivalent.count == 1 ? equivalent.first : nil)
+            ?? bestVariant(in: visible) else {
             unavailableContinuation = pending.target
             return
         }
-        playSelected(match, for: episode, among: variants)
+        playSelected(match, for: episode, among: variants, speed: pending.transition.speed)
     }
 
     @MainActor private func loadDetails() async {
@@ -1122,7 +1115,7 @@ struct MediaDetailScreen: View {
         }
         guard !Task.isCancelled else { return }
         resolvedIMDbID = imdbCandidate
-        let lineup = EpisodeNavigation(episodes)
+        let lineup = EpisodeNavigation(episodes, item: item)
         navigation = lineup
         let last = initialEpisode ?? watchRecords.first { $0.canResume && CatalogIdentity.matches($0.item, item) }?.episodeID
         let restored = lineup.initialSelection(historyID: last)
@@ -1220,7 +1213,7 @@ struct MediaDetailScreen: View {
             }
             if let pending = continuation,
                pending.target == request.episodeID,
-               let preference = pending.preference,
+               let preference = pending.transition.preference,
                let match = preference.uniqueMatch(in: entries, identifiedBy: { $0.preference }),
                !pendingSources.contains(match.group) {
                 continuePlayback(for: request, resolved: results)
@@ -1260,8 +1253,7 @@ struct MediaDetailScreen: View {
                 let ep = request.episodeID.flatMap(navigation.episode)
                 let videoID: String? = ep.flatMap {
                     guard let e = $0.number.flatMap(Int.init) else { return nil }
-                    let local = $0.season.flatMap(Int.init) ?? 1
-                    let s = TitleMatching.effectiveSeason(for: item, selectedSeason: local) ?? local
+                    let s = $0.season.flatMap(Int.init) ?? 1
                     return "\(imdb):\(s):\(e)"
                 }
                 if type == "movie" || videoID != nil {
@@ -1273,6 +1265,7 @@ struct MediaDetailScreen: View {
 
         let selectedEpisode = request.episodeID.flatMap(navigation.episode)
         let seasonNum = selectedEpisode.flatMap { $0.season.flatMap(Int.init) ?? 1 }
+        let providerSeason = selectedEpisode?.providerSeason.flatMap(Int.init) ?? seasonNum
         let episodeNum = selectedEpisode.flatMap { $0.number.flatMap(Int.init) }
         let onlineSource: String? = if case .online(let name) = onlySource { name } else { nil }
         let runOnline = (onlySource == nil || onlineSource != nil) && (!requiresEpisode || episodeNum != nil)
@@ -1364,9 +1357,10 @@ struct MediaDetailScreen: View {
                         let currentItem = item
                         let imdbID = request.imdbID
                         group.addTask {
-                            for await entry in resolver.streamResolve(for: currentItem, imdbID: imdbID, season: seasonNum,
+                            for await entry in resolver.streamResolve(for: currentItem, imdbID: imdbID, season: providerSeason,
                                                                       episode: episodeNum,
-                                                                      onlySource: torrentOnly ? "JacRed (Торренты)" : onlineSource) {
+                                                                      onlySource: torrentOnly ? "JacRed (Торренты)" : onlineSource,
+                                                                      displayedSeason: seasonNum) {
                                 if Task.isCancelled { break }
                                 let source = VariantSource.online(name: entry.sourceName)
                                 continuation.yield(.init(source: source, phase: entry.phase,

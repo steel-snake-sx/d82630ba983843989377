@@ -45,10 +45,11 @@ struct EpisodeNavigation {
         }
 
         let id: ID
-        let season: String?
+        var season: String?
         let number: String?
         let title: String?
         var links: [MediaLink] = []
+        var providerSeason: String? = nil
 
         var label: String {
             let name = title?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -119,12 +120,23 @@ struct EpisodeNavigation {
     private let seasonsByTrack: [Track: [Season]]
     private let episodesByID: [Episode.ID: Episode]
 
-    init(_ rows: [Episode] = []) {
+    init(_ rows: [Episode] = [], item: LibraryItem? = nil) {
+        let rawSeasons = Dictionary(grouping: rows, by: { $0.id.track }).mapValues { Set($0.map(\.season)) }
+        let inferredSeason = item.flatMap { TitleMatching.effectiveSeason(for: $0, selectedSeason: 1) }
         var trackOrder: [Track] = []
         var grouped: [Track: [Episode]] = [:]
         var byID: [Episode.ID: Episode] = [:]
-        for row in rows where !row.id.value.isEmpty && byID[row.id] == nil {
+        for original in rows where !original.id.value.isEmpty && byID[original.id] == nil {
+            var row = original
             let track = row.id.track
+            if let inferredSeason, inferredSeason > 1, rawSeasons[track]?.count == 1, row.season == "1" {
+                switch track {
+                case .aniLibria, .catalog, .kodik:
+                    row.providerSeason = row.providerSeason ?? row.season
+                    row.season = String(inferredSeason)
+                default: break
+                }
+            }
             if grouped[track] == nil { trackOrder.append(track) }
             grouped[track, default: []].append(row)
             byID[row.id] = row

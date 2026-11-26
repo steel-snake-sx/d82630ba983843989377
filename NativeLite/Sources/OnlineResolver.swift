@@ -247,6 +247,17 @@ struct OnlineResolver {
         let phase: Phase
     }
 
+    /// Build 76 saved the local season number for standalone anime releases.
+    /// Preserve the saved episode key and only correct labels we can identify.
+    static func legacyDisplayedSeason(for item: LibraryItem, episodeID: String?, stored: Int?) -> Int? {
+        guard stored == 1, let episodeID,
+              episodeID.hasPrefix("anilibria:") || (episodeID.hasPrefix("catalog:1:") &&
+                  (item.id.hasPrefix("mal:anime:") || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:"))) else {
+            return stored
+        }
+        return effectiveSeason(for: item, selectedSeason: stored)
+    }
+
     /// Streams providers independently, including incremental voice results
     /// and silent completion. Batch callers can request only one provider.
     func streamResolve(
@@ -254,11 +265,12 @@ struct OnlineResolver {
         imdbID: String?,
         season: Int?,
         episode: Int?,
-        onlySource: String? = nil
+        onlySource: String? = nil,
+        displayedSeason: Int? = nil
     ) -> AsyncStream<SourceUpdate> {
         let titleCandidates = Self.titleCandidates(for: item)
         let isAnime = Self.isAnimeLike(item)
-        let effectiveSeason = TitleMatching.effectiveSeason(for: item, selectedSeason: season)
+        let effectiveSeason = displayedSeason ?? TitleMatching.effectiveSeason(for: item, selectedSeason: season)
 
         return AsyncStream { continuation in
             let worker = Task {

@@ -140,6 +140,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         var ready = false
         var resume: PlayerResumeRecovery?
         var resumeSeekStarted = false
+        var didEnd = false
 
         init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int) {
             self.layer = layer
@@ -178,6 +179,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         variant = item.initialVariant
         super.init()
         times.current = PlayerUXRules.absoluteTime(item.position, duration: 0)
+        speed = PlayerUXRules.speed(item.context?.startingSpeed ?? 100, adding: 0)
     }
 
     var audioTracks: [any MediaPlayerTrack] { active?.layer.player.tracks(mediaType: .audio) ?? [] }
@@ -239,6 +241,11 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     func togglePlayback() {
         guard let active, switchOrigin == nil else { return }
+        if active.didEnd && canSeek {
+            wantsPlayback = true
+            seek(to: 0)
+            return
+        }
         wantsPlayback = !(isReady ? isPlaying : wantsPlayback)
         if wantsPlayback {
             if isReady { active.layer.play() }
@@ -275,7 +282,9 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         queuedSeek = nil
         seekID = UUID()
         let id = seekID
-        lane.layer.seek(time: target, autoPlay: false) { [weak self, weak lane] success in
+        let atEnd = times.duration > 0 && target >= times.duration
+        let seekTime = atEnd ? max(0, target - 0.1) : target
+        lane.layer.seek(time: seekTime, autoPlay: false) { [weak self, weak lane] success in
             Task { @MainActor [weak self, weak lane] in
                 guard let self, let lane, active === lane, seekID == id else { return }
                 if let queuedSeek {
@@ -285,6 +294,11 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                 isSeeking = false
                 if success {
                     awaitingResumeTick = nil
+                    lane.didEnd = false
+                    if atEnd {
+                        finishPlayback(in: lane)
+                        return
+                    }
                 } else if let protected = awaitingResumeTick {
                     times.current = protected
                 } else {
@@ -294,6 +308,22 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                 _ = subtitleModel.subtitle(currentTime: times.current)
             }
         }
+    }
+
+    private func finishPlayback(in lane: Lane) {
+        guard active === lane, isReady, !isSeeking, switchOrigin == nil, !lane.didEnd else { return }
+        lane.didEnd = true
+        awaitingResumeTick = nil
+        isPlaying = false
+        isBuffering = false
+        wantsPlayback = false
+        let duration = times.duration > 0 ? times.duration : lane.layer.player.duration
+        if duration.isFinite, duration > 0 {
+            times = Times(current: duration, duration: duration, buffered: duration)
+            onProgress?(duration, duration)
+        }
+        lane.layer.pause()
+        onEnded?()
     }
 
     func selectAudio(_ track: any MediaPlayerTrack) {
@@ -698,6 +728,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 extension PlayerPlaybackSession: KSPlayerLayerDelegate {
     func player(layer: KSPlayerLayer, state: KSPlayerState) {
         // KS publishes in willSet; leave that stack before calling back into it.
+        let currentSeek = seekID
         Task { @MainActor [weak self, weak layer] in
             guard let self, let layer else { return }
             if let candidate, candidate.layer === layer {
@@ -713,7 +744,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 active.ready = true
                 waitForSeekRange(in: active, staging: false)
             case .buffering, .bufferFinished:
-                guard isReady else { return }
+                guard isReady, !active.didEnd else { return }
                 isPlaying = true
                 isBuffering = state == .buffering
                 if switchOrigin == nil { wantsPlayback = true }
@@ -722,19 +753,14 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 isBuffering = false
                 if isReady, switchOrigin == nil, !isSeeking { wantsPlayback = false }
             case .playedToTheEnd:
-                guard isReady, awaitingResumeTick == nil, switchOrigin == nil else { return }
-                isPlaying = false
-                isBuffering = false
-                wantsPlayback = false
-                captureProgress()
-                onEnded?()
+                if seekID == currentSeek { finishPlayback(in: active) }
             default: break
             }
         }
     }
 
     func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
-        guard let active, active.layer === layer, isReady, !isSeeking, switchOrigin == nil else { return }
+        guard let active, active.layer === layer, isReady, !active.didEnd, !isSeeking, switchOrigin == nil else { return }
         if let target = awaitingResumeTick {
             guard PlayerResumeRecovery.confirmsTick(currentTime, target: target) else { return }
             awaitingResumeTick = nil
@@ -760,9 +786,13 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
     }
 
     func player(layer: KSPlayerLayer, finish error: Error?) {
-        guard error != nil else { return }
+        let currentSeek = seekID
         Task { @MainActor [weak self, weak layer] in
             guard let self, let layer else { return }
+            guard error != nil else {
+                if let active, active.layer === layer, seekID == currentSeek { finishPlayback(in: active) }
+                return
+            }
             if let lane = candidate, lane.layer === layer {
                 if lane.attempt == 0 {
                     retire(lane, keepRoute: true, staged: true)

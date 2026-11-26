@@ -157,9 +157,6 @@ struct YouTubePlayerView: View {
             .onChange(of: autoNext) { _, enabled in
                 if enabled { startCountdown() } else { cancelCountdown() }
             }
-            .onChange(of: playback.continuityPreference) {
-                if canStepAutomatically { startCountdown() } else { suspendCountdown() }
-            }
             .onChange(of: sheet) { _, value in
                 if value == nil { scheduleHide(); startCountdown() }
                 else { hideTask?.cancel(); suspendCountdown() }
@@ -587,8 +584,8 @@ struct YouTubePlayerView: View {
             PlayerEpisodesPanel(choices: episodes) { choice in
                 guard !choice.isCurrent else { sheet = nil; return }
                 if let select = choice.selectWithVariant {
-                    let preference = playback.continuityPreference
-                    leaveForEpisode { select(preference) }
+                    let transition = episodeTransition
+                    leaveForEpisode { select(transition) }
                 } else {
                     leaveForEpisode(choice.select)
                 }
@@ -743,7 +740,7 @@ struct YouTubePlayerView: View {
 
     private func startCountdown() {
         guard reachedEnd, autoNext, scenePhase == .active, sheet == nil, !showFineSpeed, scrubTime == nil, !playback.isSwitching,
-              canStepAutomatically, nextTask == nil, !switchingEpisode else { return }
+               hasNextEpisode, nextTask == nil, !switchingEpisode else { return }
         let duration = min(60, max(1, autoNextDuration))
         nextCountdown = duration
         nextTask = Task {
@@ -754,17 +751,13 @@ struct YouTubePlayerView: View {
             }
             nextCountdown = nil
             nextTask = nil
-            if canStepAutomatically { stepEpisode(next: true) }
+            if hasNextEpisode { stepEpisode(next: true) }
         }
     }
 
-    private var canStepAutomatically: Bool {
-        PlayerUXRules.canAutoAdvance(
-            hasLegacyNext: item.context?.nextEpisode != nil,
-            hasVariantAwareNext: item.context?.nextEpisodeWithVariant != nil,
-            hasProvenVariant: playback.continuityPreference != nil,
-            switched: playback.hasSwitched
-        )
+    private var episodeTransition: EpisodePlaybackTransition {
+        EpisodePlaybackTransition(preference: playback.continuityPreference, source: playback.variant.sourceName,
+                                  voice: playback.variant.voice, quality: playback.variant.quality, speed: playback.speed)
     }
 
     private func setSpeedCard(_ visible: Bool) {
@@ -788,8 +781,8 @@ struct YouTubePlayerView: View {
         let modern = next ? item.context?.nextEpisodeWithVariant : item.context?.previousEpisodeWithVariant
         let legacy = next ? item.context?.nextEpisode : item.context?.previousEpisode
         if let modern {
-            let preference = playback.continuityPreference
-            leaveForEpisode { modern(preference) }
+            let transition = episodeTransition
+            leaveForEpisode { modern(transition) }
         } else if let legacy { leaveForEpisode(legacy) }
     }
 

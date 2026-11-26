@@ -697,7 +697,7 @@ struct CatalogContinueHero: View {
                     .font(.title2.weight(.bold))
                     .foregroundStyle(titleColor)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-                Text(record.episodeLabel ?? "\(uxWatchTimestamp(record.seconds)) просмотрено")
+                Text(record.displayEpisodeLabel ?? "\(uxWatchTimestamp(record.seconds)) просмотрено")
                     .font(.caption)
                     .foregroundStyle(mutedColor)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)

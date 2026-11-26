@@ -303,7 +303,7 @@ private struct LiteWatchHistoryScreen<Detail: View>: View {
 
     private func historyRow(_ record: WatchRecord) -> some View {
         UXLibraryRow(record.item.title,
-                     subtitle: [record.episodeLabel, uxWatchTimestamp(record.seconds)].compactMap { $0 }.joined(separator: " · "),
+                     subtitle: [record.displayEpisodeLabel, uxWatchTimestamp(record.seconds)].compactMap { $0 }.joined(separator: " · "),
                      trailingSymbol: nil) {
             LitePoster(address: record.item.poster, artwork: artwork(record.item))
                 .frame(width: 40, height: 60)
@@ -327,7 +327,7 @@ struct ContinueTile: View {
                 Text(record.item.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(UXColor.text)
-                Text(record.episodeLabel ?? "\(uxWatchTimestamp(record.seconds)) просмотрено")
+                Text(record.displayEpisodeLabel ?? "\(uxWatchTimestamp(record.seconds)) просмотрено")
                     .font(.caption)
                     .foregroundStyle(UXColor.muted)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)

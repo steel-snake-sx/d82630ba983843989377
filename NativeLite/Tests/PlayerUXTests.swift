@@ -91,17 +91,19 @@ final class PlayerUXTests: XCTestCase {
         XCTAssertEqual(reloaded.last, .landscapeRight)
     }
 
-    func testAutoNextNeverFallsBackToTheOriginalVariantAfterASwitch() {
-        XCTAssertTrue(PlayerUXRules.canAutoAdvance(hasLegacyNext: true, hasVariantAwareNext: false,
-                                                   hasProvenVariant: false, switched: false))
-        XCTAssertFalse(PlayerUXRules.canAutoAdvance(hasLegacyNext: true, hasVariantAwareNext: false,
-                                                    hasProvenVariant: true, switched: true))
-        XCTAssertFalse(PlayerUXRules.canAutoAdvance(hasLegacyNext: true, hasVariantAwareNext: true,
-                                                    hasProvenVariant: false, switched: true))
-        XCTAssertTrue(PlayerUXRules.canAutoAdvance(hasLegacyNext: true, hasVariantAwareNext: true,
-                                                   hasProvenVariant: true, switched: true))
-        XCTAssertFalse(PlayerUXRules.canAutoAdvance(hasLegacyNext: false, hasVariantAwareNext: false,
-                                                    hasProvenVariant: true, switched: false))
+    func testAutoNextCanKeepNamedVariantWithoutAnIdenticalURL() {
+        let transition = EpisodePlaybackTransition(preference: nil, source: "HDRezka", voice: "StudioBand",
+                                                   quality: "1080p Ultra", speed: 130)
+        func stream(_ source: String, _ voice: String, _ quality: String) -> DetailVariant {
+            DetailVariant(source: .online(name: source),
+                          link: MediaLink(title: "Новый URL", url: "https://example.com/episode2.mp4",
+                                          voice: voice, quality: quality))
+        }
+        XCTAssertTrue(transition.permits(stream("HDRezka", "studioband", "1080p Ultra")))
+        XCTAssertFalse(transition.permits(stream("HDRezka", "studioband", "1080p")))
+        XCTAssertFalse(transition.permits(stream("HDRezka", "Another dub", "1080p Ultra")))
+        XCTAssertFalse(transition.permits(stream("Kodik", "studioband", "1080p Ultra")))
+        XCTAssertEqual(transition.speed, 130)
     }
 
     func testLaunchRetainsOriginalStreamIdentityThroughLoopbackURL() {

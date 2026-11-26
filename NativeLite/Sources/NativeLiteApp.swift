@@ -189,7 +189,7 @@ private struct LibraryScreen: View {
                     removeSaved: removeSaved,
                     removeHistory: removeHistory,
                     clearHistory: { historyData = Data() },
-                    playOffline: playOfflineDownload,
+                    playOffline: { playOfflineDownload($0) },
                     onOpenSettings: { selectedTab = 3 },
                     downloadsPresented: $showDownloads
                 ) { item, episode in
@@ -1177,7 +1177,7 @@ private struct LibraryScreen: View {
         }
     }
 
-    private func playOfflineDownload(_ download: DownloadItem) {
+    private func playOfflineDownload(_ download: DownloadItem, speed: Int? = nil) {
         guard let fileURL = download.localPlaybackURL else {
             error = "Локальный файл загрузки не найден."
             return
@@ -1193,14 +1193,15 @@ private struct LibraryScreen: View {
             candidate.sourceName == download.sourceName && candidate.voice == download.voice && candidate.quality == download.quality
         }
         let byEpisode = Dictionary(grouping: completed) { candidate in
-            "\(candidate.season ?? 1):\(candidate.episode ?? 0)"
+            "\(candidate.displaySeason ?? 1):\(candidate.episode ?? 0)"
         }
         let completedPeers = byEpisode.values.compactMap { candidates in
             candidates.first { $0.id == download.id } ?? candidates.first(where: matchesRendition) ?? candidates.first
-        }.sorted { ($0.season ?? 0, $0.episode ?? 0) < ($1.season ?? 0, $1.episode ?? 0) }
+        }.sorted { ($0.displaySeason ?? 0, $0.episode ?? 0) < ($1.displaySeason ?? 0, $1.episode ?? 0) }
         func adjacent(_ step: Int) -> DownloadItem? {
-            guard let episode = download.episode else { return nil }
-            return completed.first { $0.season == download.season && $0.episode == episode + step && matchesRendition($0) }
+            guard let index = completedPeers.firstIndex(where: { $0.id == download.id }),
+                  completedPeers.indices.contains(index + step) else { return nil }
+            return completedPeers[index + step]
         }
         let prevPeer = adjacent(-1)
         let nextPeer = adjacent(1)
@@ -1210,9 +1211,10 @@ private struct LibraryScreen: View {
                 label: peer.episodeDisplayLabel ?? peer.title,
                 isCurrent: peer.id == download.id,
                 select: { playOfflineDownload(peer) },
-                season: peer.season.map(String.init),
+                season: peer.displaySeason.map { "Сезон \($0)" },
                 number: peer.episode.map(String.init),
-                name: peer.episodeTitle
+                name: peer.episodeTitle,
+                selectWithVariant: { playOfflineDownload(peer, speed: $0.speed) }
             )
         }
 
@@ -1220,11 +1222,12 @@ private struct LibraryScreen: View {
             item: libItem,
             episodeID: epID,
             episodeLabel: download.episodeDisplayLabel,
-            previousEpisode: prevPeer.map { peer in { playOfflineDownload(peer) } },
-            nextEpisode: nextPeer.map { peer in { playOfflineDownload(peer) } },
             episodeChoices: choices,
             variant: UXOfflineHistory.record(for: download, in: history)?.variant,
-            declaredQuality: download.quality
+            declaredQuality: download.quality,
+            previousEpisodeWithVariant: prevPeer.map { peer in { playOfflineDownload(peer, speed: $0.speed) } },
+            nextEpisodeWithVariant: nextPeer.map { peer in { playOfflineDownload(peer, speed: $0.speed) } },
+            startingSpeed: speed
         )
         let record = UXOfflineHistory.record(for: download, in: history)
         let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0

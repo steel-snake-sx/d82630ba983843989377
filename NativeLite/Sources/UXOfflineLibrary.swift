@@ -11,12 +11,12 @@ enum UXOfflineHistory {
 
         // Older downloads only stored numbers. A matching number alone does
         // not prove that a provider episode belongs to this specific lineup.
-        let season = item.season ?? 1
+        let season = item.displaySeason ?? 1
         let labelPrefix = "Сезон \(season) · Серия \(episode)"
         let alternatePrefix = item.season == nil ? "Серия \(episode)" : labelPrefix
         let hits = Set(history.compactMap { record -> String? in
             guard record.item.id == item.mediaID, let id = record.episodeID, !id.hasPrefix("offline-"),
-                  let label = record.episodeLabel,
+                   let label = record.displayEpisodeLabel,
                   [labelPrefix, alternatePrefix].contains(where: {
                       label == $0 || label.hasPrefix($0 + " ·") || label.hasPrefix($0 + " —")
                   }) else { return nil }

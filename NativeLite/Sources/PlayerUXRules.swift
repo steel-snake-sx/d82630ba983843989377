@@ -39,11 +39,6 @@ enum PlayerUXRules {
         max(1, (count + episodePageSize - 1) / episodePageSize)
     }
 
-    static func canAutoAdvance(hasLegacyNext: Bool, hasVariantAwareNext: Bool,
-                               hasProvenVariant: Bool, switched: Bool) -> Bool {
-        if hasVariantAwareNext { return hasProvenVariant }
-        return hasLegacyNext && !switched
-    }
 }
 
 /// Carries the original absolute timestamp across decoder reopens. A shorter

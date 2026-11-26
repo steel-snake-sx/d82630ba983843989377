@@ -246,6 +246,43 @@ final class LiveIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveSintelBothEnginesEndExactlyOnceAndCanReplay() async throws {
+        let url = URL(string: "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4")!
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let (file, response) = try await session.download(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let basename = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for fileExtension in ["mp4", "mkv"] {
+            // Different extension selects KSMEPlayer; both engines decode the same real clip.
+            let local = basename.appendingPathExtension(fileExtension)
+            try FileManager.default.copyItem(at: file, to: local)
+            defer { try? FileManager.default.removeItem(at: local) }
+            let playback = PlayerPlaybackSession(item: PlayerLaunchItem(
+                url: local, title: "Sintel", subtitle: nil, position: 0, context: nil
+            ))
+            defer { playback.close() }
+            var endings = 0
+            var finalProgress = 0.0
+            playback.onEnded = { endings += 1 }
+            playback.onProgress = { time, duration in finalProgress = time / duration }
+            playback.start()
+            try await waitForPlayer("duration available") { playback.canSeek && playback.times.duration > 15 }
+            playback.seek(to: playback.times.duration - 1.25)
+            try await waitForPlayer("natural EOF") { endings == 1 }
+            XCTAssertEqual(finalProgress, 1)
+            playback.togglePlayback()
+            try await waitForPlayer("replay from start") { playback.isPlaying && playback.times.current < 5 }
+            playback.seek(to: playback.times.duration)
+            try await waitForPlayer("explicit seek to end") { endings == 2 }
+            try await Task.sleep(for: .milliseconds(400))
+            XCTAssertEqual(endings, 2)
+            XCTAssertEqual(finalProgress, 1)
+            print("Sintel \(fileExtension) lane: natural EOF, restart and seek to end completed once each")
+        }
+    }
+
+    @MainActor
     func testLiveAniLibriaDownloadsExact720And1080() async throws {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }

@@ -14,7 +14,30 @@ struct PlayerEpisodeChoice: Identifiable {
     var season: String? = nil
     var number: String? = nil
     var name: String? = nil
-    var selectWithVariant: ((PlaybackVariantPreference?) -> Void)? = nil
+    var selectWithVariant: ((EpisodePlaybackTransition) -> Void)? = nil
+}
+
+struct EpisodePlaybackTransition {
+    let preference: PlaybackVariantPreference?
+    let source: String?
+    let voice: String?
+    let quality: String?
+    let speed: Int
+
+    init(preference: PlaybackVariantPreference?, source: String? = nil, voice: String? = nil,
+         quality: String? = nil, speed: Int = 100) {
+        self.preference = preference
+        self.source = source
+        self.voice = voice
+        self.quality = quality
+        self.speed = speed
+    }
+
+    func permits(_ variant: DetailVariant) -> Bool {
+        guard variant.isDirect, let source else { return false }
+        return variant.playbackLink.sourceName == source && variant.voiceKey == (voice?.lowercased() ?? "")
+            && variant.qualityKey == DisplayQualityFilter.renditionKey(quality ?? "")
+    }
 }
 
 struct WatchContext {
@@ -27,9 +50,10 @@ struct WatchContext {
     var variant: PlaybackVariantPreference? = nil
     var declaredQuality: String? = nil
     var playerVariantMetadata: [MediaLink: PlayerVariantMetadata] = [:]
-    var previousEpisodeWithVariant: ((PlaybackVariantPreference?) -> Void)? = nil
-    var nextEpisodeWithVariant: ((PlaybackVariantPreference?) -> Void)? = nil
+    var previousEpisodeWithVariant: ((EpisodePlaybackTransition) -> Void)? = nil
+    var nextEpisodeWithVariant: ((EpisodePlaybackTransition) -> Void)? = nil
     var liveAlternatives: PlaybackAlternatives? = nil
+    var startingSpeed: Int? = nil
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 
@@ -80,6 +104,12 @@ struct WatchRecord: Codable, Identifiable {
         return max(0, min(1, seconds / duration))
     }
     var canResume: Bool { seconds >= 10 && fraction < 0.95 }
+    var displayEpisodeLabel: String? {
+        guard let label = episodeLabel, label.hasPrefix("Сезон 1 ·"),
+              let season = TitleMatching.legacyDisplayedSeason(for: item, episodeID: episodeID, stored: 1),
+              season > 1 else { return episodeLabel }
+        return "Сезон \(season)\(label.dropFirst("Сезон 1".count))"
+    }
 
     static func record(in records: [Self], item: LibraryItem, episodeID: String?,
                        episodeLabel: String?, seconds: Double, duration: Double, now: Date = .now,
