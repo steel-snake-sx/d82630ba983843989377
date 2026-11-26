@@ -80,6 +80,7 @@ struct MediaDetailScreen: View {
     private struct Continuation {
         let target: Episode.ID
         let transition: EpisodePlaybackTransition
+        let attemptsLeft: Int
     }
 
     private struct Lookup: Equatable {
@@ -955,13 +956,17 @@ struct MediaDetailScreen: View {
         guard let target else { return nil }
         return { transition in
             guard selection.episode == current, target != current else { return }
-            selectEpisode(target)
-            guard selection.episode == target else { return }
-            continuation = Continuation(target: target, transition: transition)
-            let request = lookup
-            if request.needsResolution { startResolution(request) }
-            else { continuePlayback(for: request, resolved: []) }
+            beginContinuation(to: target, transition: transition, attempts: transition.automaticAdvance ? 3 : 1)
         }
+    }
+
+    private func beginContinuation(to target: Episode.ID, transition: EpisodePlaybackTransition, attempts: Int) {
+        selectEpisode(target)
+        guard selection.episode == target else { return }
+        continuation = Continuation(target: target, transition: transition, attemptsLeft: attempts - 1)
+        let request = lookup
+        if request.needsResolution { startResolution(request) }
+        else { continuePlayback(for: request, resolved: []) }
     }
 
     private func continuePlayback(for request: Lookup, resolved: [Variant]) {
@@ -976,7 +981,12 @@ struct MediaDetailScreen: View {
         let visible = DisplayQualityFilter.apply(available, settings: qualitySettings, source: { $0.source.label },
                                                  voice: \.voice, quality: \.quality, url: { $0.link.url })
         guard let match = exact ?? (equivalent.count == 1 ? equivalent.first : nil)
+            ?? bestVariant(in: visible, matching: pending.transition.matchesVoiceAndSource)
             ?? bestVariant(in: visible) else {
+            if pending.attemptsLeft > 0, let next = navigation.neighbors(of: pending.target).next {
+                beginContinuation(to: next, transition: pending.transition, attempts: pending.attemptsLeft)
+                return
+            }
             unavailableContinuation = pending.target
             return
         }

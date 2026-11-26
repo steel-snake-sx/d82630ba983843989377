@@ -764,7 +764,7 @@ struct YouTubePlayerView: View {
             }
             nextCountdown = nil
             nextTask = nil
-            if hasNextEpisode { stepEpisode(next: true) }
+            if hasNextEpisode { stepEpisode(next: true, automatically: true) }
         }
     }
 
@@ -790,11 +790,12 @@ struct YouTubePlayerView: View {
         reachedEnd = false
     }
 
-    private func stepEpisode(next: Bool) {
+    private func stepEpisode(next: Bool, automatically: Bool = false) {
         let modern = next ? item.context?.nextEpisodeWithVariant : item.context?.previousEpisodeWithVariant
         let legacy = next ? item.context?.nextEpisode : item.context?.previousEpisode
         if let modern {
-            let transition = episodeTransition
+            var transition = episodeTransition
+            transition.automaticAdvance = automatically
             leaveForEpisode { modern(transition) }
         } else if let legacy { leaveForEpisode(legacy) }
     }

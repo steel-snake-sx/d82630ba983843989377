@@ -23,6 +23,7 @@ struct EpisodePlaybackTransition {
     let voice: String?
     let quality: String?
     let speed: Int
+    var automaticAdvance = false
 
     init(preference: PlaybackVariantPreference?, source: String? = nil, voice: String? = nil,
          quality: String? = nil, speed: Int = 100) {
@@ -34,9 +35,12 @@ struct EpisodePlaybackTransition {
     }
 
     func permits(_ variant: DetailVariant) -> Bool {
+        matchesVoiceAndSource(variant) && variant.qualityKey == DisplayQualityFilter.renditionKey(quality ?? "")
+    }
+
+    func matchesVoiceAndSource(_ variant: DetailVariant) -> Bool {
         guard variant.isDirect, let source else { return false }
         return variant.playbackLink.sourceName == source && variant.voiceKey == (voice?.lowercased() ?? "")
-            && variant.qualityKey == DisplayQualityFilter.renditionKey(quality ?? "")
     }
 }
 
