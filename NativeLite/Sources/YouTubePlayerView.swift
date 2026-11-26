@@ -425,12 +425,13 @@ struct YouTubePlayerView: View {
 
                 HStack(spacing: 16) {
                     Menu {
-                        ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                        let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+                        ForEach(rates, id: \.self) { rate in
                             Button {
                                 coordinator.playbackRate = rate
                             } label: {
                                 HStack {
-                                    Text("\(rate, specifier: "%.2g")x")
+                                    Text(String(format: "%.2gx", rate))
                                     if abs(coordinator.playbackRate - rate) < 0.01 {
                                         Image(systemName: "checkmark")
                                     }
@@ -438,7 +439,7 @@ struct YouTubePlayerView: View {
                             }
                         }
                     } label: {
-                        Label("\(coordinator.playbackRate, specifier: "%.2g")x", systemImage: "speedometer")
+                        Label(String(format: "%.2gx", coordinator.playbackRate), systemImage: "speedometer")
                             .font(.caption.weight(.semibold))
                     }
 
@@ -531,133 +532,11 @@ struct YouTubePlayerView: View {
     private var settingsSheet: some View {
         NavigationStack {
             List {
-                if qualityOptions.count > 1 {
-                    Section("Качество") {
-                        ForEach(qualityOptions) { alt in
-                            Button {
-                                switchAlternative(alt)
-                                showSettingsSheet = false
-                            } label: {
-                                HStack {
-                                    Text(alt.quality ?? alt.title)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if alt.url == activeURL {
-                                        Image(systemName: "checkmark").foregroundStyle(.blue)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if voiceOptions.count > 1 {
-                    Section("Озвучка") {
-                        ForEach(voiceOptions) { alt in
-                            Button {
-                                switchAlternative(alt)
-                                showSettingsSheet = false
-                            } label: {
-                                HStack {
-                                    Text(alt.voice ?? alt.title)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if (alt.voice ?? alt.title) == currentVoice {
-                                        Image(systemName: "checkmark").foregroundStyle(.blue)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let audioTracks = coordinator.playerLayer?.player.tracks(mediaType: .audio), !audioTracks.isEmpty {
-                    Section("Аудиодорожка") {
-                        ForEach(Array(audioTracks.enumerated()), id: \.offset) { _, track in
-                            Button {
-                                coordinator.playerLayer?.player.select(track: track)
-                                showSettingsSheet = false
-                            } label: {
-                                HStack {
-                                    Text(track.name.isEmpty ? "Дорожка \(track.trackID)" : track.name)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    if track.isEnabled {
-                                        Image(systemName: "checkmark").foregroundStyle(.blue)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("Субтитры") {
-                    Button {
-                        selectedExternalSub = nil
-                        coordinator.subtitleModel.selectedSubtitleInfo = nil
-                        showSettingsSheet = false
-                    } label: {
-                        HStack {
-                            Text("Выкл").foregroundStyle(.primary)
-                            Spacer()
-                            if selectedExternalSub == nil && coordinator.subtitleModel.selectedSubtitleInfo == nil {
-                                Image(systemName: "checkmark").foregroundStyle(.blue)
-                            }
-                        }
-                    }
-
-                    ForEach(activeSubtitles) { sub in
-                        Button {
-                            coordinator.subtitleModel.selectedSubtitleInfo = nil
-                            selectedExternalSub = sub
-                            showSettingsSheet = false
-                        } label: {
-                            HStack {
-                                Text(sub.label).foregroundStyle(.primary)
-                                Spacer()
-                                if selectedExternalSub == sub {
-                                    Image(systemName: "checkmark").foregroundStyle(.blue)
-                                }
-                            }
-                        }
-                    }
-
-                    ForEach(coordinator.subtitleModel.subtitleInfos, id: \.subtitleID) { info in
-                        Button {
-                            selectedExternalSub = nil
-                            coordinator.subtitleModel.selectedSubtitleInfo = info
-                            if let track = info as? MediaPlayerTrack {
-                                coordinator.playerLayer?.player.select(track: track)
-                            }
-                            showSettingsSheet = false
-                        } label: {
-                            HStack {
-                                Text(info.name).foregroundStyle(.primary)
-                                Spacer()
-                                if coordinator.subtitleModel.selectedSubtitleInfo?.subtitleID == info.subtitleID {
-                                    Image(systemName: "checkmark").foregroundStyle(.blue)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("Скорость воспроизведения") {
-                    ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                        Button {
-                            coordinator.playbackRate = rate
-                            showSettingsSheet = false
-                        } label: {
-                            HStack {
-                                Text("\(rate, specifier: "%.2g")x").foregroundStyle(.primary)
-                                Spacer()
-                                if abs(coordinator.playbackRate - rate) < 0.01 {
-                                    Image(systemName: "checkmark").foregroundStyle(.blue)
-                                }
-                            }
-                        }
-                    }
-                }
+                qualitySection
+                voiceSection
+                audioTracksSection
+                subtitlesSection
+                playbackRateSection
             }
             .navigationTitle("Параметры плеера")
             .navigationBarTitleDisplayMode(.inline)
@@ -668,6 +547,146 @@ struct YouTubePlayerView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    @ViewBuilder private var qualitySection: some View {
+        if qualityOptions.count > 1 {
+            Section("Качество") {
+                ForEach(qualityOptions) { alt in
+                    Button {
+                        switchAlternative(alt)
+                        showSettingsSheet = false
+                    } label: {
+                        HStack {
+                            Text(alt.quality ?? alt.title).foregroundStyle(.primary)
+                            Spacer()
+                            if alt.url == activeURL {
+                                Image(systemName: "checkmark").foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var voiceSection: some View {
+        if voiceOptions.count > 1 {
+            Section("Озвучка") {
+                ForEach(voiceOptions) { alt in
+                    Button {
+                        switchAlternative(alt)
+                        showSettingsSheet = false
+                    } label: {
+                        HStack {
+                            Text(alt.voice ?? alt.title).foregroundStyle(.primary)
+                            Spacer()
+                            if (alt.voice ?? alt.title) == currentVoice {
+                                Image(systemName: "checkmark").foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var audioTracksSection: some View {
+        if let audioTracks = coordinator.playerLayer?.player.tracks(mediaType: .audio), !audioTracks.isEmpty {
+            Section("Аудиодорожка") {
+                ForEach(0..<audioTracks.count, id: \.self) { index in
+                    let track = audioTracks[index]
+                    Button {
+                        coordinator.playerLayer?.player.select(track: track)
+                        showSettingsSheet = false
+                    } label: {
+                        HStack {
+                            Text(track.name.isEmpty ? "Дорожка \(track.trackID)" : track.name).foregroundStyle(.primary)
+                            Spacer()
+                            if track.isEnabled {
+                                Image(systemName: "checkmark").foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var subtitlesSection: some View {
+        let embedded = coordinator.subtitleModel.subtitleInfos
+        return Section("Субтитры") {
+            Button {
+                selectedExternalSub = nil
+                coordinator.subtitleModel.selectedSubtitleInfo = nil
+                showSettingsSheet = false
+            } label: {
+                HStack {
+                    Text("Выкл").foregroundStyle(.primary)
+                    Spacer()
+                    if selectedExternalSub == nil && coordinator.subtitleModel.selectedSubtitleInfo == nil {
+                        Image(systemName: "checkmark").foregroundStyle(.blue)
+                    }
+                }
+            }
+
+            ForEach(activeSubtitles) { sub in
+                Button {
+                    coordinator.subtitleModel.selectedSubtitleInfo = nil
+                    selectedExternalSub = sub
+                    showSettingsSheet = false
+                } label: {
+                    HStack {
+                        Text(sub.label).foregroundStyle(.primary)
+                        Spacer()
+                        if selectedExternalSub == sub {
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                }
+            }
+
+            ForEach(0..<embedded.count, id: \.self) { index in
+                let info = embedded[index]
+                Button {
+                    selectedExternalSub = nil
+                    coordinator.subtitleModel.selectedSubtitleInfo = info
+                    if let track = info as? MediaPlayerTrack {
+                        coordinator.playerLayer?.player.select(track: track)
+                    }
+                    showSettingsSheet = false
+                } label: {
+                    HStack {
+                        Text(info.name).foregroundStyle(.primary)
+                        Spacer()
+                        if coordinator.subtitleModel.selectedSubtitleInfo?.subtitleID == info.subtitleID {
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var playbackRateSection: some View {
+        let rates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+        return Section("Скорость воспроизведения") {
+            ForEach(rates, id: \.self) { rate in
+                Button {
+                    coordinator.playbackRate = rate
+                    showSettingsSheet = false
+                } label: {
+                    HStack {
+                        Text(String(format: "%.2gx", rate)).foregroundStyle(.primary)
+                        Spacer()
+                        if abs(coordinator.playbackRate - rate) < 0.01 {
+                            Image(systemName: "checkmark").foregroundStyle(.blue)
+                        }
+                    }
+                }
+            }
+        }
+    }
     }
 
     // MARK: - Helpers
