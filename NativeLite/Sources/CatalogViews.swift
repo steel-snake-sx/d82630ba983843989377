@@ -128,6 +128,20 @@ struct LiteCatalogScreen<Detail: View>: View {
                 .padding(.bottom, 10)
             catalogGrid
 
+            if category == .all {
+                let anime = Array(items.lazy.filter(CatalogCategory.anime.includes).prefix(3))
+                if !anime.isEmpty {
+                    UXLibrarySectionHeader(title: "Аниме") {
+                        Button { category = .anime } label: { UXLibrarySectionAction("Все") }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Все аниме")
+                    }
+                    .padding(.top, 25)
+                    .padding(.bottom, 10)
+                    posterGrid(anime)
+                }
+            }
+
             if category != .favorites, !messages.isEmpty {
                 DisclosureGroup("Не все каталоги ответили") {
                     VStack(alignment: .leading, spacing: 6) {
@@ -166,14 +180,18 @@ struct LiteCatalogScreen<Detail: View>: View {
                 symbol: category == .favorites ? "bookmark" : "film.stack"
             )
         } else {
-            CatalogPosterGrid {
-                ForEach(visible) { item in
-                    NavigationLink { detail(item, nil) } label: {
-                        PosterTile(item: item, artwork: artwork(item),
-                                   progress: history.first { CatalogIdentity.matches($0.item, item) }?.fraction)
-                    }
-                    .buttonStyle(.plain)
+            posterGrid(visible)
+        }
+    }
+
+    private func posterGrid(_ visible: [LibraryItem]) -> some View {
+        CatalogPosterGrid {
+            ForEach(visible) { item in
+                NavigationLink { detail(item, nil) } label: {
+                    PosterTile(item: item, artwork: artwork(item),
+                               progress: history.first { CatalogIdentity.matches($0.item, item) }?.fraction)
                 }
+                .buttonStyle(.plain)
             }
         }
     }

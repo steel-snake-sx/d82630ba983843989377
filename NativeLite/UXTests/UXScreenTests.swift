@@ -20,7 +20,8 @@ final class UXScreenTests: XCTestCase {
         capture("03-search-dark")
         tab("Моё", in: app)
         capture("04-my-library-dark")
-        app.staticTexts["Загрузки"].firstMatch.tap()
+        app.buttons["uxMyDownloads"].tap()
+        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Загрузки")
         capture("05-downloads-dark")
         tab("Настройки", in: app)
         capture("06-settings-dark")
@@ -33,6 +34,10 @@ final class UXScreenTests: XCTestCase {
         app.staticTexts["Исключения для источников"].tap()
         XCTAssertTrue(app.staticTexts["Kodik"].waitForExistence(timeout: 5))
         capture("08-quality-exceptions-dark")
+        tab("Моё", in: app)
+        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Загрузки")
+        tab("Настройки", in: app)
+        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Исключения для источников")
     }
 
     func testLightThemeAndSettingsOrientation() {

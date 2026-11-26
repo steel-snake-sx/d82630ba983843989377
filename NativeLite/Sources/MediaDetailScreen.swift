@@ -47,6 +47,7 @@ struct MediaDetailScreen: View {
     @State private var continuation: Continuation?
     @State private var unavailableContinuation: Episode.ID?
     @State private var chosenVariant: Variant?
+    @State private var choseManually = false
     @State private var previousVariant: Variant?
     @State private var liveAlternatives = PlaybackAlternatives()
     @State private var descriptionExpanded = false
@@ -206,7 +207,10 @@ struct MediaDetailScreen: View {
         .onChange(of: allVariants, initial: true) { _, variants in
             updateLiveAlternatives(variants)
         }
-        .onChange(of: qualityFilterData) { _, _ in showUnfiltered = false }
+        .onChange(of: qualityFilterData) { _, _ in
+            showUnfiltered = false
+            if !choseManually { chosenVariant = nil }
+        }
         .sheet(item: $activeSheet, onDismiss: {
             let action = queuedAction
             queuedAction = nil
@@ -385,6 +389,7 @@ struct MediaDetailScreen: View {
         guard selection != target else { return }
         previousVariant = chosenVariant ?? previousVariant
         chosenVariant = nil
+        choseManually = false
         liveAlternatives = PlaybackAlternatives()
         resolution = nil
         cancelResolution()
@@ -617,11 +622,11 @@ struct MediaDetailScreen: View {
         chosenVariant ?? automaticCandidate ?? bestVariant(in: filteredVariants.filter(\.isDirect))
     }
     private var automaticCandidate: Variant? {
+        let available = filteredVariants.filter(\.isDirect)
         let saved = currentWatchRecord?.variant ?? (initialEpisode == selection.episode?.historyID ? initialVariant : nil)
         let remembered = saved ?? previousVariant?.preference ?? latestVariant
-        if let match = remembered?.uniqueMatch(in: allVariants, identifiedBy: { $0.preference }) { return match }
+        if let match = remembered?.uniqueMatch(in: available, identifiedBy: { $0.preference }) { return match }
         if remembered != nil, isResolving { return nil }
-        let available = filteredVariants.filter(\.isDirect)
         if let previous = previousVariant {
             let matchingVoice = available.filter { $0.group == previous.group && $0.voiceKey == previous.voiceKey }
             if let match = bestVariant(in: matchingVoice, matching: { $0.qualityKey == previous.qualityKey }) ??
@@ -691,13 +696,31 @@ struct MediaDetailScreen: View {
                      ? "Источники не предоставили список серий." : "Нет доступных вариантов просмотра.")
                      .font(.subheadline).foregroundStyle(UXColor.muted)
             }
-            if !groups.isEmpty || !manualOnly.isEmpty || !torrents.isEmpty || !pending.isEmpty || pendingTorrents {
-                UXGroup {
-                    if qualitySettings.sourceSort == .quality {
+            if qualitySettings.sourceSort == .quality {
+                if !appropriate.isEmpty {
+                    UXGroup {
                         sourceRows(appropriate, visible: available, pending: pending)
+                    }
+                }
+                if !torrents.isEmpty || pendingTorrents {
+                    UXGroup {
                         torrentRow(torrents, loading: pendingTorrents)
-                        sourceRows(alternate, visible: available, pending: pending)
-                    } else if qualitySettings.sourceSort == .source {
+                    }
+                }
+                if !alternate.isEmpty || !manualOnly.isEmpty {
+                    if !appropriate.isEmpty || !torrents.isEmpty {
+                        Text("Другие варианты".uppercased())
+                            .font(.caption2.weight(.semibold)).tracking(0.8)
+                            .foregroundStyle(UXColor.muted)
+                            .padding(.top, 5)
+                    }
+                    UXGroup {
+                        sourceRows(alternate + manualOnly, visible: available, pending: pending)
+                    }
+                }
+            } else if !groups.isEmpty || !manualOnly.isEmpty || !torrents.isEmpty || pendingTorrents {
+                UXGroup {
+                    if qualitySettings.sourceSort == .source {
                         let torrentRank = qualitySettings.sourceRank("Торренты")
                         let before = groups.filter { qualitySettings.sourceRank($0.label) < torrentRank }
                         sourceRows(before, visible: available, pending: pending)
@@ -708,7 +731,12 @@ struct MediaDetailScreen: View {
                         torrentRow(torrents, loading: pendingTorrents)
                     }
                     sourceRows(manualOnly, visible: available, pending: pending)
-                    sourceRows(pending.filter { !groups.contains($0) && !manualOnly.contains($0) }, visible: available, pending: pending)
+                }
+            }
+            let waiting = pending.filter { !groups.contains($0) && !manualOnly.contains($0) }
+            if !waiting.isEmpty {
+                UXGroup {
+                    sourceRows(waiting, visible: available, pending: pending)
                 }
             }
             if groups.isEmpty && !manualOnly.isEmpty {
@@ -805,10 +833,12 @@ struct MediaDetailScreen: View {
                                  initial: initial,
                                  best: { bestVariant(in: $0) },
                                  onPlay: { variant in
+                                     choseManually = true
                                      closeSheet { playSelected(variant, for: selectedEpisode, among: allVariants) }
                                  },
                                  onSelect: { variant in
                                      chosenVariant = variant
+                                     choseManually = true
                                      continuation = nil
                                      unavailableContinuation = nil
                                      activeSheet = nil
