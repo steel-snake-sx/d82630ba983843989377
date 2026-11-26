@@ -502,6 +502,7 @@ struct DetailEpisodeBrowser: View {
     let offline: Set<Episode.ID>
     let select: (Episode.ID) -> Void
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
     @State private var page = 0
     @Environment(\.dynamicTypeSize) private var typeSize
     private let pageSize = 100
@@ -513,6 +514,9 @@ struct DetailEpisodeBrowser: View {
                 TextField("Номер или название серии", text: $query)
                     .foregroundStyle(UXColor.text)
                     .autocorrectionDisabled()
+                    .focused($searchFocused)
+                    .submitLabel(.search)
+                    .onSubmit { searchFocused = false }
                     .accessibilityIdentifier("ux-episodes-search")
                 if !query.isEmpty {
                     Button("Очистить поиск", systemImage: "xmark.circle.fill") { query = "" }
@@ -524,6 +528,8 @@ struct DetailEpisodeBrowser: View {
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(UXColor.surface, in: .rect(cornerRadius: 10))
+            .contentShape(Rectangle())
+            .onTapGesture { searchFocused = true }
             if searching {
                 Text(visible.isEmpty ? "Серия не найдена" : "Найдено: \(visible.count)")
                     .font(.caption).foregroundStyle(UXColor.muted)

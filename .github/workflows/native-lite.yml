@@ -42,6 +42,13 @@ jobs:
             -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO
             -resultBundlePath NativeLite.xcresult CODE_SIGNING_ALLOWED=NO
           )
+          if [[ "$GITHUB_REF_NAME" == native-lite-tests-ux-v1.3-focused-* ]]; then
+            args+=(
+              -only-testing:NativeLiteTests/DetailPlaybackTests
+              -only-testing:NativeLiteTests/PlayerUXTests
+              -only-testing:NativeLiteTests/UXPreferencesTests
+            )
+          fi
           if [[ "$GITHUB_REF_NAME" == native-lite-ipa-* && "$GITHUB_REF_NAME" != native-lite-ipa-torrent-candidate-* ]]; then
             args+=(
               -only-testing:NativeLiteTests/MediaSourcesTests/testFeedKeepsOnlySupportedLinksAndNamespacesItsIDs
@@ -64,10 +71,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-')
         run: bash Scripts/probe-torrent-ios.sh --peer-fixture
       - name: Capture native UX on iOS 18
-        if: ${{ !cancelled() && steps.project.outcome == 'success' && startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-review-') }}
+        id: ux_screens
+        if: ${{ !cancelled() && steps.project.outcome == 'success' && (startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-review-') || startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-focused-')) }}
         run: bash Scripts/ux-simulator.sh
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/native-lite-tests-ux-v1.3-review-') }}
+        if: ${{ !cancelled() && steps.ux_screens.outcome != 'skipped' && steps.ux_screens.outcome != '' }}
         with:
           name: ilampa-ux-v1.3-screens-${{ github.run_number }}
           path: NativeLite/build/ux-review/screens

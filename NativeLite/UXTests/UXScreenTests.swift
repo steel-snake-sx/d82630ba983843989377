@@ -15,6 +15,10 @@ final class UXScreenTests: XCTestCase {
         app.staticTexts["Синтел"].tap()
         XCTAssertTrue(app.buttons["Назад: Каталог"].waitForExistence(timeout: 8))
         capture("02-title-dark")
+        app.buttons["Изменить"].tap()
+        XCTAssertTrue(app.staticTexts["Озвучка"].waitForExistence(timeout: 5))
+        capture("19-source-picker")
+        app.buttons["Закрыть"].tap()
         app.buttons["Назад: Каталог"].tap()
         tab("Поиск", in: app)
         capture("03-search-dark")
@@ -38,6 +42,11 @@ final class UXScreenTests: XCTestCase {
         XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Загрузки")
         tab("Настройки", in: app)
         XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Исключения для источников")
+        app.buttons["ux-navigation-back"].tap()
+        app.buttons["ux-navigation-back"].tap()
+        app.staticTexts["Загрузки и хранилище"].tap()
+        XCTAssertEqual(app.staticTexts["ux-navigation-title"].label, "Хранилище")
+        capture("20-storage-dark")
     }
 
     func testLightThemeAndSettingsOrientation() {
@@ -47,7 +56,9 @@ final class UXScreenTests: XCTestCase {
         tab("Настройки", in: app)
         capture("10-settings-light")
         app.staticTexts["Оформление"].tap()
-        XCTAssertTrue(app.switches["Блокировка поворота"].waitForExistence(timeout: 5))
+        let rotation = app.switches["ux-rotation-lock"].firstMatch
+        XCTAssertTrue(rotation.waitForExistence(timeout: 5))
+        XCTAssertEqual(rotation.value as? String, "1")
         capture("11-appearance-light")
     }
 
@@ -62,8 +73,9 @@ final class UXScreenTests: XCTestCase {
         episodes.tap()
         let query = app.textFields["ux-episodes-search"]
         XCTAssertTrue(query.waitForExistence(timeout: 5))
-        query.tap()
+        query.coordinate(withNormalizedOffset: .init(dx: 0.25, dy: 0.5)).tap()
         query.typeText("2")
+        XCTAssertTrue(app.staticTexts["Найдено: 1"].waitForExistence(timeout: 5))
         capture("15-episode-search")
         let second = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 5))
@@ -79,6 +91,7 @@ final class UXScreenTests: XCTestCase {
         XCTAssertTrue(range.waitForExistence(timeout: 5))
         if !range.isHittable { app.swipeUp() }
         range.tap()
+        XCTAssertTrue(app.staticTexts["Серий: 2"].waitForExistence(timeout: 5))
         capture("17-download-range")
     }
 
@@ -94,6 +107,14 @@ final class UXScreenTests: XCTestCase {
 
         let rotate = app.buttons["ux-player-rotate"]
         XCTAssertTrue(rotate.waitForExistence(timeout: 12))
+        let clock = app.staticTexts["ux-player-clock"]
+        let playableFrame = expectation(for: NSPredicate { _, _ in
+            guard clock.exists, let time = clock.label.split(separator: " ").first else { return false }
+            let seconds = time.split(separator: ":").compactMap { Int($0) }
+            return seconds.reduce(0) { $0 * 60 + $1 } >= 2
+        }, evaluatedWith: nil)
+        wait(for: [playableFrame], timeout: 12)
+        if !rotate.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.48, dy: 0.45)).tap() }
         capture("12-player-portrait")
         XCUIDevice.shared.orientation = .landscapeLeft
         if !rotate.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.48, dy: 0.45)).tap() }

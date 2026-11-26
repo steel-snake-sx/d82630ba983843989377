@@ -429,7 +429,7 @@ private struct QualityHeightPicker: View {
             if inherit { Text("Общее").tag(nil as Int?) }
             Text("Авто").tag(inherit ? Optional(0) : nil)
             ForEach(DisplayQualitySettings.availableResolutions, id: \.self) { height in
-                Text("\(height)p").tag(Optional(height))
+                Text(verbatim: "\(height)p").tag(Optional(height))
             }
         }
         .pickerStyle(.menu).labelsHidden().font(.subheadline)

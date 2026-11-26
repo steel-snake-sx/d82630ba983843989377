@@ -100,7 +100,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     @Published private(set) var isBuffering = true
     @Published private(set) var isReady = false
     @Published private(set) var isSwitching = false
-    @Published private(set) var isFilling = false
+    @Published private(set) var isFilling = true
     @Published private(set) var canSeek = false
     @Published private(set) var canUsePiP = false
     @Published private(set) var isPiPActive = false

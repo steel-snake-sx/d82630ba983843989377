@@ -156,7 +156,7 @@ private struct LibraryScreen: View {
                 ) { item, episode in detail(item, episode: episode, backTitle: "Каталог") }
             }
             .uxTabSurface()
-            .tabItem { Label("Каталог", systemImage: "film") }
+            .tabItem { uxTabLabel("Каталог", "film") }
             .tag(0)
 
             NavigationStack {
@@ -174,7 +174,7 @@ private struct LibraryScreen: View {
                 ) { item in detail(item, backTitle: "Поиск") }
             }
             .uxTabSurface()
-            .tabItem { Label("Поиск", systemImage: "magnifyingglass") }
+            .tabItem { uxTabLabel("Поиск", "magnifyingglass") }
             .tag(1)
 
             NavigationStack {
@@ -193,14 +193,14 @@ private struct LibraryScreen: View {
                 }
             }
             .uxTabSurface()
-            .tabItem { Label("Моё", systemImage: "play.square.stack") }
+            .tabItem { uxTabLabel("Моё", "play.square.stack") }
             .tag(2)
 
             NavigationStack {
                 settingsRoot
             }
             .uxTabSurface()
-            .tabItem { Label("Настройки", systemImage: "gearshape") }
+            .tabItem { uxTabLabel("Настройки", "gearshape") }
             .tag(3)
         }
         .preferredColorScheme(appearance.scheme)
@@ -353,7 +353,9 @@ private struct LibraryScreen: View {
                         Text("Блокировка поворота").font(.subheadline.weight(.semibold))
                         Text("Каталог и другие экраны остаются вертикальными").font(.footnote).foregroundStyle(UXColor.muted)
                     }
-                }.uxSettingInsets()
+                }
+                .accessibilityIdentifier("ux-rotation-lock")
+                .uxSettingInsets()
             }
             Text("Плеер разворачивается вручную независимо от этой настройки.")
                 .font(.footnote).foregroundStyle(UXColor.muted)
@@ -446,6 +448,14 @@ private struct LibraryScreen: View {
                 }
             }
         }.uxSubnavigation("Источники", back: "Настройки")
+    }
+
+    private func uxTabLabel(_ text: String, _ symbol: String) -> some View {
+        Label {
+            Text(text)
+        } icon: {
+            Image(systemName: symbol).environment(\.symbolVariants, .none)
+        }
     }
 
     private func presetSettings(_ title: String, presetIndex: Int) -> some View {
@@ -632,7 +642,8 @@ private struct LibraryScreen: View {
                 ViewThatFits(in: .horizontal) {
                     speedSetting(horizontal: true)
                     speedSetting(horizontal: false)
-                }.uxSettingInsets()
+                }
+                .uxSettingInsets()
                 UXRule()
                 UXRowLabel(title: "Перемотка двойным тапом", subtitle: "На 10 секунд назад или вперёд")
                 UXRule()

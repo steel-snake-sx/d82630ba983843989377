@@ -199,7 +199,7 @@ struct YouTubePlayerView: View {
             videoStage(landscape: landscape, width: size.width)
                 .frame(width: size.width, height: videoHeight)
             portraitCaption
-                .frame(height: landscape ? 0 : min(115, max(0, size.height - videoHeight)), alignment: .topLeading)
+                .frame(height: landscape ? 0 : min(170, max(0, size.height - videoHeight)), alignment: .topLeading)
                 .clipped()
                 .opacity(landscape ? 0 : 1)
                 .accessibilityHidden(landscape)
@@ -443,6 +443,7 @@ struct YouTubePlayerView: View {
             HStack {
                 Text("\(playerClock(scrubTime ?? playback.times.current)) / \(playerClock(playback.times.duration))")
                     .font(.caption2.weight(.semibold).monospacedDigit())
+                    .accessibilityIdentifier("ux-player-clock")
                     .accessibilityHidden(true)
                 Spacer()
                 icon(rotation.direction.isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
