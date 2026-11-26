@@ -687,7 +687,6 @@ struct YouTubePlayerView: View {
             }
         }
     }
-    }
 
     // MARK: - Helpers
 
