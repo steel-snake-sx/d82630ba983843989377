@@ -518,11 +518,19 @@ final class RoutedNetworkCore: @unchecked Sendable {
         }
     }
 
-    func routedResponse(for request: URLRequest, sourceHint: String? = nil) async throws -> (Data, URLResponse) {
+    func routedResponse(for request: URLRequest, sourceHint: String? = nil,
+                        requireHTTPSuccess: Bool = false) async throws -> (Data, URLResponse) {
         guard let url = request.url else { throw MediaLocationError.invalidURL }
         let plan = routePlan(for: url, sourceHint: sourceHint)
+        func fetch(from session: URLSession) async throws -> (Data, URLResponse) {
+            let result = try await session.data(for: request)
+            if requireHTTPSuccess, let http = result.1 as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw MediaLocationError.http(http.statusCode)
+            }
+            return result
+        }
         do {
-            return try await plan.primary.data(for: request)
+            return try await fetch(from: plan.primary)
         } catch {
             if plan.primary === Self.directSession {
                 NetworkManager.notifyConfirmedDirectDNSErrorIfNeeded(error, for: url)
@@ -532,7 +540,7 @@ final class RoutedNetworkCore: @unchecked Sendable {
                   Self.shouldFallbackOnError(error) else {
                 throw error
             }
-            let result = try await fallback.data(for: request)
+            let result = try await fetch(from: fallback)
             rememberHostNeedsProxy(url)
             return result
         }

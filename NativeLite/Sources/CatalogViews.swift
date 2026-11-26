@@ -472,31 +472,14 @@ private struct SearchOpenedDetail<Content: View>: View {
     }
 }
 
-private final class RoutedImageCache: @unchecked Sendable {
-    static let shared = RoutedImageCache()
-    private let cache: NSCache<NSURL, UIImage> = {
-        let c = NSCache<NSURL, UIImage>()
-        c.countLimit = 350
-        c.totalCostLimit = 64 * 1024 * 1024
-        return c
-    }()
-
-    func image(for url: URL) -> UIImage? {
-        cache.object(forKey: url as NSURL)
-    }
-
-    func store(_ image: UIImage, for url: URL, byteCount: Int) {
-        cache.setObject(image, forKey: url as NSURL, cost: byteCount)
-    }
-}
-
 /// Respects RoutedNetworkCore split routing, unlike `AsyncImage`.
 struct RoutedRemoteImage: View {
     let url: URL
     var contentMode: ContentMode = .fill
     var placeholderSymbol: String = "film"
+    var pixels = 1_280
 
-    @ObservedObject private var xray = XrayCoreService.shared
+    @State private var xrayPort = XrayCoreService.shared.activeHTTPPort
     @State private var loadedURL: URL?
     @State private var loadedImage: UIImage?
     @State private var failed = false
@@ -504,11 +487,12 @@ struct RoutedRemoteImage: View {
     private struct LoadKey: Equatable {
         let url: URL
         let xrayPort: UInt16?
+        let pixels: Int
     }
 
     var body: some View {
         Group {
-            if let img = (loadedURL == url ? loadedImage : nil) ?? RoutedImageCache.shared.image(for: url) {
+            if loadedURL == url, let img = loadedImage {
                 Image(uiImage: img).resizable().aspectRatio(contentMode: contentMode)
             } else {
                 Image(systemName: failed ? "photo" : placeholderSymbol)
@@ -517,33 +501,13 @@ struct RoutedRemoteImage: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: LoadKey(url: url, xrayPort: xray.activeHTTPPort)) {
-            if let cached = RoutedImageCache.shared.image(for: url) {
-                loadedURL = url
-                loadedImage = cached
-                failed = false
-                return
-            }
-            failed = false
-            var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
-            req.httpShouldHandleCookies = false
-            req.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            do {
-                let (data, resp) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: "Постер")
-                guard !Task.isCancelled else { return }
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                      let uiImage = UIImage(data: data) else {
-                    failed = true
-                    return
-                }
-                RoutedImageCache.shared.store(uiImage, for: url, byteCount: data.count)
-                loadedURL = url
-                loadedImage = uiImage
-            } catch {
-                guard !Task.isCancelled else { return }
-                failed = true
-            }
+        .onReceive(XrayCoreService.shared.$activeHTTPPort) { if xrayPort != $0 { xrayPort = $0 } }
+        .task(id: LoadKey(url: url, xrayPort: xrayPort, pixels: pixels)) {
+            let image = await CatalogArtworkLoader.shared.image(at: url, pixels: pixels, routePort: xrayPort)
+            guard !Task.isCancelled else { return }
+            loadedURL = url
+            loadedImage = image
+            failed = image == nil
         }
     }
 }
@@ -567,6 +531,7 @@ struct CatalogArtwork: View {
     let address: String?
     let artwork: PersonalArtwork?
     let ratio: CGFloat
+    @Environment(\.displayScale) private var displayScale
     @State private var authenticatedImage: AuthenticatedImage?
 
     private struct AuthenticatedImage {
@@ -585,20 +550,24 @@ struct CatalogArtwork: View {
             .aspectRatio(ratio, contentMode: .fit)
             .overlay {
                 GeometryReader { bounds in
-                    image.frame(width: bounds.size.width, height: bounds.size.height).clipped()
+                    let demand = max(bounds.size.width, bounds.size.height) * displayScale
+                    let pixels = [192, 384, 640, 1_280].first { CGFloat($0) >= demand } ?? 1_280
+                    image(pixels: pixels)
+                        .frame(width: bounds.size.width, height: bounds.size.height).clipped()
+                        .task(id: personalArtwork.map { "\($0.identity):\(pixels)" }) {
+                            guard let artwork = personalArtwork,
+                                  let data = try? await artwork.source.artwork(for: artwork.itemID),
+                                  !Task.isCancelled,
+                                  let image = await CatalogArtworkLoader.decodePersonalArtwork(data, pixels: pixels),
+                                  !Task.isCancelled else { return }
+                            authenticatedImage = AuthenticatedImage(identity: artwork.identity, image: image)
+                        }
                 }
             }
             .accessibilityHidden(true)
-            .task(id: personalArtwork?.identity) {
-                authenticatedImage = nil
-                guard let artwork = personalArtwork,
-                      let data = try? await artwork.source.artwork(for: artwork.itemID),
-                      !Task.isCancelled, let image = UIImage(data: data) else { return }
-                authenticatedImage = AuthenticatedImage(identity: artwork.identity, image: image)
-            }
     }
 
-    @ViewBuilder private var image: some View {
+    @ViewBuilder private func image(pixels: Int) -> some View {
         if let personalArtwork {
             if let authenticatedImage, authenticatedImage.identity == personalArtwork.identity {
                 Image(uiImage: authenticatedImage.image).resizable().scaledToFill()
@@ -606,7 +575,7 @@ struct CatalogArtwork: View {
                 placeholder
             }
         } else if let url = address.flatMap(httpsURL) {
-            RoutedRemoteImage(url: url, contentMode: .fill, placeholderSymbol: "film")
+            RoutedRemoteImage(url: url, pixels: pixels)
         } else {
             placeholder
         }

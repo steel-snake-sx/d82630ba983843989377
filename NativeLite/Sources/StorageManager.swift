@@ -138,6 +138,7 @@ final class StorageManager: ObservableObject {
 
     func clearTemporaryFiles() {
         URLCache.shared.removeAllCachedResponses()
+        Task { await CatalogArtworkLoader.shared.clear() }
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory
         if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
