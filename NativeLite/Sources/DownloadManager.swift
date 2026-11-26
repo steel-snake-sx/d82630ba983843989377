@@ -154,6 +154,7 @@ enum HLSOfflinePlaylist {
         let height: Int?
         let url: URL
         let requiresSeparateAudio: Bool
+        let name: String?
     }
 
     struct MediaPlaylist: Sendable {
@@ -169,6 +170,7 @@ enum HLSOfflinePlaylist {
         var pendingBandwidth: Int?
         var pendingHeight: Int?
         var pendingAudio: String?
+        var pendingName: String?
         let externalAudio = Set(lines.compactMap { line -> String? in
             guard line.hasPrefix("#EXT-X-MEDIA:"), line.contains("TYPE=AUDIO"), line.contains("URI=") else { return nil }
             return firstStringCapture(#"GROUP-ID="([^"]+)""#, in: line)
@@ -179,10 +181,12 @@ enum HLSOfflinePlaylist {
                 pendingBandwidth = firstIntCapture(#"BANDWIDTH=(\d+)"#, in: line) ?? 0
                 pendingHeight = firstIntCapture(#"RESOLUTION=\d+x(\d+)"#, in: line)
                 pendingAudio = firstStringCapture(#"(?:[:,])AUDIO="([^"]+)""#, in: line)
+                pendingName = firstStringCapture(#"(?:[:,])NAME="([^"]+)""#, in: line)
             } else if !line.isEmpty && !line.hasPrefix("#"), let bw = pendingBandwidth {
                 if let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
                     variants.append(Variant(bandwidth: bw, height: pendingHeight, url: resolved,
-                                            requiresSeparateAudio: pendingAudio.map(externalAudio.contains) ?? false))
+                                            requiresSeparateAudio: pendingAudio.map(externalAudio.contains) ?? false,
+                                            name: pendingName))
                 }
                 pendingBandwidth = nil
                 pendingHeight = nil
@@ -194,7 +198,12 @@ enum HLSOfflinePlaylist {
     static func pickMasterVariant(_ variants: [Variant], preferredQuality: String) -> Variant? {
         guard !variants.isEmpty else { return nil }
         if let targetHeight = DisplayQualityFilter.height(from: preferredQuality) {
-            return variants.filter { $0.height == targetHeight }.max(by: { $0.bandwidth < $1.bandwidth })
+            let key = DisplayQualityFilter.renditionKey(preferredQuality)
+            return variants.filter { variant in
+                variant.height == targetHeight && (key == String(targetHeight) || variant.name.map {
+                    DisplayQualityFilter.renditionKey($0) == key
+                } == true)
+            }.max(by: { $0.bandwidth < $1.bandwidth })
         }
         return variants.max(by: { $0.bandwidth < $1.bandwidth })
     }
@@ -831,8 +840,11 @@ final class DownloadManager: NSObject, ObservableObject {
         var request = NetworkManager.mediaRequest(for: url, sourceHint: item.sourceName, timeout: timeout)
         if item.hdRezkaDownload != nil || item.sourceName.localizedCaseInsensitiveContains("HDRezka") {
             request.httpShouldHandleCookies = false
-            if let page = item.hdRezkaDownload?.page, httpsURL(page) != nil {
-                request.setValue(page, forHTTPHeaderField: "Referer")
+            if let page = (item.hdRezkaDownload?.page).flatMap(httpsURL), let origin = HDRezkaSource.origin(of: page) {
+                var referer = URLComponents(url: page, resolvingAgainstBaseURL: false)
+                referer?.query = nil
+                referer?.fragment = nil
+                request.setValue(HDRezkaSource.origin(of: url) == origin ? referer?.string : origin + "/", forHTTPHeaderField: "Referer")
             }
         }
         return request
@@ -1094,10 +1106,12 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         let checkpoint = try loadCheckpoint(item)
         guard range.start == (checkpoint?.committed ?? 0),
-              range.end - range.start + 1 == size, size <= OfflineByteCheckpoint.chunkSize,
               http.value(forHTTPHeaderField: "Content-Encoding").map({ $0.caseInsensitiveCompare("identity") == .orderedSame }) ?? true else {
             throw invalid
         }
+        let expectedChunk = range.end - range.start + 1
+        if size < expectedChunk { throw URLError(.networkConnectionLost) }
+        guard size == expectedChunk, size <= OfflineByteCheckpoint.chunkSize else { throw invalid }
         if range.start == 0 {
             try checkContainer()
             if size == range.total {
@@ -1125,6 +1139,9 @@ final class DownloadManager: NSObject, ObservableObject {
         try fm.createDirectory(at: workDirectory(item), withIntermediateDirectories: true)
         if checkpoint == nil {
             try fm.moveItem(at: file, to: part)
+            let output = try FileHandle(forWritingTo: part)
+            defer { try? output.close() }
+            try output.synchronize()
         } else {
             try input.seek(toOffset: 0)
             let output = try FileHandle(forWritingTo: part)

@@ -156,6 +156,7 @@ final class DownloadsAndStorageTests: XCTestCase {
             "https://cdn.example/video/720/index.m3u8"
         )
         XCTAssertNil(HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: "2160p"))
+        XCTAssertNil(HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: "1080p Ultra"))
         XCTAssertEqual(DisplayQualityFilter.renditionKey("FHD"), DisplayQualityFilter.renditionKey("1080p"))
         XCTAssertNotEqual(DisplayQualityFilter.renditionKey("1080p Ultra"), DisplayQualityFilter.renditionKey("1080p"))
 

@@ -67,6 +67,30 @@ final class OfflineTransferTests: XCTestCase {
     }
 
     @MainActor
+    func testPartialMP4RestoresCommittedOffsetAfterRelaunch() async throws {
+        let server = try OfflineFixtureServer()
+        let root = try await server.start()
+        let (original, index, mediaID) = makeManager()
+        var restored: DownloadManager?
+        defer { cleanup(restored ?? original, index); server.stop() }
+        original.enqueue([request(root, "range.mp4", mediaID, episode: 1)])
+        try await until { original.items.first?.status == .waitingForNetwork }
+        let interrupted = try XCTUnwrap(original.items.first)
+        let snapshot = try Data(contentsOf: index)
+        original.pause(id: interrupted.id)
+        try snapshot.write(to: index, options: .atomic)
+        server.restoreConnection()
+        let manager = DownloadManager(indexFileURL: index, permitLoopback: true)
+        restored = manager
+        try await until { manager.activeCount == 0 }
+        let item = try XCTUnwrap(manager.items.first)
+        XCTAssertEqual(item.id, interrupted.id)
+        let file = try XCTUnwrap(item.localPlaybackURL, item.errorMessage ?? "")
+        XCTAssertEqual(try Data(contentsOf: file), OfflineFixtureServer.video)
+        XCTAssertEqual(server.requests(for: "/range.mp4").filter { $0.hasPrefix("bytes=0-") }.count, 1)
+    }
+
+    @MainActor
     func testInterruptedHLSRestoresQueueAndReusesSavedSegment() async throws {
         let server = try OfflineFixtureServer()
         let root = try await server.start()
@@ -158,7 +182,13 @@ private final class OfflineFixtureServer: @unchecked Sendable {
         }
     }
 
-    func stop() { listener.cancel() }
+    func stop() {
+        queue.sync {
+            listener.cancel()
+            for connection in connections.values { connection.cancel() }
+            connections.removeAll()
+        }
+    }
     func restoreConnection() { queue.sync { connectionBroken = false } }
     func requests(for path: String) -> [String] { queue.sync { log[path] ?? [] } }
     var ifRangeWasValid: Bool { queue.sync { validIfRange } }
@@ -215,6 +245,9 @@ private final class OfflineFixtureServer: @unchecked Sendable {
         default: break
         }
         let response = Data("HTTP/1.1 \(status)\r\n\(headers)Content-Length: \(length ?? data.count)\r\nConnection: close\r\n\r\n".utf8) + data
-        c.send(content: response, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in self?.close(c) })
+        c.send(content: response, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.close(c); return }
+            c.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in self?.close(c) }
+        })
     }
 }

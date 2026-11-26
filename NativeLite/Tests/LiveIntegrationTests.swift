@@ -166,6 +166,31 @@ final class LiveIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testLivePublicMP4OpensOfflineInKSPlayer() async throws {
+        let id = UUID().uuidString
+        let index = FileManager.default.temporaryDirectory.appendingPathComponent("public-mp4-\(id).json")
+        let manager = DownloadManager(indexFileURL: index)
+        defer {
+            for item in manager.items { manager.cancelAndDelete(id: item.id) }
+            try? FileManager.default.removeItem(at: index)
+        }
+        let url = "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4"
+        manager.enqueue([DownloadRequest(mediaID: id, title: "Sintel trailer", originalTitle: nil, posterURL: nil,
+                                         kind: .movie, season: nil, episode: nil, episodeTitle: nil, sourceName: "Blender Foundation",
+                                         voice: "Original", quality: "480p", remoteURL: url, subtitles: [])])
+        let deadline = Date().addingTimeInterval(45)
+        while manager.activeCount > 0, Date() < deadline { try await Task.sleep(for: .milliseconds(150)) }
+        let item = try XCTUnwrap(manager.items.first)
+        let local = try XCTUnwrap(item.localPlaybackURL, item.errorMessage ?? item.status.rawValue)
+        XCTAssertGreaterThan(item.bytesDownloaded, 1_000_000)
+        #if DEBUG
+        let frame = try await OfflinePlaybackProbe.firstFrame(at: local)
+        XCTAssertEqual(frame?.height, 480)
+        print("Sintel direct MP4 offline KSPlayer frame=\(frame?.dimensions ?? "none") bytes=\(item.bytesDownloaded)")
+        #endif
+    }
+
+    @MainActor
     func testLiveAniLibriaDownloadsExact720And1080() async throws {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }
