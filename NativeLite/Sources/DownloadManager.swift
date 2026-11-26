@@ -875,7 +875,12 @@ final class DownloadManager: NSObject, ObservableObject {
             try Task.checkCancellation()
             let req = transferRequest(candidate, item: item, timeout: 20)
             do {
-                let (data, response) = try await hlsSession.data(for: req)
+                let (data, response): (Data, URLResponse)
+                if hlsSession === NetworkManager.sourceSession {
+                    (data, response) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: sourceHint)
+                } else {
+                    (data, response) = try await hlsSession.data(for: req)
+                }
                 guard let http = response as? HTTPURLResponse, let final = http.url,
                        mediaURL(final.absoluteString) != nil else { throw URLError(.badServerResponse) }
                 if let refusal = OfflineDownloadFailure.rejection(http, prefix: data.prefix(4096), stage: stage, requestedURL: candidate) {

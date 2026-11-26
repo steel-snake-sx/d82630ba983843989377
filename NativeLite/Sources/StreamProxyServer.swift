@@ -95,9 +95,25 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     static func shouldProxy(url: URL, sourceHint: String?) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        return isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint)
+        let overrideRoute = RoutedNetworkCore.shared.effectiveOverride(for: url)
+        switch overrideRoute {
+        case .proxy:
+            return RoutedNetworkCore.shared.currentProxySession() != nil
+        case .direct:
+            let ext = url.pathExtension.lowercased()
+            let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+            return isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint)
+        case .auto:
+            if NetworkManager.isKodikMedia(url, hint: sourceHint) {
+                return false
+            }
+            let ext = url.pathExtension.lowercased()
+            let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
+            if isHLS && NetworkManager.isAniLibriaMedia(url, hint: sourceHint) {
+                return true
+            }
+            return RoutedNetworkCore.shared.shouldProxyPlayback(url: url, sourceHint: sourceHint)
+        }
     }
 
     /// Only a legacy, unsigned AniLibria playlist can use a known alternative
@@ -225,7 +241,11 @@ final class StreamProxyServer: @unchecked Sendable {
             try Task.checkCancellation()
             var req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 10)
             req.httpMethod = method == "HEAD" ? "GET" : method
-            if let rangeHeader { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
+            if let rangeHeader {
+                req.setValue(rangeHeader, forHTTPHeaderField: "Range")
+            } else if method == "HEAD" {
+                req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+            }
 
             do {
                 let (data, response) = try await upstreamSession.data(for: req)

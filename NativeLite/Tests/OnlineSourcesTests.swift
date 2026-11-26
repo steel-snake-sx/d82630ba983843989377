@@ -1,4 +1,5 @@
 import Foundation
+import LibXray
 import XCTest
 @testable import NativeLite
 
@@ -257,5 +258,126 @@ final class OnlineSourcesTests: XCTestCase {
         let first = try XCTUnwrap(items.first)
         XCTAssertEqual(first.overview, "Химмель и команда продолжают путь.")
         XCTAssertEqual(first.originalTitle, "Frieren: Beyond Journey's End Season 2")
+    }
+
+    func testRoutedNetworkSplitClassificationAndFailoverPlan() throws {
+        // Direct-only: Kodik, dynamic solodcdn CDNs, Anixsekai, CDNVideoHub, loopback/LAN
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://kodikplayer.com/seria/1/abc")!), .alwaysDirect)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://cloud-01.solodcdn.com/hls/720.m3u8")!), .alwaysDirect)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://api-s.anixsekai.com/search/releases/0")!), .alwaysDirect)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://plapi.cdnvideohub.com/api/v1/player/sv/playlist")!), .alwaysDirect)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "http://192.168.1.2:2424/api/files")!), .alwaysDirect)
+
+        // Proxy-preferred when Xray is active: TMDB, posters, Comet, Torrentio, Cinemeta, AniLibria
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://api.themoviedb.org/3/trending/all/week")!), .proxyWhenAvailable)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://image.tmdb.org/t/p/w342/poster.jpg")!), .proxyWhenAvailable)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://torrentio.strem.fun/manifest.json")!), .proxyWhenAvailable)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://comet.feels.legal/manifest.json")!), .proxyWhenAvailable)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://v3-cinemeta.strem.io/manifest.json")!), .proxyWhenAvailable)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://anilibria.top/api/v1/anime/releases/latest")!), .proxyWhenAvailable)
+
+        // Direct with Xray fallback in .smart mode
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://hdrzk.org/")!), .directWithProxyFallback)
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: URL(string: "https://shikimori.io/api/graphql")!), .directWithProxyFallback)
+
+        // Verify active routing plan keeps Kodik direct while sending TMDB/Comet/posters through Xray
+        let core = RoutedNetworkCore.shared
+        core.configureXrayRouting(httpPort: 18080, socksPort: 18081, routingMode: .smart)
+        defer { core.configureXrayRouting(httpPort: nil, socksPort: nil, routingMode: .smart) }
+
+        XCTAssertEqual(core.routePlan(for: URL(string: "https://cloud.solodcdn.com/video.m3u8")!, sourceHint: "Kodik").primaryLabel, "Прямой")
+        XCTAssertFalse(StreamProxyServer.shouldProxy(url: URL(string: "https://cloud.solodcdn.com/video.m3u8")!, sourceHint: "Kodik"))
+        XCTAssertEqual(core.routePlan(for: URL(string: "https://image.tmdb.org/t/p/w342/poster.jpg")!).primaryLabel, "Xray")
+        XCTAssertEqual(core.routePlan(for: URL(string: "https://comet.feels.legal/manifest.json")!).primaryLabel, "Xray")
+        XCTAssertTrue(core.shouldProxyPlayback(url: URL(string: "https://anilibria.top/video.m3u8")!, sourceHint: "AniLibria"))
+    }
+
+    func testXraySubscriptionXHTTPAndTCPValidation() throws {
+        let vlessXHTTP = "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption=none&security=reality&sni=www.yahoo.com&fp=chrome&pbk=4mN7X8k9rQ0yP2wS5tU7vW9xY1zA3bC5dE7fG9hJ1kM&sid=ab12&type=xhttp&path=%2Fxhttp&mode=auto#NL%20XHTTP"
+        let vlessTCP = "vless://22222222-2222-4222-8222-222222222222@example.org:443?encryption=none&security=tls&sni=example.org&type=tcp&flow=xtls-rprx-vision#FI%20TCP"
+        let subText = Data("\(vlessXHTTP)\n\(vlessTCP)\n".utf8).base64EncodedString()
+
+        let nodes = try XrayCoreService.parseNodes(fromSubscriptionText: subText)
+        XCTAssertEqual(nodes.count, 2)
+        XCTAssertEqual(nodes[0].name, "NL XHTTP")
+        XCTAssertEqual(nodes[0].transport, "xhttp")
+        XCTAssertEqual(nodes[0].security, "reality")
+        XCTAssertEqual(nodes[1].name, "FI TCP")
+        XCTAssertEqual(nodes[1].transport, "tcp")
+        XCTAssertEqual(nodes[1].security, "tls")
+
+        for node in nodes {
+            let runtimeJSON = try XrayCoreService.buildRuntimeConfig(for: node.rawLink, httpPort: 28080, socksPort: 28081)
+            XCTAssertTrue(runtimeJSON.contains("kodikplayer.com"))
+            XCTAssertTrue(runtimeJSON.contains("solodcdn.com"))
+            XCTAssertFalse(runtimeJSON.contains("geoip:private"))
+
+            let envelope: [String: Any] = [
+                "apiVersion": 3,
+                "method": "testXray",
+                "payload": ["xrayJson": runtimeJSON]
+            ]
+            let reqData = try JSONSerialization.data(withJSONObject: envelope)
+            let reqStr = try XCTUnwrap(String(data: reqData, encoding: .utf8))
+            let rawResp = LibXrayInvoke(reqStr)
+            let respObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(rawResp.utf8)) as? [String: Any])
+            XCTAssertEqual(respObj["success"] as? Bool, true, "LibXray testXray failed for \(node.name): \(rawResp)")
+        }
+
+        let portsReq = #"{"apiVersion":3,"method":"getFreePorts","payload":{"count":2}}"#
+        let portsResp = LibXrayInvoke(portsReq)
+        let portsObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(portsResp.utf8)) as? [String: Any])
+        XCTAssertEqual(portsObj["success"] as? Bool, true)
+    }
+
+    func testManualRoutingOverridesAndXrayDomainRulesAndTCPPing() async throws {
+        let core = RoutedNetworkCore.shared
+        core.configureXrayRouting(httpPort: 18080, socksPort: 18081, routingMode: .smart)
+        defer {
+            core.updateManualRouting(ManualRoutingSettings())
+            core.configureXrayRouting(httpPort: nil, socksPort: nil, routingMode: .smart)
+        }
+
+        // Custom rule overrides Kodik to Xray and HDRezka to Direct; custom domain routes via Xray
+        var manual = ManualRoutingSettings()
+        manual.serviceOverrides["kodik"] = .proxy
+        manual.serviceOverrides["tmdb-api"] = .direct
+        manual.customRules.append(CustomDomainRule(id: UUID(), domain: "custom-tracker.example", route: .proxy))
+        core.updateManualRouting(manual)
+
+        let kodikURL = URL(string: "https://cloud.solodcdn.com/video.m3u8")!
+        XCTAssertEqual(core.routePlan(for: kodikURL, sourceHint: "Kodik").primaryLabel, "Xray (ручн.)")
+        XCTAssertTrue(StreamProxyServer.shouldProxy(url: kodikURL, sourceHint: "Kodik"))
+
+        let tmdbURL = URL(string: "https://api.themoviedb.org/3/movie/550")!
+        XCTAssertEqual(core.routePlan(for: tmdbURL).primaryLabel, "Прямой (ручн.)")
+
+        let customURL = URL(string: "https://sub.custom-tracker.example/announce")!
+        XCTAssertEqual(core.routePlan(for: customURL).primaryLabel, "Xray (ручн.)")
+
+        // Synchronized Xray JSON routing removes overridden Kodik from directDomains and places it in proxyDomains
+        let rules = core.xrayDomainRoutingInputs()
+        XCTAssertFalse(rules.directDomains.contains("domain:kodikplayer.com"))
+        XCTAssertTrue(rules.proxyDomains.contains("domain:kodikplayer.com"))
+        XCTAssertTrue(rules.proxyDomains.contains("domain:custom-tracker.example"))
+        XCTAssertTrue(rules.directDomains.contains("domain:api.themoviedb.org"))
+
+        XCTAssertEqual(CustomDomainRule.normalizedDomain(from: "https://Example.ORG/path?q=1"), "example.org")
+        XCTAssertNil(CustomDomainRule.normalizedDomain(from: "notadomain"))
+
+        // Verify TCP ping executes cleanly without mutating or clearing nodes
+        let unreachableNode = XrayNode(
+            id: UUID(),
+            name: "Closed Port",
+            rawLink: "vless://11111111-1111-4111-8111-111111111111@127.0.0.1:1?type=tcp#Closed",
+            scheme: "vless",
+            transport: "tcp",
+            security: "",
+            host: "127.0.0.1",
+            port: "1"
+        )
+        let tcpResults = await XrayCoreService.measureTCPBatch(for: [unreachableNode])
+        XCTAssertEqual(tcpResults.count, 1)
+        XCTAssertEqual(tcpResults[unreachableNode.id], -1)
     }
 }

@@ -188,6 +188,14 @@ func boundedHTTPSData(session: URLSession, url: URL, limit: Int = 2 * 1024 * 102
 func boundedHTTPSData(session: URLSession, request: URLRequest, limit: Int = 2 * 1024 * 1024,
                        delegate: URLSessionTaskDelegate? = nil,
                        mapHTTPError: ((Int, Data) -> Error)? = nil) async throws -> Data {
+    if session === NetworkManager.sourceSession {
+        return try await RoutedNetworkCore.shared.routedHTTPSData(
+            request: request,
+            limit: limit,
+            delegate: delegate,
+            mapHTTPError: mapHTTPError
+        )
+    }
     guard let url = request.url, httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
     let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let http = response as? HTTPURLResponse, let final = http.url,
