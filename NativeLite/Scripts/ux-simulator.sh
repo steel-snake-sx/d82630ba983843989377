@@ -32,9 +32,13 @@ out="$PWD/build/ux-review"
 mkdir -p "$out/screens"
 bundle="$out/NativeLiteUX.xcresult"
 status=0
+test_selection=()
+if [[ -n "${UX_ONLY_TEST:-}" ]]; then
+    test_selection+=("-only-testing:$UX_ONLY_TEST")
+fi
 xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device" \
     -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
-    -resultBundlePath "$bundle" CODE_SIGNING_ALLOWED=NO || status=$?
+    -resultBundlePath "$bundle" ${test_selection[@]+"${test_selection[@]}"} CODE_SIGNING_ALLOWED=NO || status=$?
 if [[ -d "$bundle" ]]; then
     xcrun xcresulttool export attachments --path "$bundle" --output-path "$out/screens" || true
     python3 - "$out/screens" <<'PY'

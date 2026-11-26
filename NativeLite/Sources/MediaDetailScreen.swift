@@ -221,6 +221,7 @@ struct MediaDetailScreen: View {
                 sourceSheet(group)
             case .episodes:
                 episodesSheet
+                    .presentationDetents([.medium, .large])
             case .torrents:
                 torrentSheet
             case .quality:

@@ -174,12 +174,7 @@ struct DetailSheet<Content: View, Footer: View>: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) { content }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 12)
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
+        VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
                 Text(title).font(.title2.weight(.bold))
                     .foregroundStyle(UXColor.text).accessibilityAddTraits(.isHeader)
@@ -190,9 +185,18 @@ struct DetailSheet<Content: View, Footer: View>: View {
             .padding(.horizontal, 20)
             .padding(.top, 12)
             .padding(.bottom, 8)
-            .background(UXColor.background)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) { content }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 12)
+            }
+            .frame(maxHeight: .infinity)
+            .scrollDismissesKeyboard(.interactively)
+
+            footer
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         .background(UXColor.background)
         .foregroundStyle(UXColor.text)
         .tint(UXColor.accent)
@@ -514,6 +518,7 @@ struct DetailEpisodeBrowser: View {
                 TextField("Номер или название серии", text: $query)
                     .foregroundStyle(UXColor.text)
                     .autocorrectionDisabled()
+                    .frame(minHeight: 44)
                     .focused($searchFocused)
                     .submitLabel(.search)
                     .onSubmit { searchFocused = false }
@@ -528,8 +533,6 @@ struct DetailEpisodeBrowser: View {
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(UXColor.surface, in: .rect(cornerRadius: 10))
-            .contentShape(Rectangle())
-            .onTapGesture { searchFocused = true }
             if searching {
                 Text(visible.isEmpty ? "Серия не найдена" : "Найдено: \(visible.count)")
                     .font(.caption).foregroundStyle(UXColor.muted)

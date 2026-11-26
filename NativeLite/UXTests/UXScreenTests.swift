@@ -73,7 +73,9 @@ final class UXScreenTests: XCTestCase {
         episodes.tap()
         let query = app.textFields["ux-episodes-search"]
         XCTAssertTrue(query.waitForExistence(timeout: 5))
-        query.coordinate(withNormalizedOffset: .init(dx: 0.25, dy: 0.5)).tap()
+        capture("21-episodes-before-search")
+        query.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "Episode search did not open the keyboard")
         query.typeText("2")
         XCTAssertTrue(app.staticTexts["Найдено: 1"].waitForExistence(timeout: 5))
         capture("15-episode-search")
