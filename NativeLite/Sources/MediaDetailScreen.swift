@@ -11,7 +11,7 @@ struct MediaDetailScreen: View {
     let kodikToken: String
     let personalConnection: PersonalConnection?
     let toggleSaved: (LibraryItem) -> Void
-    let play: (MediaLink, WatchContext?) -> Void
+    let play: (MediaLink, WatchContext?, [MediaLink]) -> Void
     var initialVariant: PlaybackVariantPreference? = nil
     var tmdbToken: String = ""
     var onlineConfig: OnlineResolver.Configuration = .init()
@@ -279,7 +279,7 @@ struct MediaDetailScreen: View {
                 if let trailer = (metadata?.trailerURL ?? item.trailer).flatMap(httpsURL) {
                     if ["m3u8", "mp4", "mov"].contains(trailer.pathExtension.lowercased()) {
                         Button("Смотреть трейлер") {
-                            play(MediaLink(title: "Трейлер", url: trailer.absoluteString), nil)
+                            play(MediaLink(title: "Трейлер", url: trailer.absoluteString), nil, [])
                         }
                         .buttonStyle(.borderless)
                     } else {
@@ -457,7 +457,8 @@ struct MediaDetailScreen: View {
         let preference = variant.preference.flatMap { candidate in
             candidate.uniqueMatch(in: variants, identifiedBy: { $0.preference }) == variant ? candidate : nil
         }
-        play(variant.link, playbackContext(for: episode, variant: variant, preference: preference))
+        let playableAlternatives = variants.map(\.link).filter { $0.opensExternally != true }
+        play(variant.link, playbackContext(for: episode, variant: variant, preference: preference), playableAlternatives)
     }
 
     private func step(to target: Episode.ID?, from current: Episode.ID,
@@ -719,76 +720,53 @@ private struct StreamRow: View {
     let sourceLabel: String
     let session: URLSession
     let play: (MediaLink) -> Void
-    @State private var maximum: Int?
-    @State private var checked = false
-    @State private var checking = false
-    @State private var probeFailed = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             if link.opensExternally == true {
                 if let url = httpsURL(link.url) {
-                    Link("\(link.title) · по внешней ссылке ↗", destination: url)
-                    Text("Этот вариант не воспроизводится в iLampa.").font(.caption).foregroundStyle(.secondary)
+                    Link("\(link.title) ↗", destination: url)
                 } else {
-                    Text("Внешняя ссылка недоступна.").foregroundStyle(.secondary)
+                    Text("Ссылка недоступна").foregroundStyle(.secondary)
                 }
             } else if case .torrent? = try? PlaybackLocation(link.url) {
                 #if NATIVE_TORRENT
-                Button { play(link) } label: { Label(link.title, systemImage: "arrow.down.circle") }
-                    .accessibilityLabel(playbackLabel)
+                Button { play(link) } label: {
+                    Label(displayTitle, systemImage: "arrow.down.circle")
+                }
+                .accessibilityLabel(playbackLabel)
                 #else
-                Text(link.title).foregroundStyle(.secondary)
-                Text("Торрент-движок ещё не подключён.").font(.caption)
+                Text(displayTitle).foregroundStyle(.secondary)
                 #endif
             } else {
-                Button(link.title) { play(link) }
-                    .accessibilityLabel(playbackLabel)
-            }
-            if link.title != sourceLabel { Text(sourceLabel).font(.caption).foregroundStyle(.secondary) }
-            if let voice = link.voice { Text(voice).font(.caption) }
-            if !link.nativeSubtitles.isEmpty {
-                Label("Внешние субтитры: \(link.nativeSubtitles.count)", systemImage: "captions.bubble")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let label = StreamQuality.declaredLabel(for: link) {
-                Text("Заявлено источником: \(label)").font(.caption).foregroundStyle(.secondary)
-            }
-            if let maximum {
-                Text("Максимум в плейлисте HLS: \(maximum)p").font(.caption).foregroundStyle(.secondary)
-            } else if checked {
-                Text("Плейлист HLS не указал максимум").font(.caption).foregroundStyle(.secondary)
-            } else if StreamQuality.declaredLabel(for: link) == nil {
-                Text("Качество не заявлено").font(.caption).foregroundStyle(.secondary)
-            }
-            if link.opensExternally != true, let url = httpsURL(link.url),
-               StreamQuality.canInspectHLS(at: url), !checked {
-                Button(checking ? "Читаю плейлист…" : "Узнать максимум качества") {
-                    checking = true
+                Button { play(link) } label: {
+                    Label(displayTitle, systemImage: "play.fill")
                 }
-                .buttonStyle(.borderless)
-                .disabled(checking)
-                .task(id: checking) {
-                    guard checking else { return }
-                    do {
-                        let measured = try await StreamQuality.advertisedMaximum(session: session, url: url)
-                        guard !Task.isCancelled else { return }
-                        maximum = measured
-                        checked = true
-                        probeFailed = false
-                    } catch {
-                        guard !Task.isCancelled else { return }
-                        probeFailed = true
-                    }
-                    checking = false
+                .accessibilityLabel(playbackLabel)
+            }
+            HStack(spacing: 8) {
+                Text(sourceLabel)
+                if let quality = StreamQuality.declaredLabel(for: link) {
+                    Text("• \(quality)")
+                }
+                if !link.nativeSubtitles.isEmpty {
+                    Label("\(link.nativeSubtitles.count)", systemImage: "captions.bubble")
                 }
             }
-            if probeFailed { Text("Не удалось прочитать HLS-плейлист.").font(.caption).foregroundStyle(.secondary) }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
     }
 
+    private var displayTitle: String {
+        if let voice = link.voice?.trimmingCharacters(in: .whitespacesAndNewlines), !voice.isEmpty {
+            return voice
+        }
+        return link.title
+    }
+
     private var playbackLabel: String {
-        [link.title, link.title != sourceLabel ? sourceLabel : nil, link.voice, StreamQuality.declaredLabel(for: link)]
+        [displayTitle, sourceLabel, StreamQuality.declaredLabel(for: link)]
             .compactMap { $0 }.joined(separator: " · ")
     }
 }

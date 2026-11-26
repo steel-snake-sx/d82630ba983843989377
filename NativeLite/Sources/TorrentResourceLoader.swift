@@ -19,7 +19,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
             switch self {
             case .invalid: return "Не удалось открыть раздачу."
             case .noMetadata: return "Не удалось дождаться списка файлов от пиров."
-            case .unsupported: return "Не найден выбранный видеофайл MP4, M4V или MOV."
+            case .unsupported: return "Не найден выбранный видеофайл в раздаче."
             case .space: return "Недостаточно места для временных данных раздачи."
             case .noData: return "Пиры не успели передать запрошенную часть видео."
             }
@@ -155,6 +155,18 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     }
 
     func makeAsset(for file: File) async throws -> AVURLAsset {
+        let selected = try await selectFile(file)
+        var address = URLComponents()
+        address.scheme = "ilampa-torrent"
+        address.host = "local"
+        address.path = "/\(scratch.lastPathComponent)/video.\(selected.ext)"
+        guard let url = address.url else { throw Failure.invalid }
+        let asset = AVURLAsset(url: url)
+        asset.resourceLoader.setDelegate(self, queue: self.queue)
+        return asset
+    }
+
+    func selectFile(_ file: File) async throws -> (file: File, ext: String) {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 guard let handle = self.activeHandle, self.file == nil else {
@@ -172,19 +184,54 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     return
                 }
                 let ext = (file.name as NSString).pathExtension.lowercased()
-                var address = URLComponents()
-                address.scheme = "ilampa-torrent"
-                address.host = "local"
-                address.path = "/\(self.scratch.lastPathComponent)/video.\(ext)"
-                guard let url = address.url else {
-                    continuation.resume(throwing: Failure.invalid)
-                    return
-                }
                 self.file = file
                 self.buffer = Data(count: 256 * 1024)
-                let asset = AVURLAsset(url: url)
-                asset.resourceLoader.setDelegate(self, queue: self.queue)
-                continuation.resume(returning: asset)
+                continuation.resume(returning: (file, ext.isEmpty ? "mkv" : ext))
+            }
+        }
+    }
+
+    enum ReadChunkResult: Sendable {
+        case data(Data)
+        case pending
+        case eof
+        case failed(Int32)
+    }
+
+    func readChunk(offset: Int64, length: Int32, lookAheadOffsets: [Int64] = []) async -> ReadChunkResult {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let handle = self.activeHandle, let file = self.file else {
+                    continuation.resume(returning: .failed(-3))
+                    return
+                }
+                if offset >= file.bytes {
+                    continuation.resume(returning: .eof)
+                    return
+                }
+                var offsets = [offset] + lookAheadOffsets
+                if offsets.count > 16 { offsets = Array(offsets.prefix(16)) }
+                let prio = offsets.withUnsafeBufferPointer {
+                    lite_torrent_prioritize(handle, $0.baseAddress, $0.count)
+                }
+                if prio < 0 {
+                    continuation.resume(returning: .failed(prio))
+                    return
+                }
+                let cap = max(1, min(length, Int32(self.buffer.count)))
+                let bytes = self.buffer.withUnsafeMutableBytes {
+                    lite_torrent_read(handle, offset, $0.baseAddress, cap)
+                }
+                if bytes > 0, bytes <= cap {
+                    let chunk = self.buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: Int(bytes)) }
+                    continuation.resume(returning: .data(chunk))
+                } else if bytes == 0 {
+                    continuation.resume(returning: .eof)
+                } else if bytes == -2 {
+                    continuation.resume(returning: .pending)
+                } else {
+                    continuation.resume(returning: .failed(bytes))
+                }
             }
         }
     }

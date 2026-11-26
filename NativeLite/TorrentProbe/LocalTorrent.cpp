@@ -24,7 +24,7 @@ namespace lt = libtorrent;
 namespace {
 constexpr auto metadata_limit = 4 * 1024 * 1024;
 constexpr auto piece_limit = 16 * 1024 * 1024;
-constexpr auto file_limit = std::int64_t{8} * 1024 * 1024 * 1024;
+constexpr auto file_limit = std::int64_t{64} * 1024 * 1024 * 1024;
 constexpr auto file_count_limit = 2048;
 constexpr auto read_limit = 256 * 1024;
 constexpr auto look_ahead_limit = 2 * 1024 * 1024;
@@ -162,12 +162,18 @@ bool supported(lt::file_storage const &files, lt::file_index_t index)
     if (files.file_flags(index) & (lt::file_storage::flag_pad_file | lt::file_storage::flag_symlink)) return false;
     if (files.file_size(index) <= 0 || files.file_size(index) > file_limit) return false;
     auto const name = files.file_name(index);
-    if (name.size() < 5 || name.size() > 1023) return false;
-    std::string ext(name.end() - 4, name.end());
+    if (name.size() < 4 || name.size() > 1023) return false;
+    auto const dot = name.rfind('.');
+    if (dot == lt::string_view::npos || dot + 1 >= name.size()) return false;
+    std::string ext(name.substr(dot));
     for (auto &c : ext) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    return ext == ".mp4" || ext == ".m4v" || ext == ".mov";
+    return ext == ".mp4" || ext == ".m4v" || ext == ".mov"
+        || ext == ".mkv" || ext == ".avi" || ext == ".webm"
+        || ext == ".ts" || ext == ".m2ts" || ext == ".flv"
+        || ext == ".wmv" || ext == ".mpg" || ext == ".mpeg"
+        || ext == ".3gp";
 }
 }
 

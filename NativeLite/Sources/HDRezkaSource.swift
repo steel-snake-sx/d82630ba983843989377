@@ -1,9 +1,8 @@
 import Foundation
 
-/// Native HDRezka client ported from `online_mod.js` (`rezka2`) and `bridges/rezka_service.py`.
-/// Supports mirror configuration, login via `/ajax/login/`, manual cookie-session import
-/// (including `dle_user_id`, `dle_password`, `PHPSESSID` for Premium/VIP), search,
-/// translators, seasons/episodes, and `#h` stream URL decoding.
+/// Native HDRezka client ported from `online_mod.js` (`rezka2`), `bridges/rezka_service.py`,
+/// and verified endpoints from `HDRezka-1.6.0-NetworkFix` (`/search/?do=search&subaction=search`,
+/// `/engine/ajax/search.php`, `/ajax/get_cdn_series/`).
 struct HDRezkaSource {
     struct SearchResult: Identifiable, Sendable {
         let id: String
@@ -29,12 +28,14 @@ struct HDRezkaSource {
     }
 
     struct PageDetails: Sendable {
+        let pageURL: URL
         let filmID: String
         let isSeries: Bool
         let favs: String
         let translators: [Translator]
         let seasons: [(id: String, name: String)]
         let episodes: [EpisodeItem]
+        let otherParts: [(title: String, url: URL)]
         let isBlocked: Bool
     }
 
@@ -48,7 +49,7 @@ struct HDRezkaSource {
             switch self {
             case .invalidMirror: return "Некорректный HTTPS-адрес зеркала HDRezka."
             case .invalidCredentials: return "Введите логин и пароль или cookie-сессию HDRezka."
-            case .antiBotChallenge: return "Зеркало HDRezka требует проверку от ботов. Попробуйте другое зеркало или импортируйте cookie-сессию."
+            case .antiBotChallenge: return "Зеркало HDRezka вернуло антибот-проверку. Проверьте зеркало или cookie-сессию."
             case .loginFailed(let msg): return msg
             }
         }
@@ -59,7 +60,7 @@ struct HDRezkaSource {
     let cookieHeader: String
 
     static let defaultMirror = URL(string: "https://rezka.ag")!
-    private static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     private static let trashTokens = [
         "$$!!@$$@^!@#$$@",
         "@@@@@!##!^^^",
@@ -90,6 +91,7 @@ struct HDRezkaSource {
         req.httpMethod = "POST"
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(mirror.absoluteString + "/", forHTTPHeaderField: "Referer")
+        req.setValue(mirror.absoluteString, forHTTPHeaderField: "Origin")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
 
@@ -105,6 +107,7 @@ struct HDRezkaSource {
         guard let http = response as? HTTPURLResponse else {
             throw AuthError.loginFailed("Некорректный ответ сервера HDRezka.")
         }
+        DebugDiagnosticsStore.log("HDRezka", "login POST \(loginURL.absoluteString) -> HTTP \(http.statusCode)")
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let success = json["success"] as? Bool ?? false
             let message = json["message"] as? String ?? ""
@@ -115,8 +118,14 @@ struct HDRezkaSource {
             throw AuthError.loginFailed("HDRezka ответил HTTP \(http.statusCode).")
         }
 
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: allStringHeaders(http), for: mirror)
-        let header = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        let responseCookies = HTTPCookie.cookies(withResponseHeaderFields: allStringHeaders(http), for: mirror)
+        let storedCookies = session.configuration.httpCookieStorage?.cookies(for: mirror) ?? []
+        var merged: [String: String] = [:]
+        for c in storedCookies + responseCookies {
+            merged[c.name] = c.value
+        }
+        let header = merged.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "; ")
+        DebugDiagnosticsStore.log("HDRezka", "login cookies captured: \(merged.keys.sorted().joined(separator: ", "))")
         guard !header.isEmpty else {
             throw AuthError.loginFailed("Авторизация прошла, но сервер не выдал cookie. Используйте импорт cookie.")
         }
@@ -136,25 +145,76 @@ struct HDRezkaSource {
     // MARK: - Search & Page Parsing
 
     func search(_ query: String) async throws -> [SearchResult] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
-        var parts = URLComponents(url: mirror.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [
-            .init(name: "do", value: "search"),
-            .init(name: "subaction", value: "search"),
-            .init(name: "q", value: trimmed)
-        ]
-        guard let url = parts.url else { return [] }
-        let html = try await fetchHTML(url: url)
-        return Self.parseSearchHTML(html, mirror: mirror)
+        let variants = Self.queryVariants(for: query)
+        for q in variants {
+            // 1. Standard HTML search
+            var parts = URLComponents(url: mirror.appendingPathComponent("search/"), resolvingAgainstBaseURL: false)!
+            parts.queryItems = [
+                .init(name: "do", value: "search"),
+                .init(name: "subaction", value: "search"),
+                .init(name: "q", value: q)
+            ]
+            if let url = parts.url {
+                do {
+                    let html = try await fetchHTML(url: url, referer: mirror.absoluteString + "/")
+                    let parsed = Self.parseSearchHTML(html, mirror: mirror)
+                    DebugDiagnosticsStore.log("HDRezka", "search '\(q)' on \(mirror.host ?? "") -> \(parsed.count) items (HTML \(html.count) bytes)")
+                    if !parsed.isEmpty { return parsed }
+                } catch {
+                    DebugDiagnosticsStore.log("HDRezka", "search HTML '\(q)' error: \(error.localizedDescription)")
+                }
+            }
+
+            // 2. Live AJAX search fallback (/engine/ajax/search.php, used by HDRezka iOS app)
+            let ajaxResults = await ajaxSearch(q)
+            if !ajaxResults.isEmpty {
+                DebugDiagnosticsStore.log("HDRezka", "ajaxSearch '\(q)' on \(mirror.host ?? "") -> \(ajaxResults.count) items")
+                return ajaxResults
+            }
+        }
+        return []
+    }
+
+    private func ajaxSearch(_ query: String) async -> [SearchResult] {
+        let url = mirror.appendingPathComponent("engine/ajax/search.php")
+        var parts = URLComponents()
+        parts.queryItems = [.init(name: "q", value: query)]
+        guard let data = try? await postForm(url: url, formQuery: parts.percentEncodedQuery ?? "", referer: mirror.absoluteString + "/"),
+              let html = String(data: data, encoding: .utf8) else {
+            return []
+        }
+        return Self.parseAjaxSearchHTML(html, mirror: mirror)
     }
 
     func fetchDetails(pageURL: URL) async throws -> PageDetails? {
-        let html = try await fetchHTML(url: pageURL)
-        return Self.parsePageHTML(html)
+        let targetURL = Self.rewriteToMirror(pageURL, mirror: mirror)
+        let html = try await fetchHTML(url: targetURL, referer: mirror.absoluteString + "/")
+        let details = Self.parsePageHTML(html, pageURL: targetURL, mirror: mirror)
+        DebugDiagnosticsStore.log(
+            "HDRezka",
+            "page \(targetURL.path) (\(html.count) bytes) -> filmID=\(details?.filmID ?? "nil"), translators=\(details?.translators.count ?? 0), isSeries=\(details?.isSeries ?? false)"
+        )
+        return details
     }
 
-    func fetchEpisodes(filmID: String, translatorID: String, favs: String) async -> (seasons: [(id: String, name: String)], episodes: [EpisodeItem])? {
+    func resolvePartForSeason(details: PageDetails, season: Int) async -> PageDetails {
+        guard !details.otherParts.isEmpty else { return details }
+        let existingSeasons = Set(details.seasons.compactMap { Int($0.id) })
+        if existingSeasons.contains(season) { return details }
+
+        let pattern = "(?:\\[(?:ТВ|TV)-?\(season)\\]|\\b\(season)\\s*(?:сезон|season)\\b)"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return details }
+        for part in details.otherParts {
+            let range = NSRange(part.title.startIndex..., in: part.title)
+            if regex.firstMatch(in: part.title, range: range) != nil,
+               let sub = try? await fetchDetails(pageURL: part.url) {
+                return sub
+            }
+        }
+        return details
+    }
+
+    func fetchEpisodes(filmID: String, translatorID: String, favs: String, referer: URL) async -> (seasons: [(id: String, name: String)], episodes: [EpisodeItem])? {
         let url = mirror.appendingPathComponent("ajax/get_cdn_series/")
         var parts = URLComponents()
         parts.queryItems = [
@@ -163,7 +223,7 @@ struct HDRezkaSource {
             .init(name: "favs", value: favs),
             .init(name: "action", value: "get_episodes")
         ]
-        guard let data = try? await postForm(url: url, formQuery: parts.percentEncodedQuery ?? ""),
+        guard let data = try? await postForm(url: url, formQuery: parts.percentEncodedQuery ?? "", referer: referer.absoluteString),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let seasonsHTML = json["seasons"] as? String ?? ""
         let episodesHTML = json["episodes"] as? String ?? ""
@@ -182,7 +242,8 @@ struct HDRezkaSource {
             .init(name: "favs", value: details.favs),
             .init(name: "action", value: "get_movie")
         ]
-        return await resolveAJAXStreams(url: url, formQuery: parts.percentEncodedQuery ?? "", voice: translator.name)
+        return await resolveAJAXStreams(url: url, formQuery: parts.percentEncodedQuery ?? "",
+                                        referer: details.pageURL.absoluteString, voice: translator.name)
     }
 
     func resolveEpisodeStreams(details: PageDetails, translator: Translator, season: String, episode: String) async -> [MediaLink] {
@@ -196,17 +257,27 @@ struct HDRezkaSource {
             .init(name: "favs", value: details.favs),
             .init(name: "action", value: "get_stream")
         ]
-        return await resolveAJAXStreams(url: url, formQuery: parts.percentEncodedQuery ?? "", voice: translator.name)
+        return await resolveAJAXStreams(url: url, formQuery: parts.percentEncodedQuery ?? "",
+                                        referer: details.pageURL.absoluteString, voice: translator.name)
     }
 
-    private func resolveAJAXStreams(url: URL, formQuery: String, voice: String) async -> [MediaLink] {
-        guard let data = try? await postForm(url: url, formQuery: formQuery),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawURL = json["url"] as? String, !rawURL.isEmpty else { return [] }
+    private func resolveAJAXStreams(url: URL, formQuery: String, referer: String, voice: String) async -> [MediaLink] {
+        guard let data = try? await postForm(url: url, formQuery: formQuery, referer: referer),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            DebugDiagnosticsStore.log("HDRezka", "AJAX get_cdn_series failed for voice=\(voice)")
+            return []
+        }
+
+        guard let rawURL = json["url"] as? String, !rawURL.isEmpty else {
+            let msg = json["message"] as? String ?? "empty url"
+            DebugDiagnosticsStore.log("HDRezka", "AJAX get_cdn_series voice=\(voice) returned no url: \(msg)")
+            return []
+        }
 
         let decoded = Self.decodeStreamString(rawURL)
         let subtitles = Self.parseSubtitles(json["subtitle"] as? String)
         let parsed = Self.parseQualityPlaylist(decoded)
+        DebugDiagnosticsStore.log("HDRezka", "AJAX voice=\(voice) -> \(parsed.count) qualities, \(subtitles.count) subs")
 
         return parsed.map { entry in
             MediaLink(
@@ -221,10 +292,12 @@ struct HDRezkaSource {
 
     // MARK: - Networking
 
-    private func fetchHTML(url: URL) async throws -> String {
+    private func fetchHTML(url: URL, referer: String) async throws -> String {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(mirror.absoluteString + "/", forHTTPHeaderField: "Referer")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
         if !cookieHeader.isEmpty {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
@@ -236,21 +309,43 @@ struct HDRezkaSource {
         return html
     }
 
-    private func postForm(url: URL, formQuery: String) async throws -> Data {
+    private func postForm(url: URL, formQuery: String, referer: String) async throws -> Data {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         req.httpMethod = "POST"
         req.httpBody = Data(formQuery.utf8)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(mirror.absoluteString + "/", forHTTPHeaderField: "Referer")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.setValue(mirror.absoluteString, forHTTPHeaderField: "Origin")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
         if !cookieHeader.isEmpty {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         return try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024)
     }
 
-    // MARK: - Decoders & HTML Parsers
+    // MARK: - Helpers & Decoders
+
+    static func rewriteToMirror(_ url: URL, mirror: URL) -> URL {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
+        parts.scheme = mirror.scheme ?? "https"
+        parts.host = mirror.host
+        parts.port = mirror.port
+        return parts.url ?? url
+    }
+
+    static func queryVariants(for query: String) -> [String] {
+        let base = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return [] }
+        var out: [String] = [base]
+        let noYo = base.replacingOccurrences(of: "ё", with: "е").replacingOccurrences(of: "Ё", with: "Е")
+        if noYo != base { out.append(noYo) }
+        if let split = base.range(of: #"[:—]"#, options: .regularExpression) {
+            let short = String(base[..<split.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !short.isEmpty && !out.contains(short) { out.append(short) }
+        }
+        return out
+    }
 
     static func decodeStreamString(_ raw: String) -> String {
         guard raw.hasPrefix("#") else { return raw }
@@ -278,14 +373,13 @@ struct HDRezkaSource {
             let candidates = urlsPart.components(separatedBy: " or ").map {
                 $0.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            // Prefer HLS .m3u8 for adaptive iOS playback, fallback to .mp4
             let chosen = candidates.first(where: { $0.lowercased().contains(".m3u8") && httpsURL($0) != nil })
                 ?? candidates.first(where: { httpsURL($0) != nil })
             if let url = chosen.flatMap(httpsURL)?.absoluteString {
                 results.append((label, url))
             }
         }
-        return results.reversed() // Highest quality first
+        return results.reversed()
     }
 
     static func parseSubtitles(_ raw: String?) -> [ExternalSubtitle] {
@@ -301,35 +395,76 @@ struct HDRezkaSource {
     }
 
     static func parseSearchHTML(_ html: String, mirror: URL) -> [SearchResult] {
-        let single = html.replacingOccurrences(of: "\n", with: " ")
-        let itemPattern = #"<div class="b-content__inline_item"[^>]*data-id="(\d+)"[^>]*data-url="([^"]+)"[^>]*>(.*?)</div>\s*</div>"#
-        guard let regex = try? NSRegularExpression(pattern: itemPattern) else { return [] }
-        let matches = regex.matches(in: single, range: NSRange(single.startIndex..., in: single))
-        return matches.prefix(20).compactMap { m -> SearchResult? in
-            guard let idRange = Range(m.range(at: 1), in: single),
-                  let urlRange = Range(m.range(at: 2), in: single),
-                  let bodyRange = Range(m.range(at: 3), in: single) else { return nil }
-            let id = String(single[idRange])
-            let rawURL = String(single[urlRange])
-            let body = String(single[bodyRange])
-            guard let pageURL = URL(string: rawURL, relativeTo: mirror)?.absoluteURL,
-                  httpsURL(pageURL.absoluteString) != nil else { return nil }
+        let single = html.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        let parts = single.components(separatedBy: #"class="b-content__inline_item""#)
+        guard parts.count > 1 else {
+            return parseItemLinksFallback(single, mirror: mirror)
+        }
+        var results: [SearchResult] = []
+        for chunk in parts.dropFirst().prefix(25) {
+            let slice = String(chunk.prefix(2500))
+            let id = firstCapture(#"data-id="(\d+)""#, in: slice) ?? String(results.count)
+            let linkBlock = firstCapture(#"<div class="b-content__inline_item-link"[^>]*>(.*?)</div>\s*</div>"#, in: slice) ?? slice
+            let rawHref = firstCapture(#"data-url="([^"]+)""#, in: slice)
+                ?? firstCapture(#"<a[^>]*href="([^"]+)"[^>]*>"#, in: linkBlock)
+            guard let rawHref,
+                  let resolved = URL(string: rawHref, relativeTo: mirror)?.absoluteURL,
+                  httpsURL(resolved.absoluteString) != nil else { continue }
+            let mirroredURL = rewriteToMirror(resolved, mirror: mirror)
 
-            let title = firstCapture(#"<a[^>]*>([^<]+)</a>"#, in: body)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !title.isEmpty else { return nil }
+            let rawTitle = firstCapture(#"<div class="b-content__inline_item-link"[^>]*>\s*<a[^>]*>(.*?)</a>"#, in: slice)
+                ?? firstCapture(#"<a[^>]*>([^<]+)</a>"#, in: linkBlock)
+            let title = stripTags(rawTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
 
-            let poster = firstCapture(#"<img[^>]+src="([^"]+)""#, in: body).flatMap {
+            let poster = firstCapture(#"<img[^>]+src="([^"]+)""#, in: slice).flatMap {
                 URL(string: $0, relativeTo: mirror)?.absoluteString
             }
-            let info = firstCapture(#"<div>(\d{4})[^<]*</div>"#, in: body)
-            let year = info.flatMap { Int($0) }
-            return SearchResult(id: id, title: title, originalTitle: nil, year: year, url: pageURL, posterURL: poster)
+            let year = firstCapture(#"<div>\s*(\d{4})\b"#, in: slice).flatMap { Int($0) }
+            results.append(SearchResult(id: id, title: title, originalTitle: nil, year: year, url: mirroredURL, posterURL: poster))
+        }
+        return results.isEmpty ? parseItemLinksFallback(single, mirror: mirror) : results
+    }
+
+    private static func parseItemLinksFallback(_ single: String, mirror: URL) -> [SearchResult] {
+        let pattern = #"<div class="b-content__inline_item-link"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>\s*<div>([^<]*)</div>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(in: single, range: NSRange(single.startIndex..., in: single)).prefix(20).enumerated().compactMap { idx, m in
+            guard let hrefR = Range(m.range(at: 1), in: single),
+                  let titleR = Range(m.range(at: 2), in: single),
+                  let infoR = Range(m.range(at: 3), in: single),
+                  let rawURL = URL(string: String(single[hrefR]), relativeTo: mirror)?.absoluteURL,
+                  httpsURL(rawURL.absoluteString) != nil else { return nil }
+            let title = stripTags(String(single[titleR])).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let info = String(single[infoR])
+            let year = firstCapture(#"^(\d{4})\b"#, in: info.trimmingCharacters(in: .whitespaces)).flatMap { Int($0) }
+            return SearchResult(id: "item-\(idx)", title: title, originalTitle: nil, year: year,
+                                url: rewriteToMirror(rawURL, mirror: mirror), posterURL: nil)
         }
     }
 
-    static func parsePageHTML(_ html: String) -> PageDetails? {
-        let single = html.replacingOccurrences(of: "\n", with: " ")
+    static func parseAjaxSearchHTML(_ html: String, mirror: URL) -> [SearchResult] {
+        let single = html.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        let pattern = #"<li>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</li>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(in: single, range: NSRange(single.startIndex..., in: single)).prefix(20).enumerated().compactMap { idx, m in
+            guard let hrefR = Range(m.range(at: 1), in: single),
+                  let bodyR = Range(m.range(at: 2), in: single),
+                  let rawURL = URL(string: String(single[hrefR]), relativeTo: mirror)?.absoluteURL,
+                  httpsURL(rawURL.absoluteString) != nil else { return nil }
+            let body = String(single[bodyR])
+            let title = stripTags(firstCapture(#"<span class="enty"[^>]*>(.*?)</span>"#, in: body) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
+            let year = firstCapture(#"\b(19\d{2}|20\d{2})\b"#, in: stripTags(body)).flatMap { Int($0) }
+            return SearchResult(id: "ajax-\(idx)", title: title, originalTitle: nil, year: year,
+                                url: rewriteToMirror(rawURL, mirror: mirror), posterURL: nil)
+        }
+    }
+
+    static func parsePageHTML(_ html: String, pageURL: URL? = nil, mirror: URL = defaultMirror) -> PageDetails? {
+        let single = html.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
         var filmID = ""
         var isSeries = false
         var defVoice = Translator(id: "0", name: "Оригинал", isCamrip: "0", isAds: "0", isDirector: "0")
@@ -349,15 +484,17 @@ struct HDRezkaSource {
 
         let seasons = isSeries ? parseSeasons(in: single) : []
         let episodes = isSeries ? parseEpisodes(in: single) : []
-        let favs = firstCapture(#"id="ctrl_favs"\s+value="([^"]*)""#, in: single) ?? ""
+        let favs = firstCapture(#"id="ctrl_favs"[^>]*value="([^"]*)""#, in: single) ?? ""
         let blocked = single.contains("b-player__restricted__block_message")
+        let otherParts = parseOtherParts(in: single, mirror: mirror)
 
-        return PageDetails(filmID: filmID, isSeries: isSeries, favs: favs,
-                           translators: translators, seasons: seasons, episodes: episodes, isBlocked: blocked)
+        return PageDetails(pageURL: pageURL ?? mirror, filmID: filmID, isSeries: isSeries, favs: favs,
+                           translators: translators, seasons: seasons, episodes: episodes,
+                           otherParts: otherParts, isBlocked: blocked)
     }
 
     private static func parseTranslators(in html: String) -> [Translator] {
-        let pattern = #"<li[^>]*class="b-translator__item[^"]*"[^>]*data-translator_id="(\d+)"[^>]*>(.*?)</li>"#
+        let pattern = #"<li[^>]*class="[^"]*\bb-translator__item\b[^"]*"[^>]*data-translator_id="(\d+)"[^>]*>(.*?)</li>"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
             guard let idR = Range(m.range(at: 1), in: html),
@@ -378,7 +515,7 @@ struct HDRezkaSource {
     }
 
     private static func parseSeasons(in html: String) -> [(id: String, name: String)] {
-        let pattern = #"<li[^>]*class="b-simple_season__item[^"]*"[^>]*data-tab_id="(\d+)"[^>]*>(.*?)</li>"#
+        let pattern = #"<li[^>]*class="[^"]*\bb-simple_season__item\b[^"]*"[^>]*data-tab_id="(\d+)"[^>]*>(.*?)</li>"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
             guard let idR = Range(m.range(at: 1), in: html),
@@ -388,7 +525,7 @@ struct HDRezkaSource {
     }
 
     private static func parseEpisodes(in html: String) -> [EpisodeItem] {
-        let pattern = #"<li[^>]*class="b-simple_episode__item[^"]*"[^>]*data-season_id="(\d+)"[^>]*data-episode_id="(\d+)"[^>]*>(.*?)</li>"#
+        let pattern = #"<li[^>]*class="[^"]*\bb-simple_episode__item\b[^"]*"[^>]*data-season_id="(\d+)"[^>]*data-episode_id="(\d+)"[^>]*>(.*?)</li>"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
             guard let sR = Range(m.range(at: 1), in: html),
@@ -399,6 +536,19 @@ struct HDRezkaSource {
                 episode: String(html[eR]),
                 title: stripTags(String(html[nR])).trimmingCharacters(in: .whitespacesAndNewlines)
             )
+        }
+    }
+
+    private static func parseOtherParts(in html: String, mirror: URL) -> [(title: String, url: URL)] {
+        let pattern = #"<div[^>]*class="[^"]*\bb-post__partcontent_item\b[^"]*"[^>]*data-url="([^"]+)"[^>]*>(.*?)</div>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
+            guard let uR = Range(m.range(at: 1), in: html),
+                  let tR = Range(m.range(at: 2), in: html),
+                  let raw = URL(string: String(html[uR]), relativeTo: mirror)?.absoluteURL,
+                  httpsURL(raw.absoluteString) != nil else { return nil }
+            let title = stripTags(String(html[tR])).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (title, rewriteToMirror(raw, mirror: mirror))
         }
     }
 

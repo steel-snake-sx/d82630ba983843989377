@@ -94,26 +94,36 @@ struct OnlineResolver {
                     let source = HDRezkaSource(session: session, mirrorString: config.hdRezkaMirror, cookieHeader: config.hdRezkaCookies)
                     do {
                         guard let match = try await findRezkaMatch(source: source, titles: titleCandidates, year: item.year),
-                              let details = try await source.fetchDetails(pageURL: match.url) else {
+                              let initialDetails = try await source.fetchDetails(pageURL: match.url) else {
                             return ("HDRezka", [], nil)
                         }
+                        let details = await source.resolvePartForSeason(details: initialDetails, season: season ?? 1)
                         if details.isBlocked {
-                            return ("HDRezka", [], "HDRezka: контент ограничен в вашем регионе или требует авторизации.")
+                            return ("HDRezka", [], "HDRezka: контент недоступен для текущего региона или требует авторизации.")
                         }
-                        let translators = Array(details.translators.prefix(4))
-                        var allLinks: [MediaLink] = []
-                        for tr in translators {
-                            if let season, let episode, details.isSeries {
-                                allLinks += await source.resolveEpisodeStreams(details: details, translator: tr,
-                                                                              season: String(season), episode: String(episode))
-                            } else if !details.isSeries {
-                                allLinks += await source.resolveMovieStreams(details: details, translator: tr)
+                        let translators = Array(details.translators.prefix(5))
+                        let allLinks = await withTaskGroup(of: [MediaLink].self) { trGroup in
+                            for tr in translators {
+                                trGroup.addTask {
+                                    if details.isSeries {
+                                        let s = String(season ?? 1)
+                                        let e = String(episode ?? 1)
+                                        return await source.resolveEpisodeStreams(details: details, translator: tr, season: s, episode: e)
+                                    } else {
+                                        return await source.resolveMovieStreams(details: details, translator: tr)
+                                    }
+                                }
                             }
+                            var collected: [MediaLink] = []
+                            for await batch in trGroup { collected.append(contentsOf: batch) }
+                            return collected
                         }
                         return ("HDRezka", allLinks, nil)
                     } catch let err as HDRezkaSource.AuthError {
+                        DebugDiagnosticsStore.log("HDRezka", "AuthError: \(err.localizedDescription)")
                         return ("HDRezka", [], err.localizedDescription)
                     } catch {
+                        DebugDiagnosticsStore.log("HDRezka", "Resolve error: \(error.localizedDescription)")
                         return ("HDRezka", [], nil)
                     }
                 }
@@ -182,15 +192,30 @@ struct OnlineResolver {
     }
 
     private func findRezkaMatch(source: HDRezkaSource, titles: [String], year: Int?) async throws -> HDRezkaSource.SearchResult? {
-        for q in titles.prefix(2) {
+        for q in titles.prefix(3) {
             let results = try await source.search(q)
             guard !results.isEmpty else { continue }
-            if let year, let exactYear = results.first(where: { $0.year == year }) {
+            let cleanQuery = normalizeTitle(q)
+            if let exact = results.first(where: {
+                let titleMatch = normalizeTitle($0.title).contains(cleanQuery) || cleanQuery.contains(normalizeTitle($0.title))
+                let yearMatch = year == nil || $0.year == nil || abs((year ?? 0) - ($0.year ?? 0)) <= 1
+                return titleMatch && yearMatch
+            }) {
+                return exact
+            }
+            if let year, let exactYear = results.first(where: { abs(year - ($0.year ?? 0)) <= 1 }) {
                 return exactYear
             }
             return results.first
         }
         return nil
+    }
+
+    private func normalizeTitle(_ s: String) -> String {
+        s.lowercased()
+            .replacingOccurrences(of: "ё", with: "е")
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
     }
 
     static func titleCandidates(for item: LibraryItem) -> [String] {

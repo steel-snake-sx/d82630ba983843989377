@@ -2,11 +2,18 @@ name: NativeLite
 options:
   deploymentTarget:
     iOS: "18.0"
+packages:
+  KSPlayer:
+    url: https://github.com/kingslay/KSPlayer
+    exactVersion: 2.3.4
 targets:
   NativeLite:
     type: application
     platform: iOS
     sources: [Sources, Resources]
+    dependencies:
+      - package: KSPlayer
+        product: KSPlayer
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite

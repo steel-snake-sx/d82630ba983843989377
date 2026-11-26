@@ -14,7 +14,7 @@ struct TorrentPicker: View {
     let url: URL
     let preferredIndex: Int?
     let session: URLSession
-    let start: (AVURLAsset, TorrentResourceLoader) -> Void
+    let start: (URL, @escaping () -> Void) -> Void
 
     var body: some View {
         NavigationStack {
@@ -78,10 +78,15 @@ struct TorrentPicker: View {
         .task(id: selecting) {
             guard let id = selecting, let file = files.first(where: { $0.id == id }), let engine else { return }
             do {
-                let asset = try await engine.makeAsset(for: file)
+                let selected = try await engine.selectFile(file)
+                let server = TorrentHTTPServer(loader: engine, fileSize: selected.file.bytes, fileExtension: selected.ext)
+                let localURL = try await server.start()
                 try Task.checkCancellation()
                 handedOff = true
-                start(asset, engine)
+                start(localURL) {
+                    server.stop()
+                    engine.close()
+                }
                 dismiss()
             } catch {
                 engine.close()

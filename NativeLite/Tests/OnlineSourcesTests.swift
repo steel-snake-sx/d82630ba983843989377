@@ -69,4 +69,30 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertEqual(parsed.last?.quality, "720p")
         XCTAssertEqual(parsed.last?.url, "https://cdn.example/720.m3u8")
     }
+
+    func testHDRezkaMirrorRewriteAndSearchParsers() throws {
+        let mirror = URL(string: "https://hdrzk.org")!
+        let html = """
+        <div class="b-content__inline_item" data-id="825" data-url="https://rezka.ag/films/drama/825-zelenaya-milya-1999.html">
+          <div class="b-content__inline_item-cover"><a href="https://rezka.ag/films/drama/825-zelenaya-milya-1999.html"><img src="/i/p.jpg"/></a></div>
+          <div class="b-content__inline_item-link"><a href="https://rezka.ag/films/drama/825-zelenaya-milya-1999.html">Зеленая миля</a><div>1999, США</div></div>
+        </div>
+        """
+        let parsed = HDRezkaSource.parseSearchHTML(html, mirror: mirror)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.title, "Зеленая миля")
+        XCTAssertEqual(parsed.first?.year, 1999)
+        XCTAssertEqual(parsed.first?.url.absoluteString, "https://hdrzk.org/films/drama/825-zelenaya-milya-1999.html")
+
+        let ajaxHTML = """
+        <ul class="b-search__section_list"><li><a href="https://rezka.ag/films/fiction/981-matrica.html"><span class="enty">Матрица</span> (The Matrix, 1999)</a></li></ul>
+        """
+        let ajaxParsed = HDRezkaSource.parseAjaxSearchHTML(ajaxHTML, mirror: mirror)
+        XCTAssertEqual(ajaxParsed.count, 1)
+        XCTAssertEqual(ajaxParsed.first?.title, "Матрица")
+        XCTAssertEqual(ajaxParsed.first?.year, 1999)
+        XCTAssertEqual(ajaxParsed.first?.url.host, "hdrzk.org")
+
+        XCTAssertEqual(HDRezkaSource.queryVariants(for: "Зелёная миля"), ["Зелёная миля", "Зеленая миля"])
+    }
 }
