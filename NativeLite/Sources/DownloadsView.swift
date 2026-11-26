@@ -314,7 +314,7 @@ private struct ActiveDownloadRow: View {
                 controls
             }
 
-            if item.status == .downloading || item.status == .paused {
+            if [.downloading, .paused, .waitingForNetwork].contains(item.status) {
                 ProgressView(value: item.progress)
                     .tint(item.status == .paused ? .secondary : .blue)
             }
@@ -338,6 +338,8 @@ private struct ActiveDownloadRow: View {
         switch item.status {
         case .queued:
             return "В очереди…"
+        case .waitingForNetwork:
+            return "Ожидание сети · \(Int((item.progress * 100).rounded()))%"
         case .downloading:
             let pct = Int((item.progress * 100).rounded())
             let done = StorageManager.formatBytes(item.bytesDownloaded)
@@ -357,7 +359,7 @@ private struct ActiveDownloadRow: View {
     @ViewBuilder private var controls: some View {
         HStack(spacing: 12) {
             switch item.status {
-            case .downloading, .queued:
+            case .downloading, .queued, .waitingForNetwork:
                 Button { downloads.pause(id: item.id) } label: {
                     Image(systemName: "pause.circle.fill").font(.title3)
                 }

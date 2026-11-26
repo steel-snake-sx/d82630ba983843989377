@@ -1,10 +1,12 @@
 import CryptoKit
 import Foundation
+import Network
 import UIKit
 
 enum DownloadStatus: String, Codable, Hashable, Sendable {
     case queued
     case downloading
+    case waitingForNetwork
     case paused
     case completed
     case failed
@@ -13,6 +15,7 @@ enum DownloadStatus: String, Codable, Hashable, Sendable {
         switch self {
         case .queued: return "В очереди"
         case .downloading: return "Загрузка"
+        case .waitingForNetwork: return "Ожидание сети"
         case .paused: return "Пауза"
         case .completed: return "Готово"
         case .failed: return "Ошибка"
@@ -34,6 +37,8 @@ struct DownloadRequest: Sendable {
     let quality: String
     let remoteURL: String
     let subtitles: [ExternalSubtitle]
+    var hdRezkaDownload: HDRezkaDownloadReference? = nil
+    var resolveFromSeason: Int? = nil
 }
 
 struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
@@ -49,7 +54,7 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     let sourceName: String
     let voice: String
     let quality: String
-    let remoteURL: String
+    var remoteURL: String
     var localRelativePath: String?
     var status: DownloadStatus
     var progress: Double
@@ -59,6 +64,12 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     var errorMessage: String?
     let createdAt: Date
     var subtitles: [ExternalSubtitle]
+    var hdRezkaDownload: HDRezkaDownloadReference?
+    var resolveFromSeason: Int?
+    var retryAttempt: Int?
+    var retryAfter: Date?
+    var refreshedURL: Bool?
+    var fullTransfer: Bool?
 
     var isHLS: Bool {
         guard let url = URL(string: remoteURL) else { return false }
@@ -142,6 +153,7 @@ enum HLSOfflinePlaylist {
         let bandwidth: Int
         let height: Int?
         let url: URL
+        let requiresSeparateAudio: Bool
     }
 
     struct MediaPlaylist: Sendable {
@@ -156,14 +168,21 @@ enum HLSOfflinePlaylist {
         var variants: [Variant] = []
         var pendingBandwidth: Int?
         var pendingHeight: Int?
+        var pendingAudio: String?
+        let externalAudio = Set(lines.compactMap { line -> String? in
+            guard line.hasPrefix("#EXT-X-MEDIA:"), line.contains("TYPE=AUDIO"), line.contains("URI=") else { return nil }
+            return firstStringCapture(#"GROUP-ID="([^"]+)""#, in: line)
+        })
 
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 pendingBandwidth = firstIntCapture(#"BANDWIDTH=(\d+)"#, in: line) ?? 0
                 pendingHeight = firstIntCapture(#"RESOLUTION=\d+x(\d+)"#, in: line)
+                pendingAudio = firstStringCapture(#"(?:[:,])AUDIO="([^"]+)""#, in: line)
             } else if !line.isEmpty && !line.hasPrefix("#"), let bw = pendingBandwidth {
                 if let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
-                    variants.append(Variant(bandwidth: bw, height: pendingHeight, url: resolved))
+                    variants.append(Variant(bandwidth: bw, height: pendingHeight, url: resolved,
+                                            requiresSeparateAudio: pendingAudio.map(externalAudio.contains) ?? false))
                 }
                 pendingBandwidth = nil
                 pendingHeight = nil
@@ -258,34 +277,71 @@ final class DownloadManager: NSObject, ObservableObject {
     private var taskIDToItemID: [Int: UUID] = [:]
     private var speedTracker: [UUID: (lastBytes: Int64, lastTime: Date)] = [:]
     private var lastPersistDate = Date.distantPast
+    private let pathMonitor = NWPathMonitor()
+    private var networkAvailable = true
+    private var recovering = false
+    private var retryWakeup: Task<Void, Never>?
+    private var pausing = Set<UUID>()
+    private var activeObserver: NSObjectProtocol?
+    private var backgroundCompletion: (() -> Void)?
+    private var deliveredBackgroundEvents = false
+    private var finishedDuringRecovery = Set<Int>()
+    private var resumedTaskIDs = Set<Int>()
+    static let backgroundIdentifier = "com.steelsnake.ilampa.lite.offline.downloads"
 
     private lazy var directSession: URLSession = {
         let config = useBackgroundSession
-            ? URLSessionConfiguration.background(withIdentifier: "com.steelsnake.ilampa.lite.offline.downloads")
+            ? URLSessionConfiguration.background(withIdentifier: Self.backgroundIdentifier)
             : URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = true
         config.sessionSendsLaunchEvents = true
-        config.timeoutIntervalForResource = 60 * 60
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        config.allowsCellularAccess = true
+        config.isDiscretionary = false
+        config.timeoutIntervalForResource = 6 * 60 * 60
+        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
     }()
 
     private let hlsSession: URLSession
 
     private let useBackgroundSession: Bool
+    private let permitLoopback: Bool
 
-    init(indexFileURL: URL? = nil, useBackgroundSession: Bool = false, hlsSession: URLSession? = nil) {
+    init(indexFileURL: URL? = nil, useBackgroundSession: Bool = false, hlsSession: URLSession? = nil,
+         permitLoopback: Bool = false) {
         self.useBackgroundSession = useBackgroundSession
         self.hlsSession = hlsSession ?? NetworkManager.sourceSession
+        self.permitLoopback = permitLoopback && !useBackgroundSession
         let support = StoragePaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.indexFileURL = indexFileURL ?? support.appendingPathComponent("downloads-index-v1.json")
         super.init()
         loadIndex()
         recoverInterruptedTasks()
+        if useBackgroundSession {
+            pathMonitor.pathUpdateHandler = { [weak self] path in
+                let available = path.status == .satisfied
+                Task { @MainActor in
+                    self?.updateNetwork(available)
+                }
+            }
+            pathMonitor.start(queue: DispatchQueue(label: "ilampa.offline.path"))
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleNext() }
+            }
+        }
+    }
+
+    private func mediaURL(_ raw: String) -> URL? {
+        #if DEBUG
+        if permitLoopback, let url = URL(string: raw), url.scheme == "http", url.host == "127.0.0.1" { return url }
+        #endif
+        return httpsURL(raw)
     }
 
     var activeCount: Int {
-        items.filter { $0.status == .downloading || $0.status == .queued }.count
+        items.filter { [.downloading, .queued, .waitingForNetwork].contains($0.status) }.count
     }
 
     var completedCount: Int {
@@ -340,7 +396,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 sourceName: req.sourceName,
                 voice: req.voice,
                 quality: req.quality,
-                remoteURL: req.remoteURL,
+                remoteURL: req.resolveFromSeason == nil ? (req.hdRezkaDownload?.mp4.first ?? req.remoteURL) : "",
                 localRelativePath: nil,
                 status: .queued,
                 progress: 0,
@@ -349,7 +405,9 @@ final class DownloadManager: NSObject, ObservableObject {
                 speedBytesPerSec: 0,
                 errorMessage: nil,
                 createdAt: Date(),
-                subtitles: req.subtitles
+                subtitles: req.subtitles,
+                hdRezkaDownload: req.hdRezkaDownload,
+                resolveFromSeason: req.resolveFromSeason
             )
             items.insert(newItem, at: 0)
             added += 1
@@ -361,25 +419,32 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func pause(id: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
-        if items[idx].status == .queued {
+        if [.queued, .waitingForNetwork].contains(items[idx].status), directSessionTasks[id] == nil {
             items[idx].status = .paused
             items[idx].speedBytesPerSec = 0
             persistIndex(force: true)
             return
         }
-        guard items[idx].status == .downloading else { return }
+        guard [.downloading, .waitingForNetwork].contains(items[idx].status) else { return }
         items[idx].status = .paused
         items[idx].speedBytesPerSec = 0
 
-        if let task = activeTasks.removeValue(forKey: id) {
+        if let task = activeTasks[id] {
             task.cancel()
         }
         if let dlTask = directSessionTasks.removeValue(forKey: id) {
             taskIDToItemID.removeValue(forKey: dlTask.taskIdentifier)
-            let resumeFile = resumeDataURL(for: id)
-            dlTask.cancel { data in
-                if let data {
-                    try? data.write(to: resumeFile, options: .atomic)
+            resumedTaskIDs.remove(dlTask.taskIdentifier)
+            let canStoreResume = items[idx].fullTransfer == true || (dlTask.response as? HTTPURLResponse)?.statusCode == 200
+            if canStoreResume { items[idx].fullTransfer = true }
+            pausing.insert(id)
+            dlTask.cancel { [weak self] data in
+                Task { @MainActor in
+                    guard let self, pausing.remove(id) != nil else { return }
+                    if let data, items.contains(where: { $0.id == id && $0.fullTransfer == true }) {
+                        try? data.write(to: resumeDataURL(for: id), options: .atomic)
+                    }
+                    scheduleNext()
                 }
             }
         }
@@ -393,6 +458,9 @@ final class DownloadManager: NSObject, ObservableObject {
         storageWarning = StorageManager.shared.checkDownloadAllowance()
         items[idx].status = .queued
         items[idx].errorMessage = nil
+        items[idx].retryAttempt = nil
+        items[idx].retryAfter = nil
+        items[idx].refreshedURL = nil
         persistIndex(force: true)
         scheduleNext()
     }
@@ -402,11 +470,13 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancelAndDelete(id: UUID) {
-        if let task = activeTasks.removeValue(forKey: id) {
+        pausing.remove(id)
+        if let task = activeTasks[id] {
             task.cancel()
         }
         if let dlTask = directSessionTasks.removeValue(forKey: id) {
             taskIDToItemID.removeValue(forKey: dlTask.taskIdentifier)
+            resumedTaskIDs.remove(dlTask.taskIdentifier)
             dlTask.cancel()
         }
         if let idx = items.firstIndex(where: { $0.id == id }) {
@@ -432,27 +502,82 @@ final class DownloadManager: NSObject, ObservableObject {
     // MARK: - Scheduling & Execution
 
     private func scheduleNext() {
-        let running = items.filter { $0.status == .downloading }.count
-        guard running < maxConcurrent else { return }
+        guard !recovering else { return }
+        retryWakeup?.cancel()
+        retryWakeup = nil
+        let running = activeTasks.count + directSessionTasks.count + pausing.count
         let slots = maxConcurrent - running
-        let queued = items.filter { $0.status == .queued }.suffix(slots).reversed()
-
-        for item in queued {
+        var changed = false
+        if !networkAvailable {
+            for idx in items.indices where items[idx].status == .queued {
+                items[idx].status = .waitingForNetwork
+                changed = true
+            }
+            if changed { persistIndex(force: true) }
+            return
+        }
+        guard slots > 0 else { return }
+        let now = Date()
+        let eligible = items.reversed().filter {
+            [.queued, .waitingForNetwork].contains($0.status) && activeTasks[$0.id] == nil
+                && directSessionTasks[$0.id] == nil && !pausing.contains($0.id)
+                && (!useBackgroundSession || (!$0.isHLS && $0.resolveFromSeason == nil) || UIApplication.shared.applicationState != .background)
+        }
+        for item in eligible.filter({ ($0.retryAfter ?? .distantPast) <= now }).prefix(slots) {
             startDownload(item)
+        }
+        if activeTasks.count + directSessionTasks.count + pausing.count < maxConcurrent,
+           let retryAt = eligible.compactMap(\.retryAfter).filter({ $0 > now }).min() {
+            let delay = min(3600, max(0.05, retryAt.timeIntervalSinceNow))
+            retryWakeup = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                self?.scheduleNext()
+            }
         }
     }
 
     private func startDownload(_ item: DownloadItem) {
-        guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard let idx = items.firstIndex(where: { $0.id == item.id }),
+              [.queued, .waitingForNetwork].contains(items[idx].status),
+              activeTasks.count + directSessionTasks.count + pausing.count < maxConcurrent else { return }
         items[idx].status = .downloading
         items[idx].errorMessage = nil
+        items[idx].retryAfter = nil
         speedTracker[item.id] = (items[idx].bytesDownloaded, Date())
         persistIndex(force: true)
 
-        if item.isHLS {
+        if let currentSeason = item.resolveFromSeason {
+            activeTasks[item.id] = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    activeTasks.removeValue(forKey: item.id)
+                    scheduleNext()
+                }
+                do {
+                    guard let reference = item.hdRezkaDownload, let season = item.season, let episode = item.episode else {
+                        throw OfflineDownloadFailure.qualityUnavailable(item.quality)
+                    }
+                    let result = try await rezkaSource(reference).refreshDownload(
+                        reference, quality: item.quality, episode: (season, episode, currentSeason)
+                    )
+                    guard let idx = items.firstIndex(where: { $0.id == item.id && $0.status == .downloading }), !Task.isCancelled else { return }
+                    items[idx].remoteURL = result.reference.mp4.first ?? result.url
+                    items[idx].hdRezkaDownload = result.reference
+                    items[idx].subtitles = result.subtitles
+                    items[idx].resolveFromSeason = nil
+                    items[idx].status = .queued
+                    items[idx].retryAttempt = nil
+                    persistIndex(force: true)
+                } catch {
+                    await handleFailure(id: item.id, error: error)
+                }
+            }
+        } else if item.isHLS {
             let task = Task { [weak self] in
                 guard let self else { return }
                 await self.runHLSDownload(itemID: item.id)
+                self.activeTasks.removeValue(forKey: item.id)
+                self.scheduleNext()
             }
             activeTasks[item.id] = task
         } else {
@@ -461,22 +586,45 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func startDirectDownload(_ item: DownloadItem) {
-        guard let url = httpsURL(item.remoteURL) else {
+        guard let url = mediaURL(item.remoteURL) else {
             markFailed(id: item.id, message: "Некорректный URL загрузки.")
             return
         }
-        let resumeURL = resumeDataURL(for: item.id)
         let task: URLSessionDownloadTask
-        if let resumeData = try? Data(contentsOf: resumeURL), !resumeData.isEmpty {
-            task = directSession.downloadTask(withResumeData: resumeData)
-            try? FileManager.default.removeItem(at: resumeURL)
-        } else {
-            var req = URLRequest(url: url)
-            for (k, v) in NetworkManager.playbackHeaders(for: url, hint: item.sourceName) {
-                req.setValue(v, forHTTPHeaderField: k)
+        do {
+            let (final, relative) = finalDirectURL(item)
+            if FileManager.default.fileExists(atPath: final.path) {
+                let size = try OfflineByteCheckpoint.byteCount(at: final)
+                guard size > 0 else { throw OfflineDownloadFailure.invalidResponse("Файл") }
+                markCompleted(id: item.id, relativePath: relative, finalBytes: size)
+                return
             }
-            task = directSession.downloadTask(with: req)
+            let checkpoint = try loadCheckpoint(item)
+            let resumeURL = resumeDataURL(for: item.id)
+            if let checkpoint, checkpoint.committed == checkpoint.total {
+                try finalizeDirect(item, from: partialDirectURL(item), size: checkpoint.total)
+                return
+            }
+            if item.fullTransfer == true, let resumeData = try? Data(contentsOf: resumeURL), !resumeData.isEmpty {
+                task = directSession.downloadTask(withResumeData: resumeData)
+                resumedTaskIDs.insert(task.taskIdentifier)
+                try? FileManager.default.removeItem(at: resumeURL)
+            } else {
+                var req = transferRequest(url, item: item, timeout: 45)
+                req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                if item.fullTransfer != true {
+                    let start = checkpoint?.committed ?? 0
+                    let count = min(OfflineByteCheckpoint.chunkSize, (checkpoint?.total ?? Int64.max) - start)
+                    req.setValue("bytes=\(start)-\(start + count - 1)", forHTTPHeaderField: "Range")
+                    req.setValue(checkpoint?.validator, forHTTPHeaderField: "If-Range")
+                }
+                task = directSession.downloadTask(with: req)
+            }
+        } catch {
+            markFailed(id: item.id, message: "Хранилище: \(error.localizedDescription)")
+            return
         }
+        task.taskDescription = item.id.uuidString
         directSessionTasks[item.id] = task
         taskIDToItemID[task.taskIdentifier] = item.id
         task.resume()
@@ -484,12 +632,20 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func runHLSDownload(itemID: UUID) async {
         guard let item = items.first(where: { $0.id == itemID }),
-              let masterURL = httpsURL(item.remoteURL) else {
+              let masterURL = mediaURL(item.remoteURL) else {
             markFailed(id: itemID, message: "Некорректный HLS-адрес.")
             return
         }
 
-        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "HLSOffline-\(itemID.uuidString)")
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "HLSOffline-\(itemID.uuidString)") { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let idx = items.firstIndex(where: { $0.id == itemID && $0.status == .downloading }) else { return }
+                items[idx].status = .queued
+                items[idx].speedBytesPerSec = 0
+                persistIndex(force: true)
+                activeTasks[itemID]?.cancel()
+            }
+        }
         defer {
             if bgTaskID != .invalid {
                 UIApplication.shared.endBackgroundTask(bgTaskID)
@@ -503,7 +659,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
             do {
                 try await saveHLS(item: item, masterURL: masterURL, folderURL: folderURL, folderRel: folderRel)
-            } catch let error as HLSHTTPFailure where error.status == 403 && error.stage != "плейлист"
+            } catch let error as OfflineDownloadFailure where error.allowsRereadingPlaylist
                 && item.sourceName.localizedCaseInsensitiveContains("AniLibria") {
                 // A queued/paused transfer can outlive the CDN's playlist
                 // references. Re-read the same rendition once; never edit
@@ -515,37 +671,25 @@ final class DownloadManager: NSObject, ObservableObject {
         } catch {
             guard !Task.isCancelled else { return }
             DebugDiagnosticsStore.log("Загрузки", "HLS \(item.quality) id=\(itemID.uuidString.prefix(8)) err=\(error.localizedDescription)")
-            markFailed(id: itemID, message: error.localizedDescription)
-        }
-    }
-
-    private struct HLSHTTPFailure: LocalizedError {
-        let status: Int
-        let stage: String
-        let host: String
-        var errorDescription: String? { "\(stage) · \(host): HTTP \(status)." }
-    }
-
-    private enum HLSQualityError: LocalizedError {
-        case unavailable(String)
-        var errorDescription: String? {
-            switch self {
-            case .unavailable(let quality): return "В плейлисте нет выбранного качества \(quality)."
-            }
+            await handleFailure(id: itemID, error: error)
         }
     }
 
     private func saveHLS(item: DownloadItem, masterURL: URL, folderURL: URL, folderRel: String) async throws {
             let itemID = item.id
-            let (masterText, resolvedMasterURL) = try await fetchTextWithFallback(url: masterURL, sourceHint: item.sourceName, stage: "плейлист")
+            let (masterText, resolvedMasterURL) = try await fetchTextWithFallback(url: masterURL, item: item, stage: "плейлист")
             let variants = HLSOfflinePlaylist.parseMasterVariants(masterText, baseURL: resolvedMasterURL)
             let mediaURL: URL
             let mediaText: String
             if masterText.contains("#EXT-X-STREAM-INF:") {
                 guard let chosen = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality) else {
-                    throw HLSQualityError.unavailable(item.quality)
+                    throw OfflineDownloadFailure.qualityUnavailable(item.quality)
                 }
-                let fetched = try await fetchTextWithFallback(url: chosen.url, sourceHint: item.sourceName, stage: "плейлист качества")
+                // This bundle stores standalone media playlists, not a multi-rendition master.
+                if chosen.requiresSeparateAudio {
+                    throw OfflineDownloadFailure.invalidResponse("HLS: отдельная аудиодорожка")
+                }
+                let fetched = try await fetchTextWithFallback(url: chosen.url, item: item, stage: "плейлист качества")
                 mediaText = fetched.0
                 mediaURL = fetched.1
             } else {
@@ -557,7 +701,12 @@ final class DownloadManager: NSObject, ObservableObject {
             guard !parsed.segmentURLs.isEmpty, mediaText.contains("#EXT-X-ENDLIST") else {
                 throw URLError(.cannotParseResponse)
             }
-            try preparePartialBundle(at: folderURL, playlist: parsed)
+            guard !mediaText.contains("#EXT-X-GAP"), !mediaText.contains("#EXT-X-DEFINE:"),
+                  !mediaText.contains("#EXT-X-PART:"),
+                  !mediaText.components(separatedBy: .newlines).contains(where: {
+                      $0.hasPrefix("#EXT-X-KEY:") && !$0.contains("METHOD=NONE") &&
+                          (!$0.contains("METHOD=AES-128,") || $0.contains("KEYFORMAT=") && !$0.contains(#"KEYFORMAT="identity""#))
+                  }) else { throw OfflineDownloadFailure.invalidResponse("Формат HLS для офлайн-загрузки") }
 
             var replacements: [URL: String] = [:]
             var totalDownloadedBytes: Int64 = 0
@@ -566,7 +715,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 try Task.checkCancellation()
                 let name = "key_\(i).bin"
                 let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, sourceHint: item.sourceName, stage: "ключ")
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, item: item, stage: "ключ")
                 replacements[keyURL] = name
             }
 
@@ -574,7 +723,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 try Task.checkCancellation()
                 let name = "init_\(i).mp4"
                 let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, sourceHint: item.sourceName, stage: "инициализация")
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, item: item, stage: "инициализация")
                 replacements[mapURL] = name
             }
 
@@ -584,11 +733,13 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard let current = items.first(where: { $0.id == itemID }), current.status == .downloading else {
                     return
                 }
-                let ext = segURL.pathExtension.isEmpty ? "ts" : segURL.pathExtension
-                let segName = String(format: "seg_%05d.%@", index, ext)
-                let segDest = folderURL.appendingPathComponent(segName)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, sourceHint: item.sourceName, stage: "сегмент \(index + 1)")
-                replacements[segURL] = segName
+                if replacements[segURL] == nil {
+                    let ext = segURL.pathExtension.range(of: #"^[A-Za-z0-9]{1,8}$"#, options: .regularExpression) == nil ? "ts" : segURL.pathExtension
+                    let segName = String(format: "seg_%05d.%@", index, ext)
+                    let segDest = folderURL.appendingPathComponent(segName)
+                    totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, item: item, stage: "сегмент \(index + 1)")
+                    replacements[segURL] = segName
+                }
 
                 let progress = Double(index + 1) / Double(totalCount)
                 updateProgress(id: itemID, progress: progress, bytesDownloaded: totalDownloadedBytes, totalBytes: nil)
@@ -605,32 +756,19 @@ final class DownloadManager: NSObject, ObservableObject {
             )
             let localPlaylistRel = "\(folderRel)/index.m3u8"
             let localPlaylistURL = StoragePaths.downloadsDirectory.appendingPathComponent(localPlaylistRel)
+            let rewritten = HLSOfflinePlaylist.parseMediaPlaylist(localPlaylist, baseURL: localPlaylistURL)
+            guard (rewritten.segmentURLs + rewritten.keyURLs + rewritten.mapURLs).allSatisfy({
+                $0.isFileURL && $0.deletingLastPathComponent().standardizedFileURL.path == localPlaylistURL.deletingLastPathComponent().standardizedFileURL.path
+            }) else { throw OfflineDownloadFailure.invalidResponse("Локальный HLS") }
+            try Task.checkCancellation()
             try Data(localPlaylist.utf8).write(to: localPlaylistURL, options: .atomic)
 
             try Task.checkCancellation()
             markCompleted(id: itemID, relativePath: localPlaylistRel, finalBytes: StorageManager.directorySize(at: folderURL))
     }
 
-    private func preparePartialBundle(at folder: URL, playlist: HLSOfflinePlaylist.MediaPlaylist) throws {
-        let identityFile = folder.appendingPathComponent(".playlist-resources-v1")
-        let resources = playlist.segmentURLs + playlist.keyURLs + playlist.mapURLs
-        let identity = SHA256.hash(data: Data((playlist.rawContent + "\n"
-            + resources.map(\.absoluteString).joined(separator: "\n")).utf8))
-        let fingerprint = Data(identity)
-        if (try? Data(contentsOf: identityFile)) != fingerprint {
-            let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            for file in files where file.lastPathComponent.range(
-                of: #"^(?:seg_\d+\.[^/]+|init_\d+\.mp4|key_\d+\.bin|index\.m3u8)$"#,
-                options: .regularExpression
-            ) != nil {
-                try FileManager.default.removeItem(at: file)
-            }
-            try fingerprint.write(to: identityFile, options: .atomic)
-        }
-    }
-
-    private func fetchTextWithFallback(url: URL, sourceHint: String, stage: String) async throws -> (String, URL) {
-        let (data, finalURL) = try await fetchHLSResource(url: url, sourceHint: sourceHint, stage: stage)
+    private func fetchTextWithFallback(url: URL, item: DownloadItem, stage: String) async throws -> (String, URL) {
+        let (data, finalURL) = try await fetchHLSResource(url: url, item: item, stage: stage)
         guard let text = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))),
               text.components(separatedBy: .newlines).first == "#EXTM3U" else {
@@ -639,33 +777,44 @@ final class DownloadManager: NSObject, ObservableObject {
         return (text, finalURL)
     }
 
-    private func downloadSegmentIfNeeded(from url: URL, to destination: URL, sourceHint: String, stage: String) async throws -> Int64 {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destination.path),
-           let attrs = try? fm.attributesOfItem(atPath: destination.path),
-           let existingSize = attrs[.size] as? Int64, existingSize > 0 {
-            return existingSize
+    private func downloadSegmentIfNeeded(from url: URL, to destination: URL, item: DownloadItem, stage: String) async throws -> Int64 {
+        let digestURL = destination.appendingPathExtension("sha256")
+        let identity = Data(SHA256.hash(data: Data(url.absoluteString.utf8)))
+        if let saved = try? Data(contentsOf: digestURL), saved.prefix(32) == identity,
+           let existing = try? Data(contentsOf: destination, options: .mappedIfSafe), !existing.isEmpty,
+           saved.dropFirst(32) == Data(SHA256.hash(data: existing)) {
+            return Int64(existing.count)
         }
-        let (data, _) = try await fetchHLSResource(url: url, sourceHint: sourceHint, stage: stage)
+        let (data, _) = try await fetchHLSResource(url: url, item: item, stage: stage)
+        if stage == "ключ" {
+            guard data.count == 16 else { throw OfflineDownloadFailure.invalidResponse(stage) }
+        } else {
+            try OfflineByteCheckpoint.validateMedia(data.prefix(512), mimeType: nil)
+        }
         try Task.checkCancellation()
         try data.write(to: destination, options: .atomic)
+        try (identity + Data(SHA256.hash(data: data))).write(to: digestURL, options: .atomic)
+        resetRetryAfterProgress(id: item.id)
         return Int64(data.count)
     }
 
-    private func fetchHLSResource(url: URL, sourceHint: String, stage: String) async throws -> (Data, URL) {
-        guard httpsURL(url.absoluteString) != nil else { throw URLError(.badURL) }
+    private func fetchHLSResource(url: URL, item: DownloadItem, stage: String) async throws -> (Data, URL) {
+        guard mediaURL(url.absoluteString) != nil else { throw URLError(.badURL) }
         var lastError: Error = URLError(.cannotLoadFromNetwork)
-        for candidate in StreamProxyServer.candidateURLs(for: url) {
+        let candidates = url.scheme == "http" ? [url] : StreamProxyServer.candidateURLs(for: url)
+        for candidate in candidates {
             try Task.checkCancellation()
-            let req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 20)
+            let req = transferRequest(candidate, item: item, timeout: 20)
             do {
                 let (data, response) = try await hlsSession.data(for: req)
                 guard let http = response as? HTTPURLResponse, let final = http.url,
-                      httpsURL(final.absoluteString) != nil else { throw URLError(.badServerResponse) }
-                if !(200...299).contains(http.statusCode) {
-                    throw HLSHTTPFailure(status: http.statusCode, stage: stage, host: final.host ?? "")
+                       mediaURL(final.absoluteString) != nil else { throw URLError(.badServerResponse) }
+                if let refusal = OfflineDownloadFailure.rejection(http, prefix: data.prefix(4096), stage: stage, requestedURL: candidate) {
+                    throw refusal
                 }
-                guard !data.isEmpty else { throw URLError(.zeroByteResource) }
+                guard http.statusCode == 200, !data.isEmpty else { throw OfflineDownloadFailure.invalidResponse(stage) }
+                if http.expectedContentLength > 0, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+                   http.expectedContentLength != Int64(data.count) { throw URLError(.networkConnectionLost) }
                 let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
                 guard !contentType.contains("text/html"), !contentType.contains("application/json") else {
                     throw URLError(.cannotParseResponse)
@@ -676,6 +825,108 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
         throw lastError
+    }
+
+    private func transferRequest(_ url: URL, item: DownloadItem, timeout: TimeInterval) -> URLRequest {
+        var request = NetworkManager.mediaRequest(for: url, sourceHint: item.sourceName, timeout: timeout)
+        if item.hdRezkaDownload != nil || item.sourceName.localizedCaseInsensitiveContains("HDRezka") {
+            request.httpShouldHandleCookies = false
+            if let page = item.hdRezkaDownload?.page, httpsURL(page) != nil {
+                request.setValue(page, forHTTPHeaderField: "Referer")
+            }
+        }
+        return request
+    }
+
+    private func updateNetwork(_ available: Bool) {
+        networkAvailable = available
+        for idx in items.indices where directSessionTasks[items[idx].id] != nil {
+            if !available && items[idx].status == .downloading {
+                items[idx].status = .waitingForNetwork
+                items[idx].speedBytesPerSec = 0
+            } else if available && items[idx].status == .waitingForNetwork {
+                items[idx].status = .downloading
+            }
+        }
+        persistIndex(force: true)
+        scheduleNext()
+    }
+
+    private func resetRetryAfterProgress(id: UUID) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].retryAttempt = nil
+    }
+
+    private func rezkaSource(_ reference: HDRezkaDownloadReference) throws -> HDRezkaSource {
+        guard let page = httpsURL(reference.page), let origin = HDRezkaSource.origin(of: page) else {
+            throw OfflineDownloadFailure.invalidResponse("HDRezka")
+        }
+        let login = AddonSettings.load("hdrezka-cookies-v1")
+        let cookie = login.dropFirst().first == origin ? (login.first ?? "") : ""
+        return HDRezkaSource(session: hlsSession, mirrorString: origin, cookieHeader: cookie)
+    }
+
+    private func handleFailure(id: UUID, error: Error) async {
+        guard let idx = items.firstIndex(where: { $0.id == id }),
+              [.downloading, .waitingForNetwork].contains(items[idx].status), !Task.isCancelled else { return }
+        let item = items[idx]
+        let ns = error as NSError
+        if let reference = item.hdRezkaDownload,
+           case OfflineDownloadFailure.http(let status, _, _, _) = error, [404, 410].contains(status),
+           let used = reference.mp4.firstIndex(of: item.remoteURL), used + 1 < reference.mp4.count {
+            items[idx].remoteURL = reference.mp4[used + 1]
+            items[idx].fullTransfer = nil
+            items[idx].status = .queued
+            try? FileManager.default.removeItem(at: resumeDataURL(for: id))
+            persistIndex(force: true)
+            return
+        }
+        if let failure = error as? OfflineDownloadFailure, failure.isExpired,
+           item.refreshedURL != true, item.resolveFromSeason == nil, let reference = item.hdRezkaDownload {
+            do {
+                let refreshed = try await rezkaSource(reference).refreshDownload(reference, quality: item.quality)
+                guard let current = items.firstIndex(where: { $0.id == id && $0.status == .downloading }), !Task.isCancelled else { return }
+                let replacement = refreshed.reference.mp4.first ?? refreshed.url
+                guard replacement != item.remoteURL else { throw failure }
+                items[current].remoteURL = replacement
+                items[current].hdRezkaDownload = refreshed.reference
+                items[current].subtitles = refreshed.subtitles
+                items[current].refreshedURL = true
+                items[current].fullTransfer = nil
+                items[current].status = .queued
+                items[current].errorMessage = nil
+                try? FileManager.default.removeItem(at: resumeDataURL(for: id))
+                persistIndex(force: true)
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                retryOrFail(id: id, error: error)
+                return
+            }
+        }
+        DebugDiagnosticsStore.log("Загрузки", "id=\(id.uuidString.prefix(8)) error=\(ns.domain):\(ns.code) \(error.localizedDescription)")
+        retryOrFail(id: id, error: error)
+    }
+
+    private func retryOrFail(id: UUID, error: Error) {
+        guard let idx = items.firstIndex(where: { $0.id == id }),
+              [.downloading, .waitingForNetwork].contains(items[idx].status) else { return }
+        let attempt = (items[idx].retryAttempt ?? 0) + 1
+        let offline = !networkAvailable && error is URLError
+            && OfflineDownloadFailure.retryDelay(for: error, attempt: 1) != nil
+        if offline || OfflineDownloadFailure.retryDelay(for: error, attempt: attempt) != nil {
+            items[idx].status = .waitingForNetwork
+            if !offline { items[idx].retryAttempt = attempt }
+            items[idx].retryAfter = offline ? nil : OfflineDownloadFailure.retryDelay(for: error, attempt: attempt).map {
+                Date().addingTimeInterval($0)
+            }
+            items[idx].speedBytesPerSec = 0
+            items[idx].errorMessage = nil
+            persistIndex(force: true)
+        } else {
+            let prefix = (error as NSError).domain == NSURLErrorDomain ? "Сеть iOS: " : ""
+            markFailed(id: id, message: prefix + error.localizedDescription)
+        }
     }
 
     // MARK: - State Updates & Persistence
@@ -716,6 +967,8 @@ final class DownloadManager: NSObject, ObservableObject {
             items[idx].totalBytes = finalBytes
             items[idx].speedBytesPerSec = 0
             items[idx].errorMessage = nil
+            items[idx].retryAttempt = nil
+            items[idx].retryAfter = nil
         }
         persistIndex(force: true)
         StorageManager.shared.refreshUsage()
@@ -750,7 +1003,149 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func resumeDataURL(for id: UUID) -> URL {
-        StoragePaths.appSupportDirectory.appendingPathComponent("resume-\(id.uuidString).dat")
+        indexFileURL.deletingLastPathComponent().appendingPathComponent("resume-\(id.uuidString).dat")
+    }
+
+    private func workDirectory(_ item: DownloadItem) -> URL {
+        StoragePaths.downloadsDirectory.appendingPathComponent(safePathComponent(item.mediaID), isDirectory: true)
+            .appendingPathComponent(item.id.uuidString, isDirectory: true)
+    }
+
+    private func partialDirectURL(_ item: DownloadItem) -> URL {
+        workDirectory(item).appendingPathComponent("direct.part")
+    }
+
+    private func checkpointURL(_ item: DownloadItem) -> URL {
+        workDirectory(item).appendingPathComponent("direct-checkpoint.json")
+    }
+
+    private func loadCheckpoint(_ item: DownloadItem) throws -> OfflineByteCheckpoint? {
+        let part = partialDirectURL(item)
+        let record = checkpointURL(item)
+        let fm = FileManager.default
+        if let data = try? Data(contentsOf: record),
+           let checkpoint = try? JSONDecoder().decode(OfflineByteCheckpoint.self, from: data),
+           checkpoint.committed > 0, checkpoint.committed <= checkpoint.total,
+           let actual = try? OfflineByteCheckpoint.byteCount(at: part), actual >= checkpoint.committed {
+            if actual > checkpoint.committed {
+                let handle = try FileHandle(forWritingTo: part)
+                defer { try? handle.close() }
+                try handle.truncate(atOffset: UInt64(checkpoint.committed))
+            }
+            return checkpoint
+        }
+        for file in [record, part] where fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
+        return nil
+    }
+
+    private func finalDirectURL(_ item: DownloadItem) -> (URL, String) {
+        let declared = URL(string: item.remoteURL)?.pathExtension.lowercased() ?? ""
+        let ext = ["mp4", "m4v", "mov", "mkv", "webm", "avi"].contains(declared) ? declared : "mp4"
+        let relative = "\(safePathComponent(item.mediaID))/\(item.id.uuidString).\(ext)"
+        return (StoragePaths.downloadsDirectory.appendingPathComponent(relative), relative)
+    }
+
+    private func finalizeDirect(_ item: DownloadItem, from file: URL, size: Int64) throws {
+        let fm = FileManager.default
+        let (target, relative) = finalDirectURL(item)
+        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: file, to: target)
+        try? fm.removeItem(at: workDirectory(item))
+        try? fm.removeItem(at: resumeDataURL(for: item.id))
+        markCompleted(id: item.id, relativePath: relative, finalBytes: size)
+    }
+
+    private func finishDirect(_ item: DownloadItem, task: URLSessionDownloadTask, file: URL) throws {
+        let invalid = OfflineDownloadFailure.invalidResponse("Медиа CDN")
+        guard let http = task.response as? HTTPURLResponse, let resource = http.url,
+              mediaURL(resource.absoluteString) != nil else { throw invalid }
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        let prefix = try input.read(upToCount: 4096) ?? Data()
+        if let failure = OfflineDownloadFailure.rejection(http, prefix: prefix, stage: "Медиа CDN",
+                                                         requestedURL: URL(string: item.remoteURL)) {
+            throw failure
+        }
+        let size = try OfflineByteCheckpoint.byteCount(at: file)
+        guard size > 0 else { throw invalid }
+        func checkContainer() throws {
+            try OfflineByteCheckpoint.validateMedia(prefix, mimeType: http.mimeType)
+            if URL(string: item.remoteURL)?.pathExtension.lowercased() == "mp4" {
+                let box = String(decoding: prefix.dropFirst(4).prefix(4), as: UTF8.self)
+                guard ["ftyp", "moov", "free", "mdat", "styp", "wide", "uuid", "skip"].contains(box) else { throw invalid }
+            }
+        }
+        if http.statusCode == 200 {
+            try checkContainer()
+            if http.expectedContentLength > 0, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+               http.expectedContentLength != size { throw URLError(.networkConnectionLost) }
+            try finalizeDirect(item, from: file, size: size)
+            return
+        }
+        guard http.statusCode == 206,
+              let range = OfflineByteCheckpoint.RangeReply(http.value(forHTTPHeaderField: "Content-Range")) else {
+            throw invalid
+        }
+        if item.fullTransfer == true {
+            guard size == range.total else { throw invalid } // Foundation must have assembled its resume file.
+            try checkContainer()
+            try finalizeDirect(item, from: file, size: size)
+            return
+        }
+        let checkpoint = try loadCheckpoint(item)
+        guard range.start == (checkpoint?.committed ?? 0),
+              range.end - range.start + 1 == size, size <= OfflineByteCheckpoint.chunkSize,
+              http.value(forHTTPHeaderField: "Content-Encoding").map({ $0.caseInsensitiveCompare("identity") == .orderedSame }) ?? true else {
+            throw invalid
+        }
+        if range.start == 0 {
+            try checkContainer()
+            if size == range.total {
+                try finalizeDirect(item, from: file, size: size)
+                return
+            }
+        }
+        let validator = OfflineByteCheckpoint.validator(of: http)
+        guard let validator, checkpoint.map({
+            $0.validator == validator && $0.total == range.total &&
+                ($0.resource == resource || (validator.hasPrefix("\"") &&
+                    HDRezkaSource.origin(of: $0.resource) == HDRezkaSource.origin(of: resource) &&
+                    $0.resource.path == resource.path))
+        }) ?? true else {
+            // No safe way to combine the bytes. Let Foundation do one whole-object transfer.
+            guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
+            items[idx].fullTransfer = true
+            items[idx].status = .queued
+            persistIndex(force: true)
+            scheduleNext()
+            return
+        }
+        let fm = FileManager.default
+        let part = partialDirectURL(item)
+        try fm.createDirectory(at: workDirectory(item), withIntermediateDirectories: true)
+        if checkpoint == nil {
+            try fm.moveItem(at: file, to: part)
+        } else {
+            try input.seek(toOffset: 0)
+            let output = try FileHandle(forWritingTo: part)
+            defer { try? output.close() }
+            try output.seek(toOffset: UInt64(range.start))
+            while let data = try input.read(upToCount: 256 * 1024), !data.isEmpty { try output.write(contentsOf: data) }
+            try output.synchronize()
+        }
+        let committed = range.end + 1
+        let next = OfflineByteCheckpoint(committed: committed, total: range.total, validator: validator, resource: resource)
+        try JSONEncoder().encode(next).write(to: checkpointURL(item), options: .atomic)
+        if committed == range.total {
+            try finalizeDirect(item, from: part, size: committed)
+            return
+        }
+        resetRetryAfterProgress(id: item.id)
+        updateProgress(id: item.id, progress: Double(committed) / Double(range.total), bytesDownloaded: committed, totalBytes: range.total)
+        guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[idx].status = .queued
+        persistIndex(force: true)
+        scheduleNext()
     }
 
     private func safePathComponent(_ value: String) -> String {
@@ -764,13 +1159,52 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func recoverInterruptedTasks() {
-        var changed = false
-        for idx in items.indices where items[idx].status == .downloading {
-            items[idx].status = .paused
-            items[idx].speedBytesPerSec = 0
-            changed = true
+        if useBackgroundSession {
+            recovering = true
+            directSession.getAllTasks { [weak self] tasks in
+                Task { @MainActor in self?.reconcile(tasks) }
+            }
+        } else {
+            reconcile([])
         }
-        if changed { persistIndex(force: true) }
+    }
+
+    private func reconcile(_ tasks: [URLSessionTask]) {
+        for task in tasks {
+            if finishedDuringRecovery.contains(task.taskIdentifier) { continue }
+            if taskIDToItemID[task.taskIdentifier] != nil { continue }
+            guard let download = task as? URLSessionDownloadTask, let id = task.taskDescription.flatMap(UUID.init(uuidString:)),
+                  items.contains(where: { $0.id == id && [.downloading, .waitingForNetwork].contains($0.status) }),
+                  directSessionTasks[id] == nil else {
+                task.cancel()
+                continue
+            }
+            directSessionTasks[id] = download
+            taskIDToItemID[task.taskIdentifier] = id
+            if task.state == .suspended { task.resume() }
+        }
+        for idx in items.indices where items[idx].status == .downloading && directSessionTasks[items[idx].id] == nil {
+            items[idx].status = .queued
+            items[idx].speedBytesPerSec = 0
+        }
+        recovering = false
+        finishedDuringRecovery.removeAll()
+        persistIndex(force: true)
+        scheduleNext()
+        finishBackgroundDeliveryIfReady()
+    }
+
+    func acceptBackgroundEvents(completion: @escaping () -> Void) {
+        backgroundCompletion = completion
+        _ = directSession
+        finishBackgroundDeliveryIfReady()
+    }
+
+    private func finishBackgroundDeliveryIfReady() {
+        guard !recovering, deliveredBackgroundEvents, let completion = backgroundCompletion else { return }
+        deliveredBackgroundEvents = false
+        backgroundCompletion = nil
+        completion()
     }
 
     private func persistIndex(force: Bool) {
@@ -784,60 +1218,59 @@ final class DownloadManager: NSObject, ObservableObject {
 }
 
 extension DownloadManager: URLSessionDownloadDelegate {
+    private func owner(of task: URLSessionTask) -> UUID? {
+        if let id = taskIDToItemID[task.taskIdentifier] { return id }
+        guard recovering, !finishedDuringRecovery.contains(task.taskIdentifier),
+              let id = task.taskDescription.flatMap(UUID.init(uuidString:)),
+              directSessionTasks[id] == nil,
+              items.contains(where: { $0.id == id && [.downloading, .waitingForNetwork].contains($0.status) }),
+              let download = task as? URLSessionDownloadTask else { return nil }
+        directSessionTasks[id] = download
+        taskIDToItemID[task.taskIdentifier] = id
+        return id
+    }
+
+    private func detach(_ task: URLSessionTask) -> DownloadItem? {
+        guard let id = owner(of: task) else { return nil }
+        if recovering { finishedDuringRecovery.insert(task.taskIdentifier) }
+        taskIDToItemID.removeValue(forKey: task.taskIdentifier)
+        directSessionTasks.removeValue(forKey: id)
+        return items.first { $0.id == id }
+    }
+
+    private func reportDirectFailure(_ item: DownloadItem, error: Error) {
+        activeTasks[item.id] = Task { [weak self] in
+            guard let self else { return }
+            await handleFailure(id: item.id, error: error)
+            activeTasks.removeValue(forKey: item.id)
+            scheduleNext()
+        }
+    }
+
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                                 didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                                 totalBytesExpectedToWrite: Int64) {
-        Task { @MainActor in
-            guard let id = taskIDToItemID[downloadTask.taskIdentifier] else { return }
-            let expected: Int64? = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
-            let progress = expected.map { Double(totalBytesWritten) / Double($0) } ?? 0
-            updateProgress(id: id, progress: progress, bytesDownloaded: totalBytesWritten, totalBytes: expected)
+        MainActor.assumeIsolated {
+            guard let id = owner(of: downloadTask), let item = items.first(where: { $0.id == id }),
+                  let http = downloadTask.response as? HTTPURLResponse, [200, 206].contains(http.statusCode) else { return }
+            if item.status == .waitingForNetwork, let idx = items.firstIndex(where: { $0.id == id }) {
+                items[idx].status = .downloading
+            }
+            let range = OfflineByteCheckpoint.RangeReply(http.value(forHTTPHeaderField: "Content-Range"))
+            let expected = range?.total ?? (totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil)
+            let count = totalBytesWritten + (item.fullTransfer == true ? 0 : range?.start ?? 0)
+            let progress = expected.map { Double(count) / Double($0) } ?? 0
+            updateProgress(id: id, progress: min(0.999, progress), bytesDownloaded: count, totalBytes: expected)
         }
     }
 
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                                 didFinishDownloadingTo location: URL) {
-        let fm = FileManager.default
-        let tempCopy = StoragePaths.downloadsDirectory.appendingPathComponent("tmp-\(UUID().uuidString)")
-        try? fm.createDirectory(at: StoragePaths.downloadsDirectory, withIntermediateDirectories: true)
-        do {
-            try fm.moveItem(at: location, to: tempCopy)
-        } catch {
-            Task { @MainActor in
-                if let id = taskIDToItemID.removeValue(forKey: downloadTask.taskIdentifier) {
-                    directSessionTasks.removeValue(forKey: id)
-                    markFailed(id: id, message: error.localizedDescription)
-                }
-            }
-            return
-        }
-
-        Task { @MainActor in
-            guard let id = taskIDToItemID.removeValue(forKey: downloadTask.taskIdentifier),
-                  let item = items.first(where: { $0.id == id }) else {
-                try? FileManager.default.removeItem(at: tempCopy)
-                return
-            }
-            directSessionTasks.removeValue(forKey: id)
-
-            let remoteExt = URL(string: item.remoteURL)?.pathExtension.lowercased() ?? ""
-            let ext = ["mp4", "m4v", "mov", "mkv", "webm", "avi"].contains(remoteExt) ? remoteExt : "mp4"
-            let mediaDir = safePathComponent(item.mediaID)
-            let relPath = "\(mediaDir)/\(id.uuidString).\(ext)"
-            let finalURL = StoragePaths.downloadsDirectory.appendingPathComponent(relPath)
-
-            do {
-                try FileManager.default.createDirectory(at: finalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: finalURL.path) {
-                    try FileManager.default.removeItem(at: finalURL)
-                }
-                try FileManager.default.moveItem(at: tempCopy, to: finalURL)
-                let size = (try? finalURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? item.bytesDownloaded
-                markCompleted(id: id, relativePath: relPath, finalBytes: size)
-            } catch {
-                try? FileManager.default.removeItem(at: tempCopy)
-                markFailed(id: id, message: error.localizedDescription)
-            }
+        MainActor.assumeIsolated {
+            guard let item = detach(downloadTask) else { return }
+            resumedTaskIDs.remove(downloadTask.taskIdentifier)
+            do { try finishDirect(item, task: downloadTask, file: location) }
+            catch { reportDirectFailure(item, error: error) }
         }
     }
 
@@ -846,16 +1279,37 @@ extension DownloadManager: URLSessionDownloadDelegate {
         let nsErr = error as NSError
         let resumeData = nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
 
-        Task { @MainActor in
-            guard let id = taskIDToItemID.removeValue(forKey: task.taskIdentifier) else { return }
-            directSessionTasks.removeValue(forKey: id)
-            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
-                if let resumeData {
-                    try? resumeData.write(to: resumeDataURL(for: id), options: .atomic)
-                }
-                return
+        MainActor.assumeIsolated {
+            guard let item = detach(task), let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
+            let usedResumeData = resumedTaskIDs.remove(task.taskIdentifier) != nil
+            let startedFullResponse = (task.response as? HTTPURLResponse)?.statusCode == 200
+            if let resumeData, item.fullTransfer == true || startedFullResponse {
+                items[idx].fullTransfer = true
+                try? resumeData.write(to: resumeDataURL(for: item.id), options: .atomic)
             }
-            markFailed(id: id, message: error.localizedDescription)
+            if usedResumeData, resumeData == nil, let code = (error as? URLError)?.code,
+               [.cannotOpenFile, .fileDoesNotExist, .cannotDecodeContentData, .downloadDecodingFailedToComplete].contains(code) {
+                try? FileManager.default.removeItem(at: resumeDataURL(for: item.id))
+                reportDirectFailure(item, error: URLError(.networkConnectionLost))
+            } else {
+                reportDirectFailure(item, error: error)
+            }
+        }
+    }
+
+    nonisolated func urlSession(_ session: URLSession, taskIsWaitingForConnectivity task: URLSessionTask) {
+        MainActor.assumeIsolated {
+            guard let id = owner(of: task), let idx = items.firstIndex(where: { $0.id == id }) else { return }
+            items[idx].status = .waitingForNetwork
+            items[idx].speedBytesPerSec = 0
+            persistIndex(force: true)
+        }
+    }
+
+    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        MainActor.assumeIsolated {
+            deliveredBackgroundEvents = true
+            finishBackgroundDeliveryIfReady()
         }
     }
 }

@@ -1,11 +1,27 @@
 import SwiftUI
+import UIKit
 #if NATIVE_TORRENT
 import UniformTypeIdentifiers
 #endif
 
 @main
 struct NativeLiteApp: App {
+    @UIApplicationDelegateAdaptor(OfflineDownloadAppDelegate.self) private var downloadDelegate
     var body: some Scene { WindowGroup { LibraryScreen() } }
+}
+
+@MainActor
+private final class OfflineDownloadAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        _ = DownloadManager.shared
+        return true
+    }
+
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == DownloadManager.backgroundIdentifier else { completionHandler(); return }
+        DownloadManager.shared.acceptBackgroundEvents(completion: completionHandler)
+    }
 }
 
 private struct LibraryScreen: View {

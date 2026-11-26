@@ -194,7 +194,8 @@ struct BatchDownloadSheet: View {
                 voice: selection.voice,
                 quality: selection.quality,
                 remoteURL: selection.link.url,
-                subtitles: selection.link.nativeSubtitles
+                subtitles: selection.link.nativeSubtitles,
+                hdRezkaDownload: selection.link.hdRezkaDownload
             )
             let result = DownloadManager.shared.enqueue([req])
             let msg = result.warning ?? (result.added > 0 ? "Загрузка добавлена в очередь." : "Этот вариант уже есть в загрузках.")
@@ -221,26 +222,38 @@ struct BatchDownloadSheet: View {
             }
         }()
 
-        var requests: [DownloadRequest] = []
+        var added = 0
+        var warning: String?
         var missing: [String] = []
         let resolver = OnlineResolver(session: session, config: onlineConfig)
+        func enqueue(_ request: DownloadRequest) {
+            let result = DownloadManager.shared.enqueue([request])
+            added += result.added
+            warning = warning ?? result.warning
+        }
 
         for (index, ep) in targetEpisodes.enumerated() {
             progressText = "Подготовка серии \(index + 1) из \(targetEpisodes.count)…"
             let epNum = ep.number.flatMap(Int.init)
             let epSeason = ep.season.flatMap(Int.init) ?? selection.seasonNumber ?? 1
 
-            if epNum == selection.currentEpisodeNumber {
-                requests.append(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: selection.link))
+            if epNum != nil, epNum == selection.currentEpisodeNumber, epSeason == (selection.seasonNumber ?? 1) {
+                enqueue(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: selection.link))
                 continue
             }
 
             if let localExact = findExactMatch(in: ep.links.map { (sourceName: ep.id.track.label, link: $0) }) {
-                requests.append(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: localExact))
+                enqueue(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: localExact))
                 continue
             }
 
             if let epNum {
+                if selection.link.hdRezkaDownload != nil {
+                    var request = makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: selection.link)
+                    request.resolveFromSeason = selection.seasonNumber ?? 1
+                    enqueue(request)
+                    continue
+                }
                 let resolved = await resolver.resolveStreams(
                     for: item,
                     imdbID: imdbID,
@@ -248,19 +261,18 @@ struct BatchDownloadSheet: View {
                     episode: epNum
                 )
                 if let exact = findExactMatch(in: resolved.variants) {
-                    requests.append(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: exact))
+                    enqueue(makeRequest(ep: ep, season: epSeason, episodeNum: epNum, link: exact))
                     continue
                 }
             }
             missing.append(ep.number ?? ep.label)
         }
 
-        let enqueueResult = DownloadManager.shared.enqueue(requests)
-        var summary = "В очередь добавлено серий: \(enqueueResult.added)."
+        var summary = "В очередь добавлено серий: \(added)."
         if !missing.isEmpty {
             summary += " Пропущено без точного совпадения источника/озвучки/качества: \(missing.joined(separator: ", "))."
         }
-        if let warning = enqueueResult.warning {
+        if let warning {
             summary += "\n\n\(warning)"
         }
         onCompleteNotice(summary)
@@ -273,7 +285,8 @@ struct BatchDownloadSheet: View {
         let wantedQuality = DisplayQualityFilter.renditionKey(selection.quality)
 
         return variants.first { entry in
-            guard canonicalSource(entry.sourceName) == wantedSource else { return false }
+            guard canonicalSource(entry.sourceName) == wantedSource, entry.link.opensExternally != true,
+                  case .stream? = try? PlaybackLocation(entry.link.url) else { return false }
             let entryVoice = (entry.link.voice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? entry.link.title)
                 .lowercased()
             guard entryVoice == wantedVoice else { return false }
@@ -302,7 +315,8 @@ struct BatchDownloadSheet: View {
             voice: selection.voice,
             quality: selection.quality,
             remoteURL: link.url,
-            subtitles: link.nativeSubtitles
+            subtitles: link.nativeSubtitles,
+            hdRezkaDownload: link.hdRezkaDownload
         )
     }
 }

@@ -151,6 +151,7 @@ struct MediaLink: Codable, Hashable {
     var opensExternally: Bool?
     var externalSubtitles: [ExternalSubtitle]?
     var continuityID: String?
+    var hdRezkaDownload: HDRezkaDownloadReference?
 
     var nativeSubtitles: [ExternalSubtitle] {
         var seen = Set<String>()

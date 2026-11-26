@@ -1,5 +1,11 @@
 import Foundation
 
+struct HDRezkaDownloadReference: Codable, Hashable, Sendable {
+    let page: String
+    let parameters: [String: String]
+    let mp4: [String]
+}
+
 /// Native HDRezka client ported from `online_mod.js` (`rezka2`), `bridges/rezka_service.py`,
 /// and verified endpoints from `HDRezka-1.6.0-NetworkFix` (`/search/?do=search&subaction=search`,
 /// `/engine/ajax/search.php`, `/ajax/get_cdn_series/`).
@@ -445,6 +451,11 @@ struct HDRezkaSource {
     }
 
     func fetchEpisodes(filmID: String, translatorID: String, favs: String, referer: URL) async -> (seasons: [(id: String, name: String)], episodes: [EpisodeItem])? {
+        try? await loadEpisodes(filmID: filmID, translatorID: translatorID, favs: favs, referer: referer)
+    }
+
+    private func loadEpisodes(filmID: String, translatorID: String, favs: String, referer: URL) async throws
+        -> (seasons: [(id: String, name: String)], episodes: [EpisodeItem]) {
         let url = cdnEndpointURL()
         var parts = URLComponents()
         parts.queryItems = [
@@ -453,8 +464,8 @@ struct HDRezkaSource {
             .init(name: "favs", value: favs),
             .init(name: "action", value: "get_episodes")
         ]
-        guard let data = try? await postForm(url: url, formQuery: Self.formBody(parts), referer: referer.absoluteString),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let data = try await postForm(url: url, formQuery: Self.formBody(parts), referer: referer.absoluteString)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw URLError(.cannotParseResponse) }
         let seasonsHTML = json["seasons"] as? String ?? ""
         let episodesHTML = json["episodes"] as? String ?? ""
         return (Self.parseSeasons(in: seasonsHTML), Self.parseEpisodes(in: episodesHTML))
@@ -540,7 +551,7 @@ struct HDRezkaSource {
             }
             let decoded = Self.decodeStreamString(rawURL)
             let subtitles = Self.parseSubtitles(json["subtitle"] as? String)
-            let parsed = Self.parseQualityPlaylist(decoded)
+            let parsed = Self.parseQualityRenditions(decoded)
             DebugDiagnosticsStore.log("HDRezka", "stage=get_cdn_series domain=\(mirror.host ?? "") voice=\(voice) -> \(parsed.count) qualities, \(subtitles.count) subs")
             let links = parsed.map { entry in
                 MediaLink(
@@ -548,7 +559,15 @@ struct HDRezkaSource {
                     url: entry.url,
                     voice: voice,
                     quality: entry.quality,
-                    externalSubtitles: subtitles.isEmpty ? nil : subtitles
+                    externalSubtitles: subtitles.isEmpty ? nil : subtitles,
+                    hdRezkaDownload: HDRezkaDownloadReference(
+                        page: referer,
+                        parameters: Dictionary(uniqueKeysWithValues: formItems.compactMap {
+                            guard $0.name != "favs", let value = $0.value else { return nil }
+                            return ($0.name, value)
+                        }),
+                        mp4: entry.mp4
+                    )
                 )
             }
             return StreamResponse(links: links)
@@ -584,6 +603,56 @@ struct HDRezkaSource {
         let html = String(decoding: data, as: UTF8.self)
         try Self.checkHTMLAccess(html)
         return html
+    }
+
+    /// Renew only the same advertised stream through the normal session.
+    /// No cookies are copied to the media CDN or saved in the download index.
+    func refreshDownload(_ reference: HDRezkaDownloadReference, quality: String,
+                         episode: (season: Int, number: Int, currentSeason: Int)? = nil) async throws
+        -> (url: String, reference: HDRezkaDownloadReference, subtitles: [ExternalSubtitle]) {
+        guard let page = httpsURL(reference.page), Self.origin(of: page) == Self.origin(of: mirror),
+              let details = try await fetchDetails(pageURL: page),
+              details.filmID == reference.parameters["id"] else {
+            throw AuthError.loginFailed("HDRezka: не удалось подтвердить исходную карточку загрузки.")
+        }
+        var parameters = reference.parameters
+        if let episode {
+            guard details.isSeries, let translator = parameters["translator_id"] else {
+                throw OfflineDownloadFailure.qualityUnavailable(quality)
+            }
+            let lineup = try await loadEpisodes(filmID: details.filmID, translatorID: translator, favs: details.favs, referer: page)
+            // On standalone cards (e.g. TV-2) the selected episode may use a
+            // local season ID. Only reuse that mapping within the same UI season.
+            let match: EpisodeItem?
+            if episode.currentSeason == episode.season, let localSeason = parameters["season"], let parsed = Int(localSeason) {
+                match = Self.advertisedEpisode(lineup: ([], lineup.episodes.filter { $0.season == localSeason }),
+                                               season: parsed, episode: episode.number, standalone: false)
+            } else {
+                match = Self.advertisedEpisode(lineup: lineup, season: episode.season, episode: episode.number, standalone: false)
+            }
+            guard let match else {
+                throw OfflineDownloadFailure.qualityUnavailable(quality)
+            }
+            parameters["season"] = match.season
+            parameters["episode"] = match.episode
+        }
+        var form = URLComponents()
+        form.queryItems = parameters.sorted(by: { $0.key < $1.key }).map { .init(name: $0.key, value: $0.value) }
+            + [.init(name: "favs", value: details.favs)]
+        let data = try await postForm(url: cdnEndpointURL(), formQuery: Self.formBody(form), referer: page.absoluteString)
+        let response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let raw = response?["url"] as? String else {
+            if let message = response?["message"] as? String, message.localizedCaseInsensitiveContains("permissions to access offline downloads") {
+                throw OfflineDownloadFailure.accessDenied("HDRezka")
+            }
+            throw AuthError.loginFailed("HDRezka не выдал ссылку для сохранённой озвучки и серии.")
+        }
+        let key = DisplayQualityFilter.renditionKey(quality)
+        guard let exact = Self.parseQualityRenditions(Self.decodeStreamString(raw)).first(where: {
+            DisplayQualityFilter.renditionKey($0.quality) == key
+        }) else { throw OfflineDownloadFailure.qualityUnavailable(quality) }
+        return (exact.url, HDRezkaDownloadReference(page: reference.page, parameters: parameters, mp4: exact.mp4),
+                Self.parseSubtitles(response?["subtitle"] as? String))
     }
 
     static func checkHTMLAccess(_ html: String) throws {
@@ -692,8 +761,12 @@ struct HDRezkaSource {
     }
 
     static func parseQualityPlaylist(_ decoded: String) -> [(quality: String, url: String)] {
+        parseQualityRenditions(decoded).map { ($0.quality, $0.url) }
+    }
+
+    static func parseQualityRenditions(_ decoded: String) -> [(quality: String, url: String, mp4: [String])] {
         guard !decoded.isEmpty else { return [] }
-        var results: [(quality: String, url: String)] = []
+        var results: [(quality: String, url: String, mp4: [String])] = []
         // Brackets and commas can occur inside HTML attributes in a label.
         let pattern = #"(?:^|,)\s*\[([\s\S]{1,2048}?)\]\s*(https?://|//)"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
@@ -714,7 +787,11 @@ struct HDRezkaSource {
             let chosen = candidates.first(where: { $0.lowercased().contains(".m3u8") && httpsURL($0) != nil })
                 ?? candidates.first(where: { httpsURL($0) != nil })
             if let url = chosen.flatMap(httpsURL)?.absoluteString {
-                results.append((label, url))
+                var seen = Set<String>()
+                let mp4 = candidates.compactMap(httpsURL).filter {
+                    $0.pathExtension.caseInsensitiveCompare("mp4") == .orderedSame && seen.insert($0.absoluteString).inserted
+                }.map(\.absoluteString)
+                results.append((label, url, mp4))
             }
         }
         return results.reversed()
