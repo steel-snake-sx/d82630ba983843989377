@@ -33,7 +33,8 @@ mkdir -p "$out/screens"
 bundle="$out/NativeLiteUX.xcresult"
 status=0
 xcodebuild test -project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=iOS Simulator,id=$device" \
-    -parallel-testing-enabled NO -resultBundlePath "$bundle" CODE_SIGNING_ALLOWED=NO || status=$?
+    -derivedDataPath "$PWD/build/ci-derived" -parallel-testing-enabled NO \
+    -resultBundlePath "$bundle" CODE_SIGNING_ALLOWED=NO || status=$?
 if [[ -d "$bundle" ]]; then
     xcrun xcresulttool export attachments --path "$bundle" --output-path "$out/screens" || true
     python3 - "$out/screens" <<'PY'

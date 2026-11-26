@@ -38,6 +38,7 @@ jobs:
           ')
           args=(
             -project NativeLite.xcodeproj -scheme NativeLite
+            -derivedDataPath "$PWD/build/ci-derived"
             -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO
             -resultBundlePath NativeLite.xcresult CODE_SIGNING_ALLOWED=NO
           )

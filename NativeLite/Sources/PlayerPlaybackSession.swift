@@ -176,8 +176,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     init(item: PlayerLaunchItem) {
         self.item = item
         variant = item.initialVariant
-        times.current = PlayerUXRules.absoluteTime(item.position, duration: 0)
         super.init()
+        times.current = PlayerUXRules.absoluteTime(item.position, duration: 0)
     }
 
     var audioTracks: [any MediaPlayerTrack] { active?.layer.player.tracks(mediaType: .audio) ?? [] }
