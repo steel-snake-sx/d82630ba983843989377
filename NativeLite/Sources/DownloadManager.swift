@@ -877,7 +877,7 @@ final class DownloadManager: NSObject, ObservableObject {
             do {
                 let (data, response): (Data, URLResponse)
                 if hlsSession === NetworkManager.sourceSession {
-                    (data, response) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: sourceHint)
+                    (data, response) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: item.sourceName)
                 } else {
                     (data, response) = try await hlsSession.data(for: req)
                 }
