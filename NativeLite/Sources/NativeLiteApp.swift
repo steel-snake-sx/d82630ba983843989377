@@ -1043,7 +1043,7 @@ private struct LibraryScreen: View {
     }
 
     private func migratePrivateCatalogSettings() {
-        NetworkManager.shared.applyPrivacyContext()
+        NetworkManager.shared.startAutoDNSLifecycle()
         if !hdRezkaCookies.isEmpty, hdRezkaCookieOrigin == nil {
             // Older builds stored the session without its mirror. Bind it
             // once to the current setting instead of rewriting that setting.
