@@ -49,6 +49,13 @@ jobs:
               -only-testing:NativeLiteTests/UXPreferencesTests
             )
           fi
+          if [[ "$GITHUB_REF_NAME" == native-lite-ipa-torrent-candidate-ux-v1.3-alpha-p0-* ]]; then
+            args+=(
+              -only-testing:NativeLiteTests/DetailPlaybackTests
+              -only-testing:NativeLiteTests/UXPreferencesTests
+              -only-testing:NativeLiteTests/PlayerUXTests
+            )
+          fi
           if [[ "$GITHUB_REF_NAME" == native-lite-ipa-* && "$GITHUB_REF_NAME" != native-lite-ipa-torrent-candidate-* ]]; then
             args+=(
               -only-testing:NativeLiteTests/MediaSourcesTests/testFeedKeepsOnlySupportedLinksAndNamespacesItsIDs
