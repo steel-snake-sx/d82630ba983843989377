@@ -83,6 +83,11 @@ enum DisplayQualityFilter {
         }
     }
 
+    private struct BucketKey: Hashable {
+        let source: String
+        let voice: String
+    }
+
     /// Applies user's resolution filter and optional nearest-lower-quality fallback per (source, voice) bucket.
     static func apply<Element>(
         _ items: [Element],
@@ -98,11 +103,6 @@ enum DisplayQualityFilter {
         let targetSet = Set(settings.selectedHeights)
         guard !targetSet.isEmpty else { return deduped }
         let minSelected = targetSet.min() ?? 0
-
-        struct BucketKey: Hashable {
-            let source: String
-            let voice: String
-        }
 
         var bucketOrder: [BucketKey] = []
         var buckets: [BucketKey: [Element]] = [:]
