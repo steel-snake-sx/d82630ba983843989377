@@ -19,7 +19,8 @@ final class LiveIntegrationTests: XCTestCase {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }
         let source = CDNVideoHubPlayerSource(session: session)
-        let playlist = try await source.playlist(imdbID: "tt0120689")
+        let rawPlaylist = try await source.playlist(imdbID: "tt0120689")
+        let playlist = try XCTUnwrap(rawPlaylist, "CDN VideoHub returned nil playlist for tt0120689")
         XCTAssertFalse(playlist.items.isEmpty, "CDN VideoHub returned empty playlist for tt0120689")
         let links = await source.resolveStreams(for: Array(playlist.items.prefix(2)))
         XCTAssertFalse(links.isEmpty, "CDN VideoHub returned no playable streams for tt0120689")
@@ -54,12 +55,13 @@ final class LiveIntegrationTests: XCTestCase {
         let al = AniLibriaSource(session: session)
 
         // Note: CI runners are outside RU ISP Cloudflare blocks, so anilibria.top is directly reachable.
-        let release = try XCTUnwrap(await al.findBestRelease(
+        let foundRelease = await al.findBestRelease(
             queries: ["Провожающая в последний путь Фрирен", "Sousou no Frieren"],
             year: 2023,
             season: 1,
             kind: .series
-        ))
+        )
+        let release = try XCTUnwrap(foundRelease)
         let episodes = try await al.episodes(for: release.id)
         XCTAssertGreaterThanOrEqual(episodes.count, 28)
         let ep1 = try XCTUnwrap(episodes.first { Int($0.ordinal.rounded()) == 1 })
@@ -94,11 +96,22 @@ final class LiveIntegrationTests: XCTestCase {
         defer { session.invalidateAndCancel() }
         let anixart = AnixartSource(session: session)
 
-        let frieren = try XCTUnwrap(await anixart.search(queries: ["Провожающая в последний путь Фрирен"], season: 1, kind: .series))
+        let rawFrieren = await anixart.search(queries: ["Провожающая в последний путь Фрирен"], season: 1, kind: .series)
+        let frieren = try XCTUnwrap(rawFrieren)
         XCTAssertGreaterThan(frieren.id, 0)
 
-        let clover = try XCTUnwrap(await anixart.search(queries: ["Чёрный клевер", "Black Clover"], season: 1, kind: .series))
+        let rawClover = await anixart.search(queries: ["Чёрный клевер", "Black Clover"], season: 1, kind: .series)
+        let clover = try XCTUnwrap(rawClover)
         XCTAssertGreaterThan(clover.id, 0)
+    }
+
+    func testLiveJacRedTorrentSearch() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let jac = JacRedSource(session: session)
+        let links = await jac.search(queries: ["Фрирен", "Frieren"], year: 2023, isSeries: true)
+        XCTAssertFalse(links.isEmpty, "JacRed returned 0 torrents for Frieren")
+        XCTAssertTrue(links.allSatisfy { $0.url.lowercased().hasPrefix("magnet:?") })
     }
 
     func testStreamProxyCandidateURLsStripAdsAndAddNodes() throws {
