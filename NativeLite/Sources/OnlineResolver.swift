@@ -71,11 +71,11 @@ enum TitleMatching {
     /// Build 76 saved the local season number for standalone anime releases.
     /// Preserve the saved episode key and only correct labels we can identify.
     static func legacyDisplayedSeason(for item: LibraryItem, episodeID: String?, stored: Int?) -> Int? {
-        guard stored == 1, let episodeID,
-              episodeID.hasPrefix("anilibria:") || (episodeID.hasPrefix("catalog:1:") &&
-                  (item.id.hasPrefix("mal:anime:") || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:"))) else {
-            return stored
-        }
+        guard stored == 1 else { return stored }
+        let standaloneAnime = item.id.hasPrefix("mal:anime:") || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:")
+        let localLineup = episodeID?.hasPrefix("anilibria:") == true ||
+            (standaloneAnime && (episodeID == nil || episodeID?.hasPrefix("catalog:1:") == true))
+        guard localLineup else { return stored }
         return effectiveSeason(for: item, selectedSeason: stored)
     }
 

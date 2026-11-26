@@ -126,7 +126,7 @@ private struct DownloadedTitleCardRow: View {
 
     private var subtitle: String {
         let completed = group.items.filter { $0.status == .completed }
-        let seasons = Set(completed.compactMap(\.season)).sorted()
+        let seasons = Set(completed.compactMap(\.displaySeason)).sorted()
         let bytes = completed.reduce(Int64(0)) { $0 + $1.bytesDownloaded }
         var parts = [
             group.kind == .movie && completed.count == 1 ? "Фильм" : "Эпизодов: \(completed.count)",
