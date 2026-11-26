@@ -292,6 +292,15 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertTrue(core.shouldProxyPlayback(url: URL(string: "https://anilibria.top/video.m3u8")!, sourceHint: "AniLibria"))
     }
 
+    func testXraySubscriptionRepeatedQueryFieldsDoNotTrap() throws {
+        let link = "vless://00000000-0000-4000-8000-000000000001@example.test:443?type=xhttp&TYPE=tcp&security=tls&security=none#Saved"
+        let nodes = try XrayCoreService.parseNodes(fromSubscriptionText: link)
+        XCTAssertEqual(nodes.count, 1)
+        XCTAssertEqual(nodes.first?.transport, "xhttp")
+        XCTAssertEqual(nodes.first?.security, "tls")
+        XCTAssertEqual(nodes.first?.rawLink, link)
+    }
+
     func testXraySubscriptionXHTTPAndTCPValidation() throws {
         let vlessXHTTP = "vless://11111111-1111-4111-8111-111111111111@example.com:443?encryption=none&security=reality&sni=www.yahoo.com&fp=chrome&pbk=4mN7X8k9rQ0yP2wS5tU7vW9xY1zA3bC5dE7fG9hJ1kM&sid=ab12&type=xhttp&path=%2Fxhttp&mode=auto#NL%20XHTTP"
         let vlessTCP = "vless://22222222-2222-4222-8222-222222222222@example.org:443?encryption=none&security=tls&sni=example.org&type=tcp&flow=xtls-rprx-vision#FI%20TCP"

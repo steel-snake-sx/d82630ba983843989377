@@ -560,10 +560,10 @@ final class XrayCoreService: ObservableObject {
         }
 
         let comps = URLComponents(string: link)
-        let query = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).compactMap { item -> (String, String)? in
-            guard let value = item.value else { return nil }
-            return (item.name.lowercased(), value)
-        })
+        let query = (comps?.queryItems ?? []).reduce(into: [String: String]()) { fields, item in
+            let key = item.name.lowercased()
+            if fields[key] == nil, let value = item.value { fields[key] = value }
+        }
         let host = comps?.host ?? ""
         let port = comps?.port.map(String.init) ?? ""
         let fragment = comps?.fragment?.removingPercentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
