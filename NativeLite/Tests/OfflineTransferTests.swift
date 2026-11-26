@@ -21,6 +21,9 @@ final class OfflineTransferTests: XCTestCase {
         XCTAssertEqual(OfflineDownloadFailure.retryDelay(for: URLError(.notConnectedToInternet), attempt: 3), 8)
         XCTAssertNil(OfflineDownloadFailure.retryDelay(for: URLError(.networkConnectionLost), attempt: 7))
         XCTAssertNil(OfflineByteCheckpoint.RangeReply("bytes 0-100/100"))
+        XCTAssertTrue(OfflineDownloadFailure.isSystemFileError(URLError(.cannotCreateFile)))
+        XCTAssertFalse(OfflineDownloadFailure.isSystemFileError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(OfflineDownloadFailure.storageMessage(CocoaError(.fileWriteOutOfSpace))?.contains("недостаточно") == true)
     }
 
     func testRezkaDownloadVariantsKeepPlaybackAndExactAdvertisedMP4() {
@@ -68,6 +71,24 @@ final class OfflineTransferTests: XCTestCase {
         XCTAssertEqual(frame.width, 64)
         XCTAssertEqual(frame.height, 32)
         print("Direct transfer recovered at byte 512, unaffected episode completed, local frame decoded 64×32")
+    }
+
+    @MainActor
+    func testSystemTemporaryFileFailureFallsBackWithoutDiscardingRange() async throws {
+        let server = try OfflineFixtureServer()
+        let root = try await server.start()
+        server.restoreConnection()
+        let (manager, index, mediaID) = makeManager(directProtocols: [CannotCreateDownloadFile.self])
+        defer { cleanup(manager, index); server.stop() }
+        manager.enqueue([request(root, "range.mp4", mediaID, episode: 1)])
+        try await until { manager.activeCount == 0 }
+        let item = try XCTUnwrap(manager.items.first)
+        XCTAssertEqual(item.usesLocalStaging, true)
+        let saved = try XCTUnwrap(item.localPlaybackURL, item.errorMessage ?? "")
+        XCTAssertEqual(try Data(contentsOf: saved), OfflineFixtureServer.video)
+        XCTAssertEqual(server.requests(for: "/range.mp4"), ["bytes=0-16777215", "bytes=512-\(OfflineFixtureServer.video.count - 1)"])
+        XCTAssertTrue(server.ifRangeWasValid)
+        print("System file error -3000: local staging resumed at byte 512 without re-downloading the prefix")
     }
 
     @MainActor
@@ -119,10 +140,10 @@ final class OfflineTransferTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(server.requests(for: "/second.ts").count, 2)
     }
 
-    @MainActor private func makeManager() -> (DownloadManager, URL, String) {
+    @MainActor private func makeManager(directProtocols: [AnyClass]? = nil) -> (DownloadManager, URL, String) {
         let key = UUID().uuidString
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("offline-\(key).json")
-        return (DownloadManager(indexFileURL: index, permitLoopback: true), index, key)
+        return (DownloadManager(indexFileURL: index, permitLoopback: true, directProtocols: directProtocols), index, key)
     }
 
     private func request(_ root: URL, _ path: String, _ id: String, episode: Int) -> DownloadRequest {
@@ -143,6 +164,18 @@ final class OfflineTransferTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(30))
         }
     }
+}
+
+private final class CannotCreateDownloadFile: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.path == "/range.mp4" && request.value(forHTTPHeaderField: "Range")?.hasPrefix("bytes=512-") == true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.cannotCreateFile))
+    }
+    override func stopLoading() {}
 }
 
 private final class OfflineFixtureServer: @unchecked Sendable {
