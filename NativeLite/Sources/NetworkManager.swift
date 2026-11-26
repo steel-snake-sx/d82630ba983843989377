@@ -156,10 +156,9 @@ final class NetworkManager: ObservableObject {
         }()
 
         if let urlStr = selectedEndpoint, let url = URL(string: urlStr) {
-            let endpoint = NWEndpoint.url(url)
             NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
                 false,
-                fallbackResolver: .https(endpoint, serverAddresses: [])
+                fallbackResolver: .https(url, serverAddresses: [])
             )
             activeDoHStatus = mode == .automatic ? "Авто (\(url.host ?? "DoH"))" : (url.host ?? "DoH")
         } else {
