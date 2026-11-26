@@ -6,6 +6,9 @@ packages:
   KSPlayer:
     url: https://github.com/kingslay/KSPlayer
     exactVersion: 2.3.4
+  LibXray:
+    url: https://github.com/wanliyunyan/LibXray
+    exactVersion: 26.11.9
 targets:
   NativeLite:
     type: application
@@ -14,6 +17,8 @@ targets:
     dependencies:
       - package: KSPlayer
         product: KSPlayer
+      - package: LibXray
+        product: LibXray
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.steelsnake.ilampa.lite

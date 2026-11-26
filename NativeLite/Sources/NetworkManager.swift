@@ -73,15 +73,21 @@ enum NetworkFailureKind: Equatable, Sendable {
             case NSURLErrorNetworkConnectionLost:
                 return .connectionReset
             case NSURLErrorTimedOut:
-                return .timeout
+                return .tlsTimeout
             case NSURLErrorCannotConnectToHost:
-                return .other("Не удалось подключиться к серверу")
+                return .dnsBlocked
             default:
                 break
             }
         }
         return .other(error.localizedDescription)
     }
+}
+
+enum NetworkRouteDecision: Equatable, Sendable {
+    case alwaysDirect
+    case proxyWhenAvailable
+    case directWithProxyFallback
 }
 
 struct NetworkSettings: Codable, Equatable, Sendable {
@@ -115,18 +121,265 @@ struct SourceDiagnosticProbe: Identifiable, Sendable {
     let note: String
 }
 
-/// Manages encrypted DNS (`NWParameters.PrivacyContext` + DoH JSON resolution),
-/// per-source working host memory, HTTP header rules for streaming engines,
-/// and live connectivity diagnostics without compromising TLS verification.
-@MainActor
-final class NetworkManager: ObservableObject {
-    static let shared = NetworkManager()
-    nonisolated static let sourceSession: URLSession = {
+/// Thread-safe direct/Xray split-routing core shared across `URLSession` callers,
+/// poster loaders, `StreamProxyServer`, and `DownloadManager` without `@MainActor` hops.
+final class RoutedNetworkCore: @unchecked Sendable {
+    static let shared = RoutedNetworkCore()
+
+    static let directSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForRequest = 12
         configuration.timeoutIntervalForResource = 25
         return URLSession(configuration: configuration)
     }()
+
+    private struct RoutingState {
+        var httpPort: UInt16?
+        var socksPort: UInt16?
+        var routingMode: XrayRoutingMode = .smart
+        var proxySession: URLSession?
+        var hostsRequiringProxy: Set<String> = []
+    }
+
+    private let stateLock = NSLock()
+    private var state = RoutingState()
+
+    private static let alwaysDirectSuffixes = [
+        "kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc", "kodik.biz", "kodik.online",
+        "solodcdn.com", "kodik-api.com", "anixsekai.com", "cdnvideohub.com"
+    ]
+
+    private static let proxyPreferredSuffixes = [
+        "themoviedb.org", "tmdb.org",
+        "strem.io", "stremio.com", "metahub.space",
+        "torrentio.strem.fun", "comet.feels.legal", "opensubtitles.strem.homes", "anilibria-stremio.online",
+        "anilibria.top", "aniliberty.top", "api.anixart.tv",
+        "rezka.ag", "hdrezka.ag", "hdrezka.me", "hdrezka.co", "hdrezka.cm", "rezka.fi", "hdrezka-home.tv",
+        "filmixapp.cyou", "jac.red"
+    ]
+
+    private init() {}
+
+    func configureXrayRouting(httpPort: UInt16?, socksPort: UInt16?, routingMode: XrayRoutingMode) {
+        let oldSession: URLSession?
+        let newSession: URLSession?
+        if let httpPort, httpPort > 0 {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 12
+            cfg.timeoutIntervalForResource = 30
+            cfg.connectionProxyDictionary = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "127.0.0.1",
+                "HTTPPort": Int(httpPort),
+                "HTTPSEnable": 1,
+                "HTTPSProxy": "127.0.0.1",
+                "HTTPSPort": Int(httpPort),
+                "ProxyAutoConfigEnable": 0
+            ]
+            newSession = URLSession(configuration: cfg)
+        } else {
+            newSession = nil
+        }
+
+        stateLock.lock()
+        oldSession = state.proxySession
+        if state.httpPort != httpPort {
+            state.hostsRequiringProxy.removeAll()
+        }
+        state.httpPort = httpPort
+        state.socksPort = socksPort
+        state.routingMode = routingMode
+        state.proxySession = newSession
+        stateLock.unlock()
+
+        oldSession?.invalidateAndCancel()
+        Task { await OnlineSessionCache.shared.clearRouteFailures() }
+    }
+
+    func resetLearnedProxyHosts() {
+        stateLock.lock()
+        state.hostsRequiringProxy.removeAll()
+        stateLock.unlock()
+    }
+
+    func currentProxySession() -> URLSession? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return state.proxySession
+    }
+
+    static func classifyRoute(for url: URL, sourceHint: String? = nil) -> NetworkRouteDecision {
+        let host = (url.host ?? "").lowercased()
+        if host.isEmpty || host == "localhost" || host == "127.0.0.1" || host == "::1"
+            || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("169.254.")
+            || host.hasSuffix(".local") {
+            return .alwaysDirect
+        }
+        if let hint = sourceHint?.lowercased(),
+           hint.contains("kodik") || hint.contains("cdn videohub") {
+            return .alwaysDirect
+        }
+        if alwaysDirectSuffixes.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            return .alwaysDirect
+        }
+        if proxyPreferredSuffixes.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            return .proxyWhenAvailable
+        }
+        return .directWithProxyFallback
+    }
+
+    func routePlan(for url: URL, sourceHint: String? = nil) -> (primary: URLSession, fallback: URLSession?, primaryLabel: String) {
+        stateLock.lock()
+        let snapshot = state
+        stateLock.unlock()
+
+        guard let proxySession = snapshot.proxySession else {
+            return (Self.directSession, nil, "Прямой")
+        }
+
+        let decision = Self.classifyRoute(for: url, sourceHint: sourceHint)
+        if decision == .alwaysDirect {
+            return (Self.directSession, nil, "Прямой")
+        }
+
+        let host = (url.host ?? "").lowercased()
+        let useProxyFirst: Bool = {
+            if snapshot.hostsRequiringProxy.contains(host) { return true }
+            switch snapshot.routingMode {
+            case .proxyAllExceptDirect:
+                return true
+            case .smart, .proxyBlockedAndCatalogs:
+                return decision == .proxyWhenAvailable
+            }
+        }()
+
+        if useProxyFirst {
+            return (proxySession, nil, "Xray")
+        }
+        let fallbackSession: URLSession? = snapshot.routingMode == .smart ? proxySession : nil
+        return (Self.directSession, fallbackSession, "Прямой")
+    }
+
+    func shouldProxyPlayback(url: URL, sourceHint: String? = nil) -> Bool {
+        routePlan(for: url, sourceHint: sourceHint).primaryLabel == "Xray"
+    }
+
+    func playbackSession(for url: URL, sourceHint: String? = nil) -> URLSession {
+        routePlan(for: url, sourceHint: sourceHint).primary
+    }
+
+    private static func shouldFallbackOnError(_ error: Error) -> Bool {
+        if case MediaLocationError.http(let code) = error {
+            return code == 403 || code == 451 || code == 429 || code == 502 || code == 503
+        }
+        switch NetworkFailureKind.classify(error) {
+        case .dnsBlocked, .tlsTimeout, .connectionReset, .timeout, .antiBotOrGeo:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func rememberHostNeedsProxy(_ url: URL) {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return }
+        stateLock.lock()
+        state.hostsRequiringProxy.insert(host)
+        stateLock.unlock()
+    }
+
+    func routedHTTPSData(
+        request: URLRequest,
+        sourceHint: String? = nil,
+        limit: Int = 2 * 1024 * 1024,
+        delegate: URLSessionTaskDelegate? = nil,
+        mapHTTPError: ((Int, Data) -> Error)? = nil
+    ) async throws -> Data {
+        guard let url = request.url, httpsURL(url.absoluteString) != nil else {
+            throw MediaLocationError.invalidURL
+        }
+        let plan = routePlan(for: url, sourceHint: sourceHint)
+        do {
+            return try await fetchBytes(
+                session: plan.primary,
+                request: request,
+                limit: limit,
+                delegate: delegate,
+                mapHTTPError: mapHTTPError
+            )
+        } catch {
+            guard !Task.isCancelled,
+                  let fallback = plan.fallback,
+                  Self.shouldFallbackOnError(error) else {
+                throw error
+            }
+            let data = try await fetchBytes(
+                session: fallback,
+                request: request,
+                limit: limit,
+                delegate: delegate,
+                mapHTTPError: mapHTTPError
+            )
+            rememberHostNeedsProxy(url)
+            DebugDiagnosticsStore.log("Сеть", "Авто-переключение через Xray для \(url.host ?? "")")
+            return data
+        }
+    }
+
+    func routedResponse(for request: URLRequest, sourceHint: String? = nil) async throws -> (Data, URLResponse) {
+        guard let url = request.url else { throw MediaLocationError.invalidURL }
+        let plan = routePlan(for: url, sourceHint: sourceHint)
+        do {
+            return try await plan.primary.data(for: request)
+        } catch {
+            guard !Task.isCancelled,
+                  let fallback = plan.fallback,
+                  Self.shouldFallbackOnError(error) else {
+                throw error
+            }
+            let result = try await fallback.data(for: request)
+            rememberHostNeedsProxy(url)
+            return result
+        }
+    }
+
+    private func fetchBytes(
+        session: URLSession,
+        request: URLRequest,
+        limit: Int,
+        delegate: URLSessionTaskDelegate?,
+        mapHTTPError: ((Int, Data) -> Error)?
+    ) async throws -> Data {
+        let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse, let final = http.url,
+              httpsURL(final.absoluteString) != nil else {
+            throw MediaLocationError.invalidURL
+        }
+        guard (200...299).contains(http.statusCode) else {
+            guard let mapHTTPError else { throw MediaLocationError.http(http.statusCode) }
+            var prefix = Data()
+            for try await byte in bytes {
+                prefix.append(byte)
+                if prefix.count == 4096 { break }
+            }
+            throw mapHTTPError(http.statusCode, prefix)
+        }
+        guard http.expectedContentLength <= Int64(limit) else { throw MediaLocationError.invalidCatalog }
+        var body = Data()
+        for try await byte in bytes {
+            guard body.count < limit else { throw MediaLocationError.invalidCatalog }
+            body.append(byte)
+        }
+        return body
+    }
+}
+
+/// Manages encrypted DNS (`NWParameters.PrivacyContext` + DoH JSON resolution),
+/// split direct/Xray routing (`Kodik` direct vs `TMDB`/torrents/blocked via local Xray proxy),
+/// per-source working host memory, HTTP header rules, and live connectivity diagnostics.
+@MainActor
+final class NetworkManager: ObservableObject {
+    static let shared = NetworkManager()
+    nonisolated static var sourceSession: URLSession { RoutedNetworkCore.directSession }
 
     @Published var settings: NetworkSettings {
         didSet {
@@ -187,6 +440,7 @@ final class NetworkManager: ObservableObject {
     func resetRouteMemory() {
         settings.sourcePreferredHosts.removeAll()
         settings.cachedDoHProvider = nil
+        RoutedNetworkCore.shared.resetLearnedProxyHosts()
         Task { await OnlineSessionCache.shared.clearRouteFailures() }
         DebugDiagnosticsStore.log("Сеть", "Кэш рабочих маршрутов и DoH сброшен.")
     }
@@ -223,13 +477,12 @@ final class NetworkManager: ObservableObject {
         return []
     }
 
-    /// Probes all core media sources + DoH endpoints and records concrete diagnostics.
+    /// Probes all core media sources + DoH endpoints using active split routing and records diagnostics.
     func runDiagnostics(session: URLSession) async {
         guard !isProbing else { return }
         isProbing = true
         defer { isProbing = false }
 
-        // Probe reachable DoH server for Automatic mode
         let dohCandidates: [(NetworkDNSMode, String)] = [
             (.googleDoH, "https://dns.google/resolve?name=shikimori.io&type=A"),
             (.adGuardDoH, "https://dns.adguard-dns.com/resolve?name=shikimori.io&type=A"),
@@ -251,17 +504,17 @@ final class NetworkManager: ObservableObject {
         }
 
         let targets: [(name: String, host: String, url: String, note: String)] = [
+            ("TMDB API", "api.themoviedb.org", "https://api.themoviedb.org/3/configuration", "Каталог TMDB"),
+            ("TMDB Постеры", "image.tmdb.org", "https://image.tmdb.org/t/p/w342/1E5baAaEse26fej7uHcjOgEE2t2.jpg", "Постеры и фоны"),
+            ("Kodik", "kodikplayer.com", "https://kodikplayer.com/", "Всегда напрямую (РФ IP)"),
             ("CDN VideoHub", "plapi.cdnvideohub.com", "https://plapi.cdnvideohub.com/api/v1/player/sv/playlist?pub=12&aggr=imdb&id=tt0120689", "Прямой CDN РФ"),
-            ("Kodik", "kodikplayer.com", "https://kodikplayer.com/", "Без VPN (СНГ IP)"),
+            ("Torrentio (Stremio)", "torrentio.strem.fun", "https://torrentio.strem.fun/manifest.json", "Торренты"),
+            ("Comet (Stremio)", "comet.feels.legal", "https://comet.feels.legal/manifest.json", "Торрент-агрегатор"),
+            ("JacRed (Торренты)", "jr.maxvol.pro", "https://jr.maxvol.pro/api/v1.0/torrents?search=Frieren", "Встроенные торренты"),
+            ("AniLibria API", "anilibria.top", "https://anilibria.top/api/v1/anime/releases/latest?limit=1", "Аниме API"),
+            ("Anixart", "api-s.anixsekai.com", "https://api-s.anixsekai.com/config/urls", "Поиск Kodik"),
             ("HDRezka (hdrzk.org)", "hdrzk.org", "https://hdrzk.org/", "Основное зеркало"),
-            ("HDRezka (rezka.ag)", "rezka.ag", "https://rezka.ag/", "Резервное зеркало"),
-            ("AniLibria API", "anilibria.top", "https://anilibria.top/api/v1/anime/releases/latest?limit=1", "За Cloudflare"),
-            ("AniLibria CDN", "cache1.libria.fun", "https://cache1.libria.fun/", "Прямой узел стримов"),
-            ("Anixart", "api-s.anixsekai.com", "https://api-s.anixsekai.com/config/urls", "Основной API"),
-            ("JacRed (Торренты)", "jr.maxvol.pro", "https://jr.maxvol.pro/api/v1.0/torrents?search=Frieren", "Доступен без VPN"),
-            ("Torrentio (Stremio)", "torrentio.strem.fun", "https://torrentio.strem.fun/manifest.json", "За Cloudflare"),
-            ("Shikimori", "shikimori.io", "https://shikimori.io/", "Каталог аниме"),
-            ("TMDB", "api.themoviedb.org", "https://api.themoviedb.org/3/configuration", "Метаданные и постеры")
+            ("Shikimori", "shikimori.io", "https://shikimori.io/", "Каталог аниме")
         ]
 
         var results: [SourceDiagnosticProbe] = []
@@ -272,32 +525,32 @@ final class NetworkManager: ObservableObject {
                     guard let url = URL(string: t.url) else {
                         return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: .other("Bad URL"), latencyMs: 0, note: t.note))
                     }
+                    let routeLabel = RoutedNetworkCore.shared.routePlan(for: url, sourceHint: t.name).primaryLabel
                     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+                    req.httpShouldHandleCookies = false
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                     if t.host == "hdrzk.org" {
                         req.setValue("1", forHTTPHeaderField: "X-Hdrezka-Android-App")
-                        req.setValue("2.2.2", forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
+                        req.setValue("2.2.5", forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
                     }
                     do {
-                        let (_, resp) = try await session.data(for: req)
+                        let (_, resp) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: t.name)
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
                         if let http = resp as? HTTPURLResponse {
                             let status: NetworkFailureKind = (200...399).contains(http.statusCode) || http.statusCode == 401 || http.statusCode == 404
                                 ? .ok : (http.statusCode == 403 ? .antiBotOrGeo : .httpError(http.statusCode))
-                            return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: status, latencyMs: ms, note: "HTTP \(http.statusCode) · \(t.note)"))
+                            return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: status, latencyMs: ms, note: "\(routeLabel) · HTTP \(http.statusCode) · \(t.note)"))
                         }
-                        return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: .ok, latencyMs: ms, note: t.note))
+                        return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: .ok, latencyMs: ms, note: "\(routeLabel) · \(t.note)"))
                     } catch {
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
                         var kind = NetworkFailureKind.classify(error)
                         if kind == .dnsBlocked || kind == .other(error.localizedDescription) {
                             let ips = await self.resolveHostViaDoH(t.host)
-                            if ips.isEmpty {
-                                kind = .dnsBlocked
-                            }
+                            if ips.isEmpty { kind = .dnsBlocked }
                         }
-                        DebugDiagnosticsStore.log("Сеть", "probe=\(t.name) domain=\(t.host) error=\(kind.shortLabel) (\(ms)ms)")
-                        return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: kind, latencyMs: ms, note: t.note))
+                        DebugDiagnosticsStore.log("Сеть", "probe=\(t.name) route=\(routeLabel) domain=\(t.host) error=\(kind.shortLabel) (\(ms)ms)")
+                        return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: kind, latencyMs: ms, note: "\(routeLabel) · \(t.note)"))
                     }
                 }
             }
@@ -366,6 +619,7 @@ struct NetworkSettingsView: View {
 
     var body: some View {
         Form {
+            XrayProxySettingsSection(session: session)
             modeSection
             optionsSection
             diagnosticsSection
@@ -380,7 +634,7 @@ struct NetworkSettingsView: View {
 
     private var modeSection: some View {
         Section {
-            Picker("DNS / Маршрутизация", selection: $network.settings.dnsMode) {
+            Picker("DNS", selection: $network.settings.dnsMode) {
                 ForEach(NetworkDNSMode.allCases) { mode in
                     Text(mode.title).tag(mode)
                 }
@@ -389,14 +643,14 @@ struct NetworkSettingsView: View {
         } header: {
             Text("Зашифрованный DNS (DoH)")
         } footer: {
-            Text("В автоматическом режиме используется встроенный DoH через iOS Network PrivacyContext. Зашифрованный DNS обходит подмену DNS (например, 127.0.0.1), но не изменяет внешний IP при блокировке по IP/TLS.")
+            Text("DoH защищает прямые запросы от DNS-подмены. Для обхода IP/TLS-блокировок без системного VPN используйте встроенный Xray выше.")
         }
     }
 
     private var optionsSection: some View {
         Section {
             Toggle("Предпочитать IPv4", isOn: $network.settings.preferIPv4)
-            Button("Сбросить кэш рабочих доменов", role: .destructive) {
+            Button("Сбросить кэш маршрутов", role: .destructive) {
                 network.resetRouteMemory()
             }
         }
@@ -440,7 +694,124 @@ struct NetworkSettingsView: View {
                 .padding(.vertical, 2)
             }
         } header: {
-            Text("Диагностика без/с VPN")
+            Text("Диагностика (Прямой + Xray)")
         }
+    }
+}
+
+private struct XrayProxySettingsSection: View {
+    @ObservedObject private var xray = XrayCoreService.shared
+    let session: URLSession
+    @State private var inputText = ""
+
+    var body: some View {
+        Section {
+            Toggle("Включить встроенный Xray", isOn: $xray.enabled)
+
+            HStack {
+                Text("Статус ядра")
+                Spacer()
+                if xray.isBusy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(statusSummary)
+                        .font(.caption)
+                        .foregroundStyle(xray.isRunning ? .green : .secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Picker("Маршрутизация", selection: $xray.routingMode) {
+                ForEach(XrayRoutingMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+
+            if let err = xray.lastError, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        } header: {
+            Text(xray.xrayVersionText.isEmpty ? "Xray-ядро (Split Routing)" : "Xray-ядро v\(xray.xrayVersionText)")
+        } footer: {
+            Text("Отключите системный VPN: Kodik пойдёт напрямую с домашнего IP, а TMDB, постеры, Torrentio, Comet и заблокированные API — через Xray (VLESS, VMess, Trojan, SS, XHTTP/SplitHTTP, TCP, WS, gRPC, REALITY).")
+        }
+
+        Section("Подписка и серверы Xray") {
+            TextField("https://подписка или vless:// / vmess:// / trojan://", text: $inputText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+
+            HStack {
+                Button("Загрузить / Применить") {
+                    let submitted = inputText
+                    Task {
+                        await xray.importInput(submitted, session: session)
+                        if xray.lastError == nil { inputText = "" }
+                    }
+                }
+                .disabled(xray.isBusy || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if !xray.subscriptionURL.isEmpty {
+                    Spacer()
+                    Button("Обновить подписку") {
+                        Task { await xray.refreshSubscription(session: session) }
+                    }
+                    .disabled(xray.isBusy)
+                }
+            }
+
+            if !xray.nodes.isEmpty {
+                ForEach(xray.nodes) { node in
+                    Button {
+                        xray.selectedNodeID = node.id
+                        if !xray.enabled { xray.enabled = true }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(node.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text(node.specSummary.isEmpty ? node.host : node.specSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let ms = node.latencyMs {
+                                Text("\(ms) мс")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if node.id == xray.selectedNode?.id {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.blue)
+                            }
+                        }
+                    }
+                }
+
+                HStack {
+                    Button("Пинг серверов") {
+                        Task { await xray.pingAllNodes() }
+                    }
+                    .disabled(xray.isBusy)
+                    Spacer()
+                    Button("Очистить конфиги", role: .destructive) {
+                        xray.clearAllConfigurations()
+                    }
+                    .disabled(xray.isBusy)
+                }
+            }
+        }
+    }
+
+    private var statusSummary: String {
+        if xray.isRunning, let port = xray.activeHTTPPort {
+            let name = xray.selectedNode?.name ?? "Xray"
+            return "Активен · 127.0.0.1:\(port) · \(name)"
+        }
+        return xray.enabled ? "Ожидание запуска…" : "Выключен"
     }
 }

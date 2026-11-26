@@ -334,19 +334,10 @@ struct MediaDetailScreen: View {
         // Keep artwork below playback choices, as in the donor detail card.
         if let backdrop = item.backdrop.flatMap(httpsURL),
            backdrop != (metadata?.poster ?? item.poster).flatMap(httpsURL) {
-            AsyncImage(url: backdrop) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fit).frame(maxWidth: .infinity)
-                        .clipShape(.rect(cornerRadius: 12))
-                case .failure:
-                    Image(systemName: "photo").foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 90)
-                default:
-                    Color.clear.frame(height: 90)
-                }
-            }
-            .accessibilityHidden(true)
+            RoutedRemoteImage(url: backdrop, contentMode: .fit, placeholderSymbol: "photo")
+                .frame(maxWidth: .infinity, minHeight: 90)
+                .clipShape(.rect(cornerRadius: 12))
+                .accessibilityHidden(true)
         }
     }
 

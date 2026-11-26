@@ -659,7 +659,12 @@ final class DownloadManager: NSObject, ObservableObject {
             try Task.checkCancellation()
             let req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 20)
             do {
-                let (data, response) = try await hlsSession.data(for: req)
+                let (data, response): (Data, URLResponse)
+                if hlsSession === NetworkManager.sourceSession {
+                    (data, response) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: sourceHint)
+                } else {
+                    (data, response) = try await hlsSession.data(for: req)
+                }
                 guard let http = response as? HTTPURLResponse, let final = http.url,
                       httpsURL(final.absoluteString) != nil else { throw URLError(.badServerResponse) }
                 if !(200...299).contains(http.statusCode) {

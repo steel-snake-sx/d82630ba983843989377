@@ -480,6 +480,82 @@ struct LiteMyLibraryScreen<Detail: View>: View {
     }
 }
 
+private final class RoutedImageCache: @unchecked Sendable {
+    static let shared = RoutedImageCache()
+    private let cache: NSCache<NSURL, UIImage> = {
+        let c = NSCache<NSURL, UIImage>()
+        c.countLimit = 350
+        c.totalCostLimit = 64 * 1024 * 1024
+        return c
+    }()
+
+    func image(for url: URL) -> UIImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func store(_ image: UIImage, for url: URL, byteCount: Int) {
+        cache.setObject(image, forKey: url as NSURL, cost: byteCount)
+    }
+}
+
+/// Poster/backdrop image loader that respects `RoutedNetworkCore` split routing (Direct / Xray / DoH)
+/// instead of `SwiftUI.AsyncImage` (`URLSession.shared`).
+struct RoutedRemoteImage: View {
+    let url: URL
+    var contentMode: ContentMode = .fill
+    var placeholderSymbol: String = "film"
+
+    @ObservedObject private var xray = XrayCoreService.shared
+    @State private var loadedImage: UIImage?
+    @State private var failed = false
+
+    private struct LoadKey: Equatable {
+        let url: URL
+        let xrayPort: UInt16?
+    }
+
+    var body: some View {
+        Group {
+            if let img = loadedImage ?? RoutedImageCache.shared.image(for: url) {
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                Image(systemName: failed ? "photo" : placeholderSymbol)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: LoadKey(url: url, xrayPort: xray.activeHTTPPort)) {
+            if let cached = RoutedImageCache.shared.image(for: url) {
+                loadedImage = cached
+                failed = false
+                return
+            }
+            failed = false
+            var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+            req.httpShouldHandleCookies = false
+            req.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            do {
+                let (data, resp) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: "Постер")
+                guard !Task.isCancelled,
+                      let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let uiImage = UIImage(data: data) else {
+                    failed = true
+                    return
+                }
+                RoutedImageCache.shared.store(uiImage, for: url, byteCount: data.count)
+                loadedImage = uiImage
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
+        }
+    }
+}
+
 struct LitePoster: View {
     let address: String?
     let artwork: PersonalArtwork?
@@ -540,13 +616,7 @@ private struct CatalogArtwork: View {
                 placeholder("film")
             }
         } else if let url = address.flatMap(httpsURL) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image): image.resizable().scaledToFill()
-                case .failure: placeholder("photo")
-                default: placeholder("film")
-                }
-            }
+            RoutedRemoteImage(url: url, contentMode: .fill, placeholderSymbol: "film")
         } else {
             placeholder("film")
         }

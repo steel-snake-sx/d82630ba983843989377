@@ -27,6 +27,7 @@ private struct LibraryScreen: View {
     @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
 
+    @StateObject private var xray = XrayCoreService.shared
     @State private var selectedTab = 0
     @State private var catalogFilterQuery = ""
     @State private var searchQuery = ""
@@ -171,6 +172,14 @@ private struct LibraryScreen: View {
         }
         .preferredColorScheme(appearance.scheme)
         .onAppear(perform: migratePrivateCatalogSettings)
+        .task { await xray.autoStartIfNeeded() }
+        .onChange(of: xray.activeHTTPPort) { _, port in
+            guard port != nil else { return }
+            homeReload = UUID()
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchReload = UUID()
+            }
+        }
         .task(id: homeRefreshID) { await loadHomeCatalog() }
         .task(id: searchRefreshID) { await loadSearchCatalog() }
         #if NATIVE_TORRENT
@@ -259,7 +268,7 @@ private struct LibraryScreen: View {
                     NetworkSettingsView(session: Self.session)
                 } label: {
                     settingsRow(icon: "network", color: .green,
-                                title: "Сеть", subtitle: "DoH, IPv4, диагностика источников")
+                                title: "Сеть", subtitle: "Xray-подписка, Split Routing, DoH, диагностика")
                 }
             }
 
@@ -961,9 +970,10 @@ private struct LibraryScreen: View {
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
+                    let playbackSession = RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: sourceHint)
                     streamLaunchTask = Task { @MainActor in
                         do {
-                            let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint, session: Self.session)
+                            let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint, session: playbackSession)
                             guard !Task.isCancelled else { proxy.stop(); return }
                             launch(proxy.localMasterURL, stop: { proxy.stop() })
                         } catch {
