@@ -513,9 +513,17 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func verifyLegacyPlayback(_ item: DownloadItem, at url: URL, expected: Double?) async throws {
+        let expected = expected ?? expectedOfflineDuration(for: item)
         if let verified = item.verifiedDuration,
-           OfflineMediaIntegrity.durationMatches(verified, expected: expected) { return }
-        let duration = try await verifyMedia(url, expected ?? item.expectedDuration)
+           OfflineMediaIntegrity.durationMatches(verified, expected: expected) {
+            if url.pathExtension.lowercased() == "m3u8" {
+                _ = try await Task.detached(priority: .utility) {
+                    try OfflineMediaIntegrity.hlsDuration(String(contentsOf: url, encoding: .utf8), baseURL: url)
+                }.value
+            }
+            return
+        }
+        let duration = try await verifyMedia(url, expected)
         try Task.checkCancellation()
         guard let index = items.firstIndex(where: { $0.id == item.id && $0.localPlaybackURL == url }) else {
             throw CancellationError()
@@ -1207,15 +1215,33 @@ final class DownloadManager: NSObject, ObservableObject {
         if let duration = item.expectedDuration { return duration }
         guard let raw = item.referencePlaylist, let playlist = mediaURL(raw),
               playlist.pathExtension.lowercased() == "m3u8",
-              let (contents, location) = try? await fetchTextWithFallback(url: playlist, item: item, stage: "длительность") else { return nil }
+              let (contents, location) = try? await fetchTextWithFallback(url: playlist, item: item, stage: "длительность") else {
+            return verifiedPeerDuration(for: item)
+        }
         if !contents.contains("#EXT-X-STREAM-INF:") {
-            return try? OfflineMediaIntegrity.advertisedHLSDuration(contents, baseURL: location)
+            return (try? OfflineMediaIntegrity.advertisedHLSDuration(contents, baseURL: location)) ?? verifiedPeerDuration(for: item)
         }
         let variants = HLSOfflinePlaylist.parseMasterVariants(contents, baseURL: location)
-        guard let exact = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality),
-              let (media, mediaURL) = try? await fetchTextWithFallback(url: exact.url, item: item, stage: "длительность качества")
-        else { return nil }
-        return try? OfflineMediaIntegrity.advertisedHLSDuration(media, baseURL: mediaURL)
+        let exact = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality)
+        // An unnamed rendition in the same master can establish duration.
+        // It is never substituted for the selected download.
+        guard let reference = exact ?? variants.first,
+              let (media, mediaURL) = try? await fetchTextWithFallback(url: reference.url, item: item, stage: "длительность качества")
+        else { return verifiedPeerDuration(for: item) }
+        return (try? OfflineMediaIntegrity.advertisedHLSDuration(media, baseURL: mediaURL)) ?? verifiedPeerDuration(for: item)
+    }
+
+    func expectedOfflineDuration(for item: DownloadItem) -> Double? {
+        item.expectedDuration ?? verifiedPeerDuration(for: item)
+    }
+
+    private func verifiedPeerDuration(for item: DownloadItem) -> Double? {
+        items.first(where: { peer in
+            peer.id != item.id && peer.mediaID == item.mediaID && peer.displaySeason == item.displaySeason
+                && peer.episode == item.episode && peer.sourceName == item.sourceName && peer.voice == item.voice
+                && peer.verifiedDuration != nil && peer.localPlaybackURL != nil
+                && (peer.historyEpisodeID == nil || item.historyEpisodeID == nil || peer.historyEpisodeID == item.historyEpisodeID)
+        })?.verifiedDuration
     }
 
     private func finishDirect(_ item: DownloadItem, response: URLResponse?, file: URL) throws {

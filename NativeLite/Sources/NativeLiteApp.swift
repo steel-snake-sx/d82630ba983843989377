@@ -1203,11 +1203,12 @@ private struct LibraryScreen: View {
         }
         streamLaunchTask?.cancel()
         let previous = UXOfflineHistory.record(for: download, in: history)
-        if download.verifiedDuration == nil || !OfflineMediaIntegrity.durationMatches(download.verifiedDuration ?? 0,
-                                                                                        expected: previous?.duration) {
+        let expected = previous?.duration ?? DownloadManager.shared.expectedOfflineDuration(for: download)
+        if fileURL.pathExtension.lowercased() == "m3u8" ||
+            !OfflineMediaIntegrity.durationMatches(download.verifiedDuration ?? 0, expected: expected) {
             streamLaunchTask = Task {
                 do {
-                    try await DownloadManager.shared.verifyLegacyPlayback(download, at: fileURL, expected: previous?.duration)
+                    try await DownloadManager.shared.verifyLegacyPlayback(download, at: fileURL, expected: expected)
                     guard !Task.isCancelled else { return }
                     launchOfflineDownload(download, at: fileURL, speed: speed)
                 } catch {
