@@ -68,6 +68,17 @@ enum TitleMatching {
         return selectedSeason
     }
 
+    /// Build 76 saved the local season number for standalone anime releases.
+    /// Preserve the saved episode key and only correct labels we can identify.
+    static func legacyDisplayedSeason(for item: LibraryItem, episodeID: String?, stored: Int?) -> Int? {
+        guard stored == 1, let episodeID,
+              episodeID.hasPrefix("anilibria:") || (episodeID.hasPrefix("catalog:1:") &&
+                  (item.id.hasPrefix("mal:anime:") || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:"))) else {
+            return stored
+        }
+        return effectiveSeason(for: item, selectedSeason: stored)
+    }
+
     static func similarityScore(candidate: String, queries: [String]) -> Double {
         let cTokens = Set(tokens(in: candidate))
         guard !cTokens.isEmpty else { return 0 }
@@ -245,17 +256,6 @@ struct OnlineResolver {
         var links: [MediaLink] = []
         var warning: String? = nil
         let phase: Phase
-    }
-
-    /// Build 76 saved the local season number for standalone anime releases.
-    /// Preserve the saved episode key and only correct labels we can identify.
-    static func legacyDisplayedSeason(for item: LibraryItem, episodeID: String?, stored: Int?) -> Int? {
-        guard stored == 1, let episodeID,
-              episodeID.hasPrefix("anilibria:") || (episodeID.hasPrefix("catalog:1:") &&
-                  (item.id.hasPrefix("mal:anime:") || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:"))) else {
-            return stored
-        }
-        return effectiveSeason(for: item, selectedSeason: stored)
     }
 
     /// Streams providers independently, including incremental voice results
