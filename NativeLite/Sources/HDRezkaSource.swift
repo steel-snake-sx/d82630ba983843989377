@@ -772,9 +772,8 @@ struct HDRezkaSource {
                 return (attribute("title", in: attrs) ?? attribute("alt", in: attrs))
                     .map(MetadataTextCleaner.cleanQualityLabel).flatMap(CatalogIdentity.nonblank)
             }
-            guard var name = [attrTitle, bodyText, languages.first]
-                .compactMap { $0 }
-                .first(where: { !$0.isEmpty }) else { continue }
+            let names = [attrTitle, bodyText, languages.first].compactMap { $0 }
+            guard var name = names.first(where: { !$0.isEmpty }) else { continue }
             for language in languages where !name.localizedCaseInsensitiveContains(language) {
                 name += " (\(language))"
             }
