@@ -163,7 +163,8 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             let status = StartupStatus(phase: waitingForMetadata ? .metadata : .discovery, seconds: deadline.remaining(),
                                        connected: snapshot.connected, known: snapshot.known)
             if status != last { last = status; await onProgress(status) }
-            try await Task.sleep(until: min(deadline.deadline, .now.advanced(by: .milliseconds(250))), clock: .continuous)
+            let nextPoll = ContinuousClock.now.advanced(by: .milliseconds(250))
+            try await Task.sleep(until: min(deadline.deadline, nextPoll), clock: .continuous)
         }
         if let metadataKey { TorrentAvailability.record(metadataKey, transferred: false) }
         startupTrace.mark(waitingForMetadata ? .routeFailed : .peerWaitExpired)
@@ -303,7 +304,8 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                     return
                 }
             case .pending:
-                try await Task.sleep(until: min(wait.deadline, .now.advanced(by: .milliseconds(100))), clock: .continuous)
+                let nextPoll = ContinuousClock.now.advanced(by: .milliseconds(100))
+                try await Task.sleep(until: min(wait.deadline, nextPoll), clock: .continuous)
             case .failed(-3): throw CancellationError()
             case .failed, .eof: throw Failure.noData
             }
