@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// Built only when both the C bridge and the platform's libtorrent slice are
 /// supplied. The delegate never serves bytes from an unverified partial file.
-final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, TorrentChunkSource, @unchecked Sendable {
     struct File: Identifiable, Sendable {
         let id: Int32
         let name: String
@@ -244,14 +244,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
         }
     }
 
-    enum ReadChunkResult: Sendable {
-        case data(Data)
-        case pending
-        case eof
-        case failed(Int32)
-    }
-
-    func readChunk(offset: Int64, length: Int32, transfer: UUID) async -> ReadChunkResult {
+    func readChunk(offset: Int64, length: Int32, transfer: UUID) async -> TorrentChunk {
         await withCheckedContinuation { continuation in
             queue.async {
                 guard let handle = self.activeHandle, let file = self.file else {

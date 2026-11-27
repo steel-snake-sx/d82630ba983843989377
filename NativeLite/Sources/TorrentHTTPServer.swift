@@ -1,12 +1,23 @@
-#if NATIVE_TORRENT
 import Foundation
 import Network
+
+enum TorrentChunk: Sendable {
+    case data(Data)
+    case pending
+    case eof
+    case failed(Int32)
+}
+
+protocol TorrentChunkSource: Sendable {
+    func readChunk(offset: Int64, length: Int32, transfer: UUID) async -> TorrentChunk
+    func endRead(_ transfer: UUID)
+}
 
 /// In-process loopback HTTP/1.1 byte-range server (`127.0.0.1:<port>`) backed directly
 /// by `TorrentResourceLoader` (`libtorrent`). Enables both FFmpeg/KSPlayer (MKV, AVI, WebM,
 /// MPEG-TS, MP4) and AVPlayer to stream and seek on-device without any external server.
 final class TorrentHTTPServer: @unchecked Sendable {
-    private let loader: TorrentResourceLoader
+    private let loader: any TorrentChunkSource
     private let fileSize: Int64
     private let fileExtension: String
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent.http", qos: .userInitiated)
@@ -17,7 +28,7 @@ final class TorrentHTTPServer: @unchecked Sendable {
     private var transfers: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stopped = false
 
-    init(loader: TorrentResourceLoader, fileSize: Int64, fileExtension: String) {
+    init(loader: any TorrentChunkSource, fileSize: Int64, fileExtension: String) {
         self.loader = loader
         self.fileSize = fileSize
         self.fileExtension = fileExtension
@@ -213,7 +224,7 @@ final class TorrentHTTPServer: @unchecked Sendable {
     }
 
     private static func streamBytes(from start: Int64, through end: Int64, on connection: NWConnection,
-                                    loader: TorrentResourceLoader) async {
+                                    loader: any TorrentChunkSource) async {
         let transfer = UUID()
         defer { loader.endRead(transfer) }
         var cursor = start
@@ -308,4 +319,3 @@ final class TorrentHTTPServer: @unchecked Sendable {
         }
     }
 }
-#endif
