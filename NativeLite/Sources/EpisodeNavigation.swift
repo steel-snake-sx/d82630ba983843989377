@@ -2,7 +2,7 @@ import Foundation
 
 /// An episode ID is only meaningful within its provider's lineup, not at a
 /// matching season/episode number in another provider or release.
-struct EpisodeNavigation {
+struct EpisodeNavigation: Sendable {
     enum Track: Codable, Hashable, Sendable {
         case stremio
         case aniLibria(release: Int)
@@ -23,8 +23,8 @@ struct EpisodeNavigation {
         }
     }
 
-    struct Episode: Identifiable {
-        struct ID: Hashable {
+    struct Episode: Identifiable, Sendable {
+        struct ID: Hashable, Sendable {
             let track: Track
             let value: String
 
@@ -74,8 +74,8 @@ struct EpisodeNavigation {
         }
     }
 
-    struct Season: Identifiable {
-        struct ID: Hashable {
+    struct Season: Identifiable, Sendable {
+        struct ID: Hashable, Sendable {
             let track: Track
             let key: String?
             var number: Int? { key.flatMap { Int($0) } }

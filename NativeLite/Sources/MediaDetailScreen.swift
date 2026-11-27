@@ -264,7 +264,7 @@ struct MediaDetailScreen: View {
             if offlineDownloads != completed { offlineDownloads = completed }
         }
         .onChange(of: automaticCandidate, initial: true) { _, candidate in
-            if chosenVariant == nil, let candidate { chosenVariant = candidate }
+            if !choseManually, chosenVariant == nil, let candidate { chosenVariant = candidate }
         }
         .task(id: presentation) {
             let prepared = await DetailSourcePresentation.prepare(presentation.variants, pending: presentation.pending,
@@ -361,6 +361,7 @@ struct MediaDetailScreen: View {
                     .accessibilityIdentifier("ux-detail-episodes")
                 }
             }
+            .sensoryFeedback(.selection, trigger: selection.episode)
         } else if requiresEpisode && !detailsLoaded {
             UXSkeleton(label: "Загрузка эпизодов") {
                 VStack(alignment: .leading, spacing: 8) {
@@ -915,8 +916,10 @@ struct MediaDetailScreen: View {
                                  initial: initial,
                                  best: { bestVariant(in: $0) },
                                  onPlay: { variant in
+                                     let episode = selectedEpisode
+                                     chosenVariant = variant
                                      choseManually = true
-                                     closeSheet { playSelected(variant, for: selectedEpisode, among: allVariants) }
+                                     closeSheet { playSelected(variant, for: episode, among: allVariants) }
                                  },
                                  playTitle: { $0.link.opensExternally == true ? "Открыть ссылку" : "Смотреть · \($0.qualityLabel)" },
                                  playSymbol: { $0.link.opensExternally == true ? "arrow.up.right" : "play.fill" },
@@ -1238,9 +1241,9 @@ struct MediaDetailScreen: View {
                                         season: "1", number: String(ep), title: nil))
             }
         }
+        let lineup = await Self.prepareLineup(episodes, item: item)
         guard !Task.isCancelled else { return }
         resolvedIMDbID = imdbCandidate
-        let lineup = EpisodeNavigation(episodes, item: item)
         navigation = lineup
         let last = initialEpisode ?? watchRecords.first { $0.canResume && CatalogIdentity.matches($0.item, item) }?.episodeID
         let restored = lineup.initialSelection(historyID: last)
@@ -1249,6 +1252,10 @@ struct MediaDetailScreen: View {
         detailWarnings = warnings
         detailsLoaded = true
         startResolution(lookup)
+    }
+
+    nonisolated private static func prepareLineup(_ episodes: [Episode], item: LibraryItem) async -> EpisodeNavigation {
+        EpisodeNavigation(episodes, item: item)
     }
 
     private static func extractTMDBID(from itemID: String) -> Int? {
