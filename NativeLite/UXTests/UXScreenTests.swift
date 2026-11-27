@@ -231,6 +231,13 @@ final class UXScreenTests: XCTestCase {
         XCTAssertTrue(rate.label.contains("25"))
         XCTAssertFalse(play.isHittable)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch.exists)
+        let clock = app.staticTexts["ux-player-clock"]
+        let opened = expectation(for: NSPredicate { _, _ in
+            guard clock.exists, let position = clock.label.split(separator: " ").first else { return false }
+            let seconds = position.split(separator: ":").compactMap { Int($0) }.reduce(0) { $0 * 60 + $1 }
+            return (2...35).contains(seconds)
+        }, evaluatedWith: nil)
+        wait(for: [opened], timeout: 22)
         capture("25-player-auto-next")
     }
 
