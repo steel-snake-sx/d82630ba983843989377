@@ -234,7 +234,7 @@ struct DetailSourcePresentation: Equatable, Sendable {
             .map { Row(group: $0, subtitle: "Поиск…", badge: nil, busy: true, available: false) }
         hasVisibleGroups = !groups.isEmpty
         hasFilteredGroups = !filtered.isEmpty
-        torrentCount = variants.count - online.count
+        torrentCount = variants.lazy.filter(\.isTorrent).count
         waitingForTorrents = pending.contains(Self.torrentGroup)
     }
 }

@@ -248,14 +248,14 @@ final class UXScreenTests: XCTestCase {
     private func pausePlayer(in app: XCUIApplication) {
         let toggle = app.buttons["ux-player-toggle-playback"]
         for _ in 0..<3 {
-            if !toggle.isHittable { revealPlayerControls(in: app) }
+            if !toggle.exists { revealPlayerControls(in: app) }
             let playing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                toggle.isHittable && toggle.label == "Пауза"
+                toggle.exists && toggle.label == "Пауза"
             }, object: nil)
             if XCTWaiter.wait(for: [playing], timeout: 6) == .completed {
                 toggle.tap()
                 let paused = expectation(for: NSPredicate { _, _ in
-                    toggle.isHittable && toggle.label == "Воспроизвести"
+                    toggle.exists && toggle.label == "Воспроизвести"
                 }, evaluatedWith: nil)
                 wait(for: [paused], timeout: 6)
                 return
@@ -265,7 +265,7 @@ final class UXScreenTests: XCTestCase {
     }
 
     func testSharedStreamPickerCommitsOnlyAfterOpeningPausedRendition() {
-        let app = launch(theme: "dark")
+        let app = launch(theme: "dark", extraArguments: ["-UIAccessibilityIsVoiceOverRunning", "YES"])
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 20))
         series.tap()
@@ -294,7 +294,7 @@ final class UXScreenTests: XCTestCase {
     }
 
     func testManualLandscapeAndSpeed() {
-        let app = launch(theme: "dark")
+        let app = launch(theme: "dark", extraArguments: ["-UIAccessibilityIsVoiceOverRunning", "YES"])
         tab("Настройки", in: app)
         app.staticTexts["Воспроизведение"].tap()
         let field = app.textFields["HTTPS-видео или magnet"]

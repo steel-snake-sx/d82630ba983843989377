@@ -211,6 +211,10 @@ private final class SubtitleFixtureProtocol: URLProtocol {
     static let srt = "1\n00:00:00,000 --> 00:00:01,000\nSRT\n"
     static let vtt = "WEBVTT\n\n00:00.000 --> 00:01.000\nVTT\n"
     static let ass = "[Script Info]\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:01.00,ASS\n"
+    private static let oversizedSubtitle: Data = {
+        let cue = Data((SubtitleFixtureProtocol.srt + "\n").utf8)
+        return cue + Data(repeating: 0x78, count: OfflineSubtitles.maximumTrackBytes + 1 - cue.count)
+    }()
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "subtitles.example" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -220,23 +224,16 @@ private final class SubtitleFixtureProtocol: URLProtocol {
         let data: Data
         let status: Int
         let contentLength: Int?
-        let finishes: Bool
         switch url.path {
-        case "/unbounded":
-            data = Data(repeating: 0x78, count: OfflineSubtitles.maximumTrackBytes + 1)
+        case "/unbounded", "/large":
+            // End the mock response so AsyncBytes can deliver the final over-limit byte.
+            data = Self.oversizedSubtitle
             status = 200
-            contentLength = nil
-            finishes = false
-        case "/large":
-            data = Data()
-            status = 200
-            contentLength = OfflineSubtitles.maximumTrackBytes + 1
-            finishes = false
+            contentLength = url.path == "/large" ? data.count : nil
         case "/slow":
             data = Data()
             status = 200
             contentLength = nil
-            finishes = false
         default:
             switch url.path {
             case "/track.srt", "/failed": data = Data(Self.srt.utf8)
@@ -249,13 +246,12 @@ private final class SubtitleFixtureProtocol: URLProtocol {
             }
             status = url.path == "/failed" ? 404 : 200
             contentLength = data.count
-            finishes = true
         }
         let headers = contentLength.map { ["Content-Length": "\($0)"] } ?? [:]
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
-        if finishes { client?.urlProtocolDidFinishLoading(self) }
+        if url.path != "/slow" { client?.urlProtocolDidFinishLoading(self) }
     }
 
     override func stopLoading() {}
