@@ -149,6 +149,9 @@ struct YouTubePlayerView: View {
                 if playing { scheduleHide() }
                 else if !screenLocked { showControls() }
             }
+            .onChange(of: playback.isBuffering) { _, buffering in
+                if buffering { hideTask?.cancel() } else { scheduleHide() }
+            }
             .onChange(of: voiceOver) { _, enabled in
                 if enabled { showControls() } else { scheduleHide() }
             }
@@ -666,11 +669,11 @@ struct YouTubePlayerView: View {
     private func scheduleHide() {
         hideTask?.cancel()
         guard controlsVisible, playback.isPlaying, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
-              !playback.isSwitching, nextCountdown == nil else { return }
+              !playback.isBuffering, !playback.isSwitching, nextCountdown == nil else { return }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
-                  playback.isPlaying, !playback.isSwitching, nextCountdown == nil else { return }
+                  playback.isPlaying, !playback.isBuffering, !playback.isSwitching, nextCountdown == nil else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = false }
         }
     }
@@ -757,7 +760,8 @@ struct YouTubePlayerView: View {
             let data = try await boundedHTTPSData(session: session, url: url, limit: 1024 * 1024)
             let timeline = try ExternalSubtitleTimeline(data: data)
             while !Task.isCancelled, playback.externalSubtitle == subtitle {
-                externalSubtitleText = timeline.text(at: playback.times.current)
+                let text = timeline.text(at: playback.times.current)
+                if externalSubtitleText != text { externalSubtitleText = text }
                 try await Task.sleep(for: .milliseconds(160))
             }
         } catch {}

@@ -36,7 +36,6 @@ private struct LibraryScreen: View {
     @AppStorage(UXAccent.key) private var accent = UXAccent.violet
     @AppStorage(UXSearchHistory.enabledKey) private var savesSearchHistory = true
     @AppStorage("ux-rotation-locked-v1") private var rotationLocked = true
-    @AppStorage("ux-speed-mode-v1") private var speedMode = "quick"
     @AppStorage("auto_next_episode") private var autoplay = true
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
@@ -674,12 +673,6 @@ private struct LibraryScreen: View {
             UXSettingsSection("Плеер") {
                 Toggle("Автовоспроизведение следующей серии", isOn: $autoplay).uxSettingInsets()
                 UXRule()
-                ViewThatFits(in: .horizontal) {
-                    speedSetting(horizontal: true)
-                    speedSetting(horizontal: false)
-                }
-                .uxSettingInsets()
-                UXRule()
                 UXRowLabel(title: "Перемотка двойным тапом", subtitle: "На 10 секунд назад или вперёд")
                 UXRule()
                 UXRowLabel(title: "Ориентация видео", subtitle: "По наклону при ручном развороте")
@@ -700,21 +693,6 @@ private struct LibraryScreen: View {
             }
         }
         .uxSubnavigation("Воспроизведение", back: "Настройки")
-    }
-
-    private func speedSetting(horizontal: Bool) -> some View {
-        let layout = horizontal ? AnyLayout(HStackLayout()) : AnyLayout(VStackLayout(alignment: .leading))
-        return layout {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Режим скорости").font(.subheadline.weight(.semibold))
-                Text("Шаг 0,25× или 0,05×").font(.caption).foregroundStyle(UXColor.muted)
-            }.fixedSize(horizontal: horizontal, vertical: true)
-            if horizontal { Spacer(minLength: 4) }
-            Picker("Режим скорости", selection: $speedMode) {
-                Text("Быстрый").tag("quick")
-                Text("Точный").tag("fine")
-            }.pickerStyle(.menu).labelsHidden()
-        }
     }
 
     private var catalogsSettingsView: some View {

@@ -134,8 +134,8 @@ struct DetailVariant: Hashable, Identifiable, Sendable {
     }
 }
 
-struct DetailSourcePresentation: Sendable {
-    struct Row: Identifiable, Sendable {
+struct DetailSourcePresentation: Equatable, Sendable {
+    struct Row: Equatable, Identifiable, Sendable {
         let group: DetailSourceGroup
         let subtitle: String
         let badge: String?

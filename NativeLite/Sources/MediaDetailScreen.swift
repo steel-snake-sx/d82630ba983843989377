@@ -270,7 +270,7 @@ struct MediaDetailScreen: View {
             let prepared = await DetailSourcePresentation.prepare(presentation.variants, pending: presentation.pending,
                                                                   settings: presentation.settings, unfiltered: presentation.unfiltered)
             guard !Task.isCancelled, presentation.request == lookup else { return }
-            sourcePresentation = prepared
+            if sourcePresentation != prepared { sourcePresentation = prepared }
         }
         .onChange(of: allVariants) { _, variants in
             if isPlaybackPresented || launchingPlayback { updateLiveAlternatives(variants) }
@@ -326,6 +326,7 @@ struct MediaDetailScreen: View {
     @ViewBuilder private var episodeSelector: some View {
         if let season = selectedSeason {
             let offline = offlineEpisodes(in: season)
+            let watched = watchedEpisodeIDs
             let nearby = season.nearby(selection.episode)
             let columns = dynamicType.isAccessibilitySize
                 ? [GridItem(.adaptive(minimum: 85), spacing: 7)]
@@ -340,7 +341,7 @@ struct MediaDetailScreen: View {
                     ForEach(nearby) { episode in
                         DetailEpisodeTile(text: episode.number ?? episode.title ?? "—", label: episode.label,
                                           selected: episode.id == selection.episode,
-                                          watched: isWatched(episode), offline: offline.contains(episode.id)) {
+                                          watched: watched.contains(episode.id.historyID), offline: offline.contains(episode.id)) {
                             selectEpisode(episode.id)
                         }
                     }
@@ -437,9 +438,10 @@ struct MediaDetailScreen: View {
                 seasonMenu
             }
             if let season = selectedSeason {
+                let watched = watchedEpisodeIDs
                 DetailEpisodeBrowser(episodes: season.episodes, currentID: selection.episode,
-                                     selectedIDs: Set([selection.episode].compactMap { $0 }),
-                                     watched: Set(season.episodes.filter(isWatched).map(\.id)),
+                                      selectedIDs: Set([selection.episode].compactMap { $0 }),
+                                      watched: Set(season.episodes.lazy.filter { watched.contains($0.id.historyID) }.map(\.id)),
                                      offline: offlineEpisodes(in: season)) { id in
                     selectEpisode(id)
                     activeSheet = nil
@@ -449,10 +451,8 @@ struct MediaDetailScreen: View {
         } footer: { EmptyView() }
     }
 
-    private func isWatched(_ episode: Episode) -> Bool {
-        watchRecords.contains {
-            $0.episodeID == episode.id.historyID && $0.fraction >= 0.95 && CatalogIdentity.matches($0.item, item)
-        }
+    private var watchedEpisodeIDs: Set<String> {
+        Set(watchRecords.lazy.filter { $0.fraction >= 0.95 && CatalogIdentity.matches($0.item, item) }.compactMap(\.episodeID))
     }
 
     private func offlineEpisodes(in season: Season) -> Set<Episode.ID> {
