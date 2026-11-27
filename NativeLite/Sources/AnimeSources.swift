@@ -104,7 +104,7 @@ struct ShikimoriCatalog {
             "query": """
                 query AnimeCatalog($search: String, $order: OrderEnum, $season: SeasonString) {
                     animes(search: $search, order: $order, season: $season, limit: 24, censored: true) {
-                        id malId name russian english japanese synonyms kind description episodes score
+                        id malId name russian english japanese synonyms kind description episodes score rating status
                         airedOn { year } poster { mainUrl }
                         genres { name russian kind }
                         videos { kind url }
@@ -134,6 +134,8 @@ struct ShikimoriCatalog {
             let description: String?
             let episodes: Int?
             let score: Double?
+            let rating: CatalogClassification.Field<String>?
+            let status: CatalogClassification.Field<String>?
             let airedOn: Date?
             let poster: Poster?
             let videos: [Video]?
@@ -152,6 +154,10 @@ struct ShikimoriCatalog {
             let trailer = row.videos?.lazy
                 .filter { ["pv", "trailer", "teaser"].contains($0.kind ?? "") }
                 .compactMap { $0.url.flatMap(httpsURL)?.absoluteString }.first
+            let classification = CatalogClassification(
+                ageRatings: [CatalogClassification.AgeRating.shikimori(row.rating?.value)].compactMap { $0 },
+                shikimoriStatus: CatalogClassification.ReleaseStatus.shikimori(row.status?.value)
+            )
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.malId.flatMap { Int($0) },
                                                        fallback: "shiki:\(id)"),
                                 title: title, overview: MetadataTextCleaner.clean(row.description),
@@ -160,9 +166,10 @@ struct ShikimoriCatalog {
                                 rating: row.score, episodeCount: row.episodes, originalTitle: original,
                                 genres: row.genres?.filter { $0.kind == "genre" }.compactMap {
                                     CatalogIdentity.nonblank($0.russian) ?? CatalogIdentity.nonblank($0.name)
-                                  }, alternateTitles: ([row.russian, row.english, row.name, row.japanese]
-                                     .compactMap { $0 } + (row.synonyms ?? []))
-                                     .compactMap(CatalogIdentity.nonblank).filter { $0 != title && $0 != original })
+                                   }, alternateTitles: ([row.russian, row.english, row.name, row.japanese]
+                                      .compactMap { $0 } + (row.synonyms ?? []))
+                                      .compactMap(CatalogIdentity.nonblank).filter { $0 != title && $0 != original },
+                                 catalogClassification: classification)
         }
     }
 }
@@ -395,6 +402,8 @@ struct AniLibriaSource {
     static func decodeCatalog(_ data: Data, root: String = AniLibriaSource.root) throws -> [LibraryItem] {
         struct Release: Decodable {
             struct Poster: Decodable { let src: String? }
+            struct AgeRating: Decodable { let label: String? }
+            struct Genre: Decodable { let name: String? }
             let id: Int
             let year: Int?
             let name: SearchRelease.Name
@@ -403,6 +412,9 @@ struct AniLibriaSource {
             let type: SearchRelease.Kind?
             let mal: SearchRelease.MAL?
             let episodes_total: Int?
+            let age_rating: CatalogClassification.Field<AgeRating>?
+            let is_ongoing: CatalogClassification.Field<Bool>?
+            let genres: CatalogClassification.Field<[Genre]>?
             let is_blocked_by_geo: Bool?
             let is_blocked_by_copyrights: Bool?
         }
@@ -417,14 +429,20 @@ struct AniLibriaSource {
             let original = CatalogIdentity.nonblank(row.name.english)
             let alternative = CatalogIdentity.nonblank(row.name.alternative)
             let aliases = [alternative].compactMap { $0 } + row.name.aliases.filter { $0 != alternative }
+            let classification = CatalogClassification(
+                ageRatings: [CatalogClassification.AgeRating.aniLibria(row.age_rating?.value?.label)].compactMap { $0 },
+                aniLibriaOngoing: row.is_ongoing?.value
+            )
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.mal?.id,
                                                        fallback: "anilibria:\(row.id)"), title: name,
                                 overview: MetadataTextCleaner.clean(row.description), poster: poster?.absoluteString,
                                 kind: kind, anime: true, year: row.year,
                                 rating: row.mal?.rating, episodeCount: row.episodes_total,
-                                aniLibriaIDs: allowed ? [row.id] : nil,
-                                originalTitle: original == name ? nil : original,
-                                alternateTitles: aliases.isEmpty ? nil : aliases)
+                                 aniLibriaIDs: allowed ? [row.id] : nil,
+                                 originalTitle: original == name ? nil : original,
+                                 genres: row.genres?.value?.compactMap { CatalogIdentity.nonblank($0.name) },
+                                 alternateTitles: aliases.isEmpty ? nil : aliases,
+                                 catalogClassification: classification)
         }
     }
 

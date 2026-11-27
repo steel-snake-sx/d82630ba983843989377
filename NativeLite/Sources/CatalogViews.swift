@@ -125,7 +125,7 @@ struct LiteCatalogScreen<Detail: View>: View {
                 .padding(.top, 10)
                 .padding(.bottom, 8)
 
-            if category == .all, selection.isEmpty, let record = history.first(where: \.canResume) {
+            if category == .all, !selection.hasFilters, let record = history.first(where: \.canResume) {
                 let item = CatalogIdentity.enriched(record.item, from: items)
                 NavigationLink {
                     detail(item, record.episodeID)
@@ -144,10 +144,10 @@ struct LiteCatalogScreen<Detail: View>: View {
                 CatalogFiltersSummary(filters: selection, count: visible.count, loading: loading && category != .favorites)
             }
             catalogGrid(visible, hasFilteredOutItems: visible.count < candidates.count) {
-                filters.wrappedValue = CatalogFilters()
+                filters.wrappedValue = CatalogFilters(sortOrder: selection.sortOrder)
             }
 
-            if category == .all, selection.isEmpty {
+            if category == .all, !selection.hasFilters {
                 let anime = Array(items.lazy.filter(CatalogCategory.anime.includes).prefix(3))
                 if !anime.isEmpty {
                     UXLibrarySectionHeader(title: "Аниме") {
@@ -277,7 +277,8 @@ struct LiteSearchScreen<Detail: View>: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(UXColor.muted)
                 .accessibilityHidden(true)
-            TextField("Фильмы, сериалы, аниме", text: $query)
+            TextField("Поиск по названию", text: $query,
+                      prompt: Text("Фильмы, сериалы, аниме").foregroundStyle(UXColor.muted))
                 .font(.subheadline)
                 .foregroundStyle(UXColor.text)
                 .tint(UXColor.accent)
@@ -404,6 +405,7 @@ struct LiteSearchScreen<Detail: View>: View {
         let busy = loading || !current
         let candidates = current ? results : []
         let visible = filters.apply(to: candidates)
+        let showRatings = filters.sortOrder == .rating || filters.rating != nil
         UXLibrarySectionHeader(title: "Результаты") {
             CatalogFiltersButton(filters: $filters, items: candidates, identifier: "searchFilters") {
                 isFocused = false
@@ -430,14 +432,14 @@ struct LiteSearchScreen<Detail: View>: View {
         } else if candidates.isEmpty {
             UXLibraryEmpty("Ничего не найдено", subtitle: "Попробуйте другое название.", symbol: "magnifyingglass")
         } else if visible.isEmpty {
-            CatalogFiltersEmpty { filters = CatalogFilters() }
+            CatalogFiltersEmpty { filters = CatalogFilters(sortOrder: filters.sortOrder) }
         } else {
             UXGroup {
                 LazyVStack(spacing: 0) {
                     ForEach(visible) { item in
                         if item.id != visible.first?.id { UXRule() }
                         resultLink(item) {
-                            UXLibraryRow(item.title, subtitle: mediaSubtitle(item, includeKind: true)) {
+                            UXLibraryRow(item.title, subtitle: mediaSubtitle(item, includeKind: true, includeRating: showRatings)) {
                                 LitePoster(address: item.poster, artwork: artwork(item))
                                     .frame(width: 42, height: 63)
                             }
@@ -755,10 +757,11 @@ struct CatalogContinueHero: View {
     }
 }
 
-func mediaSubtitle(_ item: LibraryItem, includeKind: Bool = false) -> String {
-    let year = item.year?.formatted(.number.grouping(.never))
-    if let year, !includeKind { return year }
-    let kind: String? = if item.anime == true {
+func mediaSubtitle(_ item: LibraryItem, includeKind: Bool = false, includeRating: Bool = false) -> String {
+    let year = CatalogFilters.validYear(item)?.formatted(.number.grouping(.never))
+    let kind: String? = if year != nil && !includeKind {
+        nil
+    } else if item.anime == true {
         "Аниме"
     } else {
         switch item.kind {
@@ -768,7 +771,8 @@ func mediaSubtitle(_ item: LibraryItem, includeKind: Bool = false) -> String {
         case nil: nil
         }
     }
-    return [year, kind].compactMap { $0 }.joined(separator: " · ")
+    let rating = includeRating ? CatalogFilters.validRating(item)?.formatted(.number.precision(.fractionLength(1))) : nil
+    return [year, kind, rating.map { "Оценка \($0)" }].compactMap { $0 }.joined(separator: " · ")
 }
 
 private func ratingAccessibilityValue(_ item: LibraryItem) -> Text {

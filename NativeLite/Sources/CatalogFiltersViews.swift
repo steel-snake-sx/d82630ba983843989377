@@ -9,7 +9,7 @@ struct CatalogFiltersButton: View {
 
     var body: some View {
         Group {
-            if !filters.isEmpty || items.contains(where: CatalogFilters.hasMetadata) {
+            if !filters.isEmpty || !items.isEmpty {
                 let count = filters.labels.count
                 Button {
                     onOpen()
@@ -21,7 +21,7 @@ struct CatalogFiltersButton: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Фильтры")
+                .accessibilityLabel("Фильтры и сортировка")
                 .accessibilityValue(count == 0 ? "Нет активных" : "Активных: \(count)")
                 .accessibilityIdentifier(identifier)
             }
@@ -44,6 +44,11 @@ struct CatalogFiltersSummary: View {
             }
             if !filters.isEmpty {
                 Text(filters.labels.joined(separator: " · "))
+            }
+            switch filters.sortOrder {
+            case .newest, .oldest: Text("Без года — в конце списка.")
+            case .rating: Text("Без оценки — в конце списка.")
+            case .original, .title: EmptyView()
             }
         }
         .font(.footnote)
@@ -88,23 +93,51 @@ private struct CatalogFiltersSheet: View {
             Form {
                 Section {
                     if !options.formats.isEmpty {
-                        facet("Тип", id: "filterFormat", selection: $draft.format, options: options.formats, label: \.rawValue)
+                        CatalogFilterPicker(title: "Тип", anyTitle: "Любой", identifier: "filterFormat",
+                                            selection: $draft.format, options: options.formats, label: \.rawValue)
                     }
                     if !options.years.isEmpty {
-                        facet("Год", id: "filterYear", selection: $draft.year, options: options.years, label: { String($0) })
+                        NavigationLink {
+                            CatalogFilterYears(years: options.years, selection: $draft.years)
+                        } label: {
+                            CatalogFilterFacetLabel(title: "Годы выпуска", value: draft.years.label ?? "Любые")
+                        }
+                        .accessibilityIdentifier("filterYear")
                     }
                     if !options.genres.isEmpty {
-                        facet("Жанр", id: "filterGenre", selection: $draft.genre, options: options.genres, label: \.title)
+                        NavigationLink {
+                            CatalogFilterGenres(genres: options.genres, selection: $draft.genres)
+                        } label: {
+                            CatalogFilterFacetLabel(title: "Жанры",
+                                                    value: draft.genres.isEmpty ? "Любые" : "Выбрано: \(draft.genres.count)")
+                        }
+                        .accessibilityIdentifier("filterGenre")
                     }
                     if !options.ratings.isEmpty {
-                        facet("Оценка", id: "filterRating", selection: $draft.rating, options: options.ratings, label: \.title)
+                        CatalogFilterPicker(title: "Оценка", anyTitle: "Любая", identifier: "filterRating",
+                                            selection: $draft.rating, options: options.ratings, label: \.title)
                     }
-                } footer: {
-                    Text("Фильтры действуют на загруженные карточки. Если у карточки нет выбранного поля, она не попадёт в результаты.")
+                    if options.sortOrders.count > 1 {
+                        Picker("Сортировка", selection: $draft.sortOrder) {
+                            ForEach(options.sortOrders, id: \.self) { order in
+                                Text(order.rawValue).tag(order)
+                            }
+                        }
+                        .pickerStyle(.navigationLink)
+                        .accessibilityIdentifier("catalogSortOrder")
+                    }
                 }
+                classificationSection(options)
                 Section {
-                    Button("Сбросить фильтры") { draft = CatalogFilters() }
+                    Button("Сбросить всё") { draft = CatalogFilters() }
                         .disabled(draft.isEmpty)
+                } footer: {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Фильтры действуют на загруженные карточки. Если у карточки нет выбранного поля, она не попадёт в результаты.")
+                        if !options.hasRatings {
+                            Text("В этих карточках нет оценок.")
+                        }
+                    }
                 }
             }
             .navigationTitle("Фильтры")
@@ -124,15 +157,125 @@ private struct CatalogFiltersSheet: View {
         .tint(UXColor.accent)
     }
 
-    private func facet<Value: Hashable>(_ title: String, id: String, selection: Binding<Value?>,
-                                       options: [Value], label: @escaping (Value) -> String) -> some View {
-        Picker(title, selection: selection) {
-            Text("Любой").tag(nil as Value?)
+    private func classificationSection(_ options: CatalogFilters.Options) -> some View {
+        let unavailable = options.unavailableClassificationFields
+        return Section("Данные от источников") {
+            if !options.countries.isEmpty {
+                CatalogFilterPicker(title: "Страна происхождения", anyTitle: "Любая", identifier: "filterCountry",
+                                    selection: $draft.country, options: options.countries, label: \.title)
+            }
+            if !options.ageRatings.isEmpty {
+                CatalogFilterPicker(title: "Возрастная маркировка", anyTitle: "Любая", identifier: "filterAgeRating",
+                                    selection: $draft.ageRating, options: options.ageRatings, label: \.title)
+            }
+            if !options.releaseStatuses.isEmpty {
+                CatalogFilterPicker(title: "Статус выпуска", anyTitle: "Любой", identifier: "filterReleaseStatus",
+                                    selection: $draft.releaseStatus, options: options.releaseStatuses, label: \.title)
+            }
+            if !unavailable.isEmpty {
+                Text("Нет данных: \(unavailable.joined(separator: ", ")).")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("catalogFiltersUnavailableMetadata")
+            }
+        }
+    }
+}
+
+private struct CatalogFilterPicker<Value: Hashable>: View {
+    let title: String
+    let anyTitle: String
+    let identifier: String
+    @Binding var selection: Value?
+    let options: [Value]
+    let label: (Value) -> String
+
+    var body: some View {
+        Picker(title, selection: $selection) {
+            Text(anyTitle).tag(nil as Value?)
             ForEach(options, id: \.self) { option in
                 Text(label(option)).tag(Optional(option))
             }
         }
         .pickerStyle(.navigationLink)
-        .accessibilityIdentifier(id)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct CatalogFilterFacetLabel: View {
+    let title: String
+    let value: String
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+        layout {
+            Text(title).frame(maxWidth: .infinity, alignment: .leading)
+            Text(value).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct CatalogFilterYears: View {
+    let years: [Int]
+    @Binding var selection: CatalogFilters.YearRange
+
+    var body: some View {
+        Form {
+            Section {
+                CatalogFilterPicker(title: "Начальный год", anyTitle: "Без ограничения", identifier: "filterStartYear",
+                                    selection: $selection.from, options: selection.startOptions(in: years), label: { String($0) })
+                CatalogFilterPicker(title: "Конечный год", anyTitle: "Без ограничения", identifier: "filterEndYear",
+                                    selection: $selection.through, options: selection.endOptions(in: years), label: { String($0) })
+            } footer: {
+                Text("Обе границы включены. Для одного года выберите его в обеих строках.")
+            }
+        }
+        .navigationTitle("Годы выпуска")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct CatalogFilterGenres: View {
+    let genres: [CatalogFilters.Genre]
+    @Binding var selection: Set<CatalogFilters.Genre>
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(genres, id: \.self) { genre in
+                    let selected = selection.contains(genre)
+                    Button {
+                        if selected { selection.remove(genre) }
+                        else { selection.insert(genre) }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(genre.title).multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if selected {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(UXColor.accent)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            } header: {
+                Text("В карточке должны быть все выбранные жанры.")
+            }
+            Section {
+                Button("Очистить выбор") { selection.removeAll() }
+                    .disabled(selection.isEmpty)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Жанры")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

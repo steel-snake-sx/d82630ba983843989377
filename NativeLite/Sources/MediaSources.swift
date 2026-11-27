@@ -77,6 +77,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var genres: [String]?
     var catalogTMDBID: Int?
     var alternateTitles: [String]?
+    var catalogClassification: CatalogClassification?
 
     static func animeID(mal: Int?, fallback: String) -> String {
         guard let mal, mal > 0 else { return fallback }
@@ -121,6 +122,9 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             result[i].originalTitle = result[i].originalTitle ?? item.originalTitle
             result[i].backdrop = result[i].backdrop ?? item.backdrop
             result[i].catalogTMDBID = result[i].catalogTMDBID ?? item.catalogTMDBID
+            if let classification = item.catalogClassification {
+                result[i].catalogClassification = result[i].catalogClassification?.merging(classification) ?? classification
+            }
             let aliases = (result[i].alternateTitles ?? []) + [item.title, item.originalTitle].compactMap { $0 }
                 + (item.alternateTitles ?? [])
             var seenTitles = Set([result[i].title, result[i].originalTitle].compactMap { $0 })
@@ -461,6 +465,7 @@ struct TMDBCatalog {
             let release_date: String?
             let first_air_date: String?
             let vote_average: Double?
+            let origin_country: CatalogClassification.Field<[String]>?
         }
         struct Response: Decodable { let results: [Result] }
         return try JSONDecoder().decode(Response.self, from: data).results.compactMap {
@@ -474,9 +479,12 @@ struct TMDBCatalog {
                                anime: isAnime ? true : nil,
                                year: ($0.release_date ?? $0.first_air_date).flatMap { Int($0.prefix(4)) },
                                rating: $0.vote_average, originalTitle: $0.original_title ?? $0.original_name,
-                               backdrop: artwork($0.backdrop_path, width: 780),
-                               genres: $0.genre_ids?.compactMap { genreNames[$0] },
-                               catalogTMDBID: $0.id)
+                                backdrop: artwork($0.backdrop_path, width: 780),
+                                genres: $0.genre_ids?.compactMap { genreNames[$0] },
+                                catalogTMDBID: $0.id,
+                                catalogClassification: CatalogClassification(
+                                    countries: ($0.origin_country?.value ?? []).compactMap(CatalogClassification.Country.init)
+                                ))
         }
     }
 
