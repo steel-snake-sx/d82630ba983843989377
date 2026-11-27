@@ -450,11 +450,13 @@ struct HDRezkaSource {
         let existingSeasons = Set(details.seasons.compactMap { Int($0.id) } + details.episodes.compactMap { Int($0.season) })
         if existingSeasons.contains(season) { return details }
 
-        for part in details.otherParts {
-            if TitleMatching.extractedSeason(from: part.title) == season,
-               let sub = try? await fetchDetails(pageURL: part.url) {
-                return sub
-            }
+        let candidates = details.otherParts.filter { part in
+            part.title.range(of: #"(?i)\b(?:season|сезон|tv|тв)\b"#, options: .regularExpression) != nil &&
+                TitleMatching.extractedSeason(from: part.title) == season
+        }
+        if candidates.count == 1, let part = candidates.first,
+           let sub = try? await fetchDetails(pageURL: part.url), sub.isSeries, !sub.isBlocked {
+            return sub
         }
         return details
     }

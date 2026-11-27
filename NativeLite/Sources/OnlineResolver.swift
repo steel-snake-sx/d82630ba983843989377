@@ -418,14 +418,19 @@ struct OnlineResolver {
                     if config.jacRedEnabled {
                         add("JacRed (Торренты)") { _ in
                             let plan = await metadata.value
-                            let target = plan.release ?? plan.target
                             let cacheKey = "\(item.id)|\(effectiveSeason ?? -1)|\(episode ?? -1)"
                             if let cached = await OnlineSessionCache.shared.getJacRed(key: cacheKey) {
                                 return ("JacRed (Торренты)", cached, nil)
                             }
-                            let links = await JacRedSource(session: session).search(target: target)
-                            if !links.isEmpty { await OnlineSessionCache.shared.setJacRed(links, key: cacheKey) }
-                            return ("JacRed (Торренты)", links, nil)
+                            let source = JacRedSource(session: session)
+                            for scope in Self.scopes(plan.target, plan.release) {
+                                let links = await source.search(target: scope)
+                                if !links.isEmpty {
+                                    await OnlineSessionCache.shared.setJacRed(links, key: cacheKey)
+                                    return ("JacRed (Торренты)", links, nil)
+                                }
+                            }
+                            return ("JacRed (Торренты)", [], nil)
                         }
                     }
 
@@ -901,15 +906,17 @@ struct OnlineResolver {
                         continue
                     }
                     guard initial.isSeries == isLikelySeries else { trace?.reject(.kind, candidate: initial.filmID); continue }
-                    let matchSeason = target.releaseScoped ? targetSeason : nil
+                    let details = isLikelySeries && !target.releaseScoped
+                        ? await source.resolvePartForSeason(details: initial, season: targetSeason) : initial
+                    let matchSeason = target.releaseScoped || details.pageURL != initial.pageURL ? targetSeason : nil
                     let result = await resolveHDRezkaEpisodeOrMovie(
-                        source: source, details: initial, matchSeason: matchSeason,
+                        source: source, details: details, matchSeason: matchSeason,
                         targetSeason: targetSeason, episode: episode, onLinks: onLinks
                     )
                     lastWarning = Self.rezkaAuthWarning(result.authRequired) ?? lastWarning
                     if !result.links.isEmpty {
                         await OnlineSessionCache.shared.setHDRezka(
-                            .init(mirror: mirrorStr, match: match, details: initial, matchSeason: matchSeason), key: cacheKey
+                            .init(mirror: mirrorStr, match: match, details: details, matchSeason: matchSeason), key: cacheKey
                         )
                         if let host = source.mirror.host {
                             await OnlineSessionCache.shared.recordSuccess(host: host)
