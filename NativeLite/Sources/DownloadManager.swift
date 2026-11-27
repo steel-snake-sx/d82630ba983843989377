@@ -77,6 +77,7 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     var expectedDuration: Double? = nil
     var referencePlaylist: String? = nil
     var verifiedDuration: Double? = nil
+    var savedSubtitleTracks: [OfflineSubtitles.Track]? = nil
 
     var isHLS: Bool {
         guard let url = URL(string: remoteURL) else { return false }
@@ -90,6 +91,14 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
         if verifiedDuration != nil, file.pathExtension.lowercased() != "m3u8",
            (try? OfflineByteCheckpoint.byteCount(at: file)) != bytesDownloaded { return nil }
         return file
+    }
+
+    var localPlaybackSubtitles: [ExternalSubtitle] {
+        OfflineSubtitles.playbackTracks(for: self, in: StoragePaths.downloadsDirectory)
+    }
+
+    var storageMediaDirectoryName: String {
+        mediaID.replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "_", options: .regularExpression)
     }
 
     var displaySeason: Int? {
@@ -765,7 +774,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
 
-        let folderRel = "\(safePathComponent(item.mediaID))/\(item.id.uuidString)"
+        let folderRel = "\(item.storageMediaDirectoryName)/\(item.id.uuidString)"
         let folderURL = StoragePaths.downloadsDirectory.appendingPathComponent(folderRel, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
@@ -879,8 +888,8 @@ final class DownloadManager: NSObject, ObservableObject {
             try Task.checkCancellation()
             let duration = try await verifyMedia(localPlaylistURL, item.expectedDuration)
             try Task.checkCancellation()
-            markCompleted(id: itemID, relativePath: localPlaylistRel,
-                          finalBytes: StorageManager.directorySize(at: folderURL), verifiedDuration: duration)
+            await markCompleted(id: itemID, relativePath: localPlaylistRel,
+                                finalBytes: StorageManager.directorySize(at: folderURL), verifiedDuration: duration)
     }
 
     private func fetchTextWithFallback(url: URL, item: DownloadItem, stage: String) async throws -> (String, URL) {
@@ -1080,21 +1089,31 @@ final class DownloadManager: NSObject, ObservableObject {
         persistIndex(force: false)
     }
 
-    private func markCompleted(id: UUID, relativePath: String, finalBytes: Int64, verifiedDuration: Double) {
+    private func markCompleted(id: UUID, relativePath: String, finalBytes: Int64, verifiedDuration: Double) async {
+        guard !Task.isCancelled, let item = items.first(where: { $0.id == id && $0.status == .downloading }) else { return }
+        let requests = OfflineSubtitles.requests(for: item.subtitles) { url in
+            transferRequest(url, item: item, timeout: 10)
+        }
+        let fetched = await OfflineSubtitles.fetch(requests, session: hlsSession, sourceName: item.sourceName)
+        guard !Task.isCancelled,
+              let idx = items.firstIndex(where: { $0.id == id && $0.status == .downloading }) else { return }
+
+        var completed = items[idx]
+        let saved = OfflineSubtitles.save(fetched, item: completed, in: StoragePaths.downloadsDirectory)
+        completed.savedSubtitleTracks = saved.isEmpty ? nil : saved
+        completed.status = .completed
+        completed.progress = 1
+        completed.localRelativePath = relativePath
+        completed.bytesDownloaded = finalBytes
+        completed.totalBytes = finalBytes
+        completed.speedBytesPerSec = 0
+        completed.errorMessage = nil
+        completed.retryAttempt = nil
+        completed.retryAfter = nil
+        completed.verifiedDuration = verifiedDuration
+        items[idx] = completed
         activeTasks.removeValue(forKey: id)
         speedTracker.removeValue(forKey: id)
-        if let idx = items.firstIndex(where: { $0.id == id }) {
-            items[idx].status = .completed
-            items[idx].progress = 1.0
-            items[idx].localRelativePath = relativePath
-            items[idx].bytesDownloaded = finalBytes
-            items[idx].totalBytes = finalBytes
-            items[idx].speedBytesPerSec = 0
-            items[idx].errorMessage = nil
-            items[idx].retryAttempt = nil
-            items[idx].retryAfter = nil
-            items[idx].verifiedDuration = verifiedDuration
-        }
         persistIndex(force: true)
         StorageManager.shared.refreshUsage()
         scheduleNext()
@@ -1120,11 +1139,11 @@ final class DownloadManager: NSObject, ObservableObject {
             } else {
                 try? FileManager.default.removeItem(at: target)
             }
+        } else if !item.isHLS {
+            // The direct video has its final filename while media and subtitles are being validated.
+            try? FileManager.default.removeItem(at: finalDirectURL(item).0)
         }
-        let hlsFolder = StoragePaths.downloadsDirectory
-            .appendingPathComponent(safePathComponent(item.mediaID), isDirectory: true)
-            .appendingPathComponent(item.id.uuidString, isDirectory: true)
-        try? FileManager.default.removeItem(at: hlsFolder)
+        try? FileManager.default.removeItem(at: workDirectory(item))
     }
 
     private func resumeDataURL(for id: UUID) -> URL {
@@ -1132,7 +1151,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func workDirectory(_ item: DownloadItem) -> URL {
-        StoragePaths.downloadsDirectory.appendingPathComponent(safePathComponent(item.mediaID), isDirectory: true)
+        StoragePaths.downloadsDirectory.appendingPathComponent(item.storageMediaDirectoryName, isDirectory: true)
             .appendingPathComponent(item.id.uuidString, isDirectory: true)
     }
 
@@ -1166,7 +1185,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func finalDirectURL(_ item: DownloadItem) -> (URL, String) {
         let declared = URL(string: item.remoteURL)?.pathExtension.lowercased() ?? ""
         let ext = ["mp4", "m4v", "mov", "mkv", "webm", "avi"].contains(declared) ? declared : "mp4"
-        let relative = "\(safePathComponent(item.mediaID))/\(item.id.uuidString).\(ext)"
+        let relative = "\(item.storageMediaDirectoryName)/\(item.id.uuidString).\(ext)"
         return (StoragePaths.downloadsDirectory.appendingPathComponent(relative), relative)
     }
 
@@ -1202,7 +1221,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 let duration = try await verifyMedia(url, expected)
                 try Task.checkCancellation()
                 guard items.contains(where: { $0.id == item.id && $0.status == .downloading }) else { return }
-                markCompleted(id: item.id, relativePath: relative, finalBytes: size, verifiedDuration: duration)
+                await markCompleted(id: item.id, relativePath: relative, finalBytes: size, verifiedDuration: duration)
             } catch {
                 guard !Task.isCancelled, items.contains(where: { $0.id == item.id && $0.status == .downloading }) else { return }
                 try? FileManager.default.removeItem(at: url)
@@ -1340,10 +1359,6 @@ final class DownloadManager: NSObject, ObservableObject {
         items[idx].status = .queued
         persistIndex(force: true)
         scheduleNext()
-    }
-
-    private func safePathComponent(_ value: String) -> String {
-        value.replacingOccurrences(of: #"[^A-Za-z0-9._-]"#, with: "_", options: .regularExpression)
     }
 
     private func loadIndex() {

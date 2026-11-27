@@ -1270,7 +1270,7 @@ private struct LibraryScreen: View {
             subtitle: download.episodeDisplayLabel ?? download.metadataSummary,
             position: position,
             context: context,
-            subtitles: download.subtitles,
+            subtitles: download.localPlaybackSubtitles,
             alternatives: [],
             currentVoice: download.voice,
             currentQuality: download.quality,
