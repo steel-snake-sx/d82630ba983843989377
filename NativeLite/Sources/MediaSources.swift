@@ -164,6 +164,7 @@ struct MediaLink: Codable, Hashable, Sendable {
     var hdRezkaDownload: HDRezkaDownloadReference?
     var sourceName: String?
     var playbackContainer: PlaybackContainer?
+    var skipMetadata: MediaSkipMetadata?
 
     var nativeSubtitles: [ExternalSubtitle] {
         var seen = Set<String>()

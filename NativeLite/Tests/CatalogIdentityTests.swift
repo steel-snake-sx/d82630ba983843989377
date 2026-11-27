@@ -146,6 +146,82 @@ final class CatalogIdentityTests: XCTestCase {
         XCTAssertEqual(cards.dropFirst().compactMap(\.aniLibriaIDs), [[1], [2]])
     }
 
+    func testTokyoRevengersArcSharesMALAcrossAnimeProvidersAndKeepsSeriesScopeSeparate() throws {
+        // Shikimori /api/animes/59088, AniLibria /api/v1/anime/releases/10303
+        // and Cinemeta /meta/series/tt13196080.json.
+        let shiki = try ShikimoriCatalog.decode(Data("""
+            {"data":{"animes":[
+              {"id":"59088","malId":"59088","name":"Tokyo Revengers: Santen Sensou-hen",
+               "russian":"Токийские мстители: Битва трёх небожителей",
+               "english":"Tokyo Revengers: War of the Three Titans Arc","kind":"tv","episodes":13,
+               "synonyms":[],"airedOn":{"year":2026}},
+              {"id":"54918","malId":"54918","name":"Tokyo Revengers: Tenjiku-hen",
+               "kind":"tv","episodes":13,"synonyms":["Tokyo Revengers Third Season"],"airedOn":{"year":2023}}
+            ]}}
+            """.utf8))
+        let ani = try AniLibriaSource.decodeCatalog(Data("""
+            [{"id":10303,"year":2026,"type":{"value":"TV"},"episodes_total":13,
+              "mal":{"id":59088},"name":{"main":"Токийские мстители: Арка Трёх Небожителей",
+              "english":"Tokyo Revengers: Santen Sensou-hen"}}]
+            """.utf8))
+        let franchise = cinemeta("tt13196080", tmdbID: 105009, type: .series, title: "Tokyo Revengers", year: 2021)
+        let tmdb = movieDB(105009, type: .series, title: "Токийские мстители", year: 2021)
+        let cards = CatalogIdentity.merged(shiki + [franchise] + ani + [tmdb])
+        XCTAssertEqual(cards.map(\.id), ["mal:anime:59088", "mal:anime:54918", franchise.id])
+        XCTAssertEqual(cards.first?.aniLibriaIDs, [10303])
+        XCTAssertTrue(cards.first?.alternateTitles?.contains("Токийские мстители: Арка Трёх Небожителей") == true)
+        XCTAssertEqual(cards[1].alternateTitles, ["Tokyo Revengers Third Season"])
+        XCTAssertNil(cards.first?.stremio)
+        XCTAssertNil(cards.last?.aniLibriaIDs)
+        XCTAssertFalse(CatalogIdentity.matches(shiki[0], franchise))
+        XCTAssertFalse(CatalogIdentity.matches(shiki[0], tmdb))
+
+        var unverified = ani[0]
+        unverified.aniLibriaIDs = [10000]
+        let resolved = CatalogIdentity.merged(shiki + [unverified] + ani)
+        XCTAssertEqual(resolved.map(\.id), ["mal:anime:59088", "mal:anime:54918", "anilibria:10000"])
+        XCTAssertEqual(resolved.first?.aniLibriaIDs, [10303])
+        XCTAssertFalse(CatalogIdentity.matches(shiki[0], unverified))
+    }
+
+    func testAniLibriaUsesVerifiedArcSeasonAndDoesNotPickTheFirstFranchiseRelease() throws {
+        let feed = Data("""
+            [
+              {"id":8965,"year":2021,"type":{"value":"TV"},"mal":{"id":42249},
+               "name":{"main":"Токийские мстители","english":"Tokyo Revengers"}},
+              {"id":9331,"year":2023,"type":{"value":"TV"},"mal":{"id":50608},
+               "name":{"english":"Tokyo Revengers: Seiya Kessen-hen",
+               "alternative":"Токийские мстители [ТВ-2] 2 сезон"}},
+              {"id":9545,"year":2023,"type":{"value":"TV"},"mal":{"id":54918},
+               "name":{"english":"Tokyo Revengers: Tenjiku-hen"}},
+              {"id":10303,"year":2026,"type":{"value":"TV"},"mal":{"id":59088},
+               "name":{"main":"Токийские мстители: Арка Трёх Небожителей","english":"Tokyo Revengers: Santen Sensou-hen"}}
+            ]
+            """.utf8)
+        let releases = try JSONDecoder().decode([AniLibriaSource.SearchRelease].self, from: feed)
+        func pick(_ season: Int, _ rows: [AniLibriaSource.SearchRelease]? = nil) -> Int? {
+            AniLibriaSource.pickBestRelease(from: rows ?? releases, queries: ["Tokyo Revengers"], year: 2021,
+                                           season: season, kind: .series)?.id
+        }
+        XCTAssertEqual((1...4).map { pick($0) }, [8965, 9331, 9545, 10303])
+        XCTAssertNil(pick(5))
+        XCTAssertNil(pick(4, Array(releases.dropLast())))
+        XCTAssertEqual(AniLibriaSource.pickBestRelease(
+            from: releases, queries: ["Tokyo Revengers: War of the Three Titans Arc"], year: 2026, season: 1, kind: .series
+        )?.id, 10303)
+        let unrelated = AniLibriaSource.SearchRelease(id: 50, year: 2026, name: .init(main: "Tokyo Ravens", english: nil),
+                                                    type: .init(value: "TV"), episodes_total: nil,
+                                                    is_blocked_by_geo: false, is_blocked_by_copyrights: false)
+        XCTAssertNil(pick(4, [unrelated]))
+        var conflictingID = releases[3]
+        conflictingID.mal = .init(id: 54918, rating: nil)
+        XCTAssertNil(pick(4, [conflictingID]))
+        XCTAssertNil(pick(3, [conflictingID]))
+
+        let details = Data(#"{"type":{"value":"TV"},"mal":{"id":59088},"episodes":[]}"#.utf8)
+        XCTAssertEqual(try AniLibriaSource.decodeEpisodeList(details, release: 10303).season, 4)
+    }
+
     func testHomeShelvesKeepFirstPlacementAndUseManifestParametersNotFreeFormQueries() throws {
         let films = CatalogIdentityShelf(id: "films", title: "Films", items: [cinemeta("tt1396484", tmdbID: 346364)])
         let mixed = CatalogIdentityShelf(id: "recent", title: "Recent",

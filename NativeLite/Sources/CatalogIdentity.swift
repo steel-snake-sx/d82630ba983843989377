@@ -42,7 +42,8 @@ enum CatalogIdentity {
         var index: [String: [Int]] = [:]
         for (position, original) in items.enumerated() {
             var item = original
-            if let release = aniLibriaRelease(item), ambiguousAnime[item.id]?.contains(release) == true {
+            if let release = aniLibriaRelease(item),
+               conflictsWithVerifiedAnimeRelease(item) || ambiguousAnime[item.id]?.contains(release) == true {
                 item = copy(item, id: "anilibria:\(release)")
             }
             let target: String
@@ -139,6 +140,12 @@ enum CatalogIdentity {
         return release
     }
 
+    private static func conflictsWithVerifiedAnimeRelease(_ item: LibraryItem) -> Bool {
+        guard let release = aniLibriaRelease(item),
+              let verified = AnimeSeasonMetadata.entry(for: animeMALID(item)) else { return false }
+        return release != verified.aniLibriaID
+    }
+
     /// Recover the current row for an older bookmark saved under its TMDB ID.
     /// As with ordering, title or year alone is never enough to link two rows.
     static func matches(_ lhs: LibraryItem, _ rhs: LibraryItem) -> Bool {
@@ -174,6 +181,7 @@ enum CatalogIdentity {
            !yearsAgree(lhs, rhs) { return false }
         if lhs.id.hasPrefix("mal:anime:") && rhs.id.hasPrefix("mal:anime:") {
             guard lhs.kind != nil, lhs.kind == rhs.kind, yearsAgree(lhs, rhs) else { return false }
+            if conflictsWithVerifiedAnimeRelease(lhs) || conflictsWithVerifiedAnimeRelease(rhs) { return false }
             if let left = lhs.episodeCount, let right = rhs.episodeCount,
                left > 0, right > 0, left != right { return false }
         }
@@ -183,6 +191,14 @@ enum CatalogIdentity {
     static func yearsAgree(_ lhs: LibraryItem, _ rhs: LibraryItem) -> Bool {
         guard let left = lhs.year, let right = rhs.year else { return true }
         return left == right
+    }
+
+    static func animeMALID(_ item: LibraryItem) -> Int? {
+        let prefix = "mal:anime:"
+        guard item.anime == true, item.kind == .series, item.id.hasPrefix(prefix) else { return nil }
+        let value = item.id.dropFirst(prefix.count)
+        guard let id = Int(value), id > 0, String(id) == value else { return nil }
+        return id
     }
 
     static func kind(forStremioType type: String) -> MediaKind? {
@@ -223,7 +239,8 @@ enum CatalogIdentity {
     static func titleKeys(_ item: LibraryItem) -> Set<String> {
         let names = [item.title, item.originalTitle].compactMap { $0 } + (item.alternateTitles ?? [])
         return Set(names.compactMap { title in
-            nonblank(title).map { CatalogTitleSearch.tokens($0).joined(separator: " ") }
+            let words = CatalogTitleSearch.tokens(title)
+            return words.isEmpty ? nil : words.joined(separator: " ")
         })
     }
 

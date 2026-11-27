@@ -1,5 +1,36 @@
 import Foundation
 
+/// Verified release-season numbers, keyed by MAL work ID. These use the
+/// TVDB/Cinemeta ordering; TMDB may group several arcs into one season.
+enum AnimeSeasonMetadata {
+    struct Entry {
+        let number: Int
+        let aniLibriaID: Int
+        var aliases: [String] = []
+    }
+
+    private static let entries: [Int: Entry] = [
+        // Shikimori's relations (42249 → 50608 → 54918 → 59088) and
+        // github.com/Anime-Lists/anime-lists (AniDB 15601, 17064, 17969, 18693; TVDB 393478).
+        42249: .init(number: 1, aniLibriaID: 8965),
+        50608: .init(number: 2, aniLibriaID: 9331),
+        54918: .init(number: 3, aniLibriaID: 9545),
+        59088: .init(number: 4, aniLibriaID: 10303, aliases: [
+            // Shikimori /api/animes/59088 and AniLibria release 10303.
+            "Токийские мстители: Битва трёх небожителей",
+            "Токийские мстители: Арка Трёх Небожителей",
+            "Tokyo Revengers: War of the Three Titans Arc",
+            "Tokyo Revengers: Santen Sensou-hen"
+        ])
+    ]
+
+    static func entry(for malID: Int?, aniLibriaID: Int? = nil) -> Entry? {
+        guard let malID, let entry = entries[malID],
+              aniLibriaID == nil || aniLibriaID == entry.aniLibriaID else { return nil }
+        return entry
+    }
+}
+
 struct ShikimoriCatalog {
     let session: URLSession
 
@@ -15,7 +46,9 @@ struct ShikimoriCatalog {
     }
 
     func load(query: String) async throws -> [LibraryItem] {
-        try await fetch(Self.request(query: query))
+        try await CatalogTitleSearch.load(query: query) { term in
+            try await fetch(Self.request(query: term))
+        }
     }
 
     func homeShelves(year: Int = Calendar(identifier: .gregorian)
@@ -71,7 +104,7 @@ struct ShikimoriCatalog {
             "query": """
                 query AnimeCatalog($search: String, $order: OrderEnum, $season: SeasonString) {
                     animes(search: $search, order: $order, season: $season, limit: 24, censored: true) {
-                        id malId name russian english japanese kind description episodes score
+                        id malId name russian english japanese synonyms kind description episodes score
                         airedOn { year } poster { mainUrl }
                         genres { name russian kind }
                         videos { kind url }
@@ -96,6 +129,7 @@ struct ShikimoriCatalog {
             let russian: String?
             let english: String?
             let japanese: String?
+            let synonyms: [String]?
             let kind: String?
             let description: String?
             let episodes: Int?
@@ -126,8 +160,9 @@ struct ShikimoriCatalog {
                                 rating: row.score, episodeCount: row.episodes, originalTitle: original,
                                 genres: row.genres?.filter { $0.kind == "genre" }.compactMap {
                                     CatalogIdentity.nonblank($0.russian) ?? CatalogIdentity.nonblank($0.name)
-                                 }, alternateTitles: [row.russian, row.english, row.name, row.japanese]
-                                    .compactMap(CatalogIdentity.nonblank).filter { $0 != title && $0 != original })
+                                  }, alternateTitles: ([row.russian, row.english, row.name, row.japanese]
+                                     .compactMap { $0 } + (row.synonyms ?? []))
+                                     .compactMap(CatalogIdentity.nonblank).filter { $0 != title && $0 != original })
         }
     }
 }
@@ -148,8 +183,33 @@ struct AniLibriaSource {
                 self.english = english
                 self.alternative = alternative
             }
+
+            var aliases: [String] {
+                (alternative?.split(separator: ",") ?? []).compactMap { CatalogIdentity.nonblank(String($0)) }
+            }
+
+            var titles: [String] {
+                [main, english].compactMap(CatalogIdentity.nonblank) + aliases
+            }
         }
         struct Kind: Decodable, Sendable { let value: String? }
+        struct MAL: Decodable, Sendable {
+            let id: Int?
+            let rating: Double?
+
+            private enum CodingKeys: CodingKey { case id, rating }
+
+            init(id: Int?, rating: Double?) {
+                self.id = id
+                self.rating = rating
+            }
+
+            init(from decoder: Decoder) {
+                let values = try? decoder.container(keyedBy: CodingKeys.self)
+                id = try? values?.decode(Int.self, forKey: .id)
+                rating = try? values?.decode(Double.self, forKey: .rating)
+            }
+        }
         let id: Int
         let year: Int?
         let name: Name
@@ -157,9 +217,14 @@ struct AniLibriaSource {
         let episodes_total: Int?
         let is_blocked_by_geo: Bool?
         let is_blocked_by_copyrights: Bool?
+        var mal: MAL? = nil
     }
 
     func load(query: String) async throws -> [LibraryItem] {
+        try await CatalogTitleSearch.load(query: query, fetch: fetchCatalog)
+    }
+
+    private func fetchCatalog(query: String) async throws -> [LibraryItem] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = text.isEmpty ? "anime/releases/latest" : "app/search/releases"
         var lastError: Error = MediaLocationError.invalidCatalog
@@ -233,30 +298,56 @@ struct AniLibriaSource {
     static func pickBestRelease(from releases: [SearchRelease], queries: [String], year: Int?,
                                 season: Int?, kind: MediaKind?) -> SearchRelease? {
         let targetSeason = season ?? 1
+        let queryNames = queries.map(CatalogTitleSearch.tokens).filter { !$0.isEmpty }
         var best: (score: Double, release: SearchRelease)?
+        var tied = false
         for r in releases {
-            let primaryNames = [r.name.main, r.name.english].compactMap { $0 }
-            let aliases = r.name.alternative?.split(separator: ",").map(String.init) ?? []
-            let titleScore = (primaryNames + aliases).map { TitleMatching.similarityScore(candidate: $0, queries: queries) }.max() ?? 0
-            // Require substantial word overlap so "Чёрный призыватель" never matches "Чёрный клевер".
-            guard titleScore >= 0.72 else { continue }
-
-            var score = titleScore * 10
+            guard r.id > 0, r.is_blocked_by_geo != true, r.is_blocked_by_copyrights != true else { continue }
             let releaseKind = animeKind(r.type?.value)
             if let kind, let releaseKind, kind != releaseKind { continue }
-            if kind == releaseKind { score += 3 }
+            let verified = releaseKind == .series ? AnimeSeasonMetadata.entry(for: r.mal?.id, aniLibriaID: r.id) : nil
+            let titles = r.name.titles + (verified?.aliases ?? [])
+            let exactTitle = titles.contains { queryNames.contains(CatalogTitleSearch.tokens($0)) }
 
-            let titleSeason = primaryNames.compactMap(TitleMatching.extractedSeason).first
-            if kind != .movie, kind != .special, (titleSeason ?? 1) != targetSeason { continue }
+            if kind != .movie, kind != .special {
+                let seasons = Set(r.name.titles.compactMap(TitleMatching.extractedSeason))
+                guard seasons.count <= 1, verified == nil || seasons.isEmpty || seasons.first == verified?.number else { continue }
+                let releaseSeason = verified?.number ?? seasons.first ?? 1
+                // Standalone cards may ask for their local season 1.
+                let namedArc = verified != nil && targetSeason == 1 && exactTitle && year != nil && year == r.year
+                guard releaseSeason == targetSeason || namedArc else { continue }
+            }
+
+            let titleScore: Double
+            if exactTitle {
+                titleScore = 1.5
+            } else if verified != nil {
+                // A season ID confirms the number, but still require the full
+                // franchise title when the query doesn't name the arc.
+                let sharesBase = titles.contains { title in
+                    guard let colon = title.firstIndex(of: ":") else { return false }
+                    return queryNames.contains(CatalogTitleSearch.tokens(String(title[..<colon])))
+                }
+                guard sharesBase else { continue }
+                titleScore = 1.25
+            } else {
+                titleScore = titles.map { TitleMatching.similarityScore(candidate: $0, queries: queries) }.max() ?? 0
+                guard titleScore >= 0.72 else { continue }
+            }
+            var score = titleScore * 10
+            if kind == releaseKind { score += 3 }
             if targetSeason == 1, let year, let ry = r.year {
-                guard abs(year - ry) <= 1 else { continue }
-                score += 1.5
+                guard (1...9999).contains(year), (1...9999).contains(ry), abs(year - ry) <= 1 else { continue }
+                score += year == ry ? 1.5 : 1
             }
             if best == nil || score > best!.score {
                 best = (score, r)
+                tied = false
+            } else if score == best?.score, r.id != best?.release.id {
+                tied = true
             }
         }
-        return best?.release
+        return tied ? nil : best?.release
     }
 
     func episodes(for release: Int) async throws -> [Episode] {
@@ -268,7 +359,7 @@ struct AniLibriaSource {
         var lastError: Error = MediaLocationError.invalidCatalog
         for base in await orderedRoots() {
             try Task.checkCancellation()
-            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=name,episodes,is_blocked_by_geo,is_blocked_by_copyrights"),
+            guard let url = URL(string: "\(base)/api/v1/anime/releases/\(release)?include=name,mal,type,episodes,is_blocked_by_geo,is_blocked_by_copyrights"),
                   let host = url.host,
                   await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
@@ -303,17 +394,14 @@ struct AniLibriaSource {
 
     static func decodeCatalog(_ data: Data, root: String = AniLibriaSource.root) throws -> [LibraryItem] {
         struct Release: Decodable {
-            struct Name: Decodable { let main: String?; let english: String?; let alternative: String? }
             struct Poster: Decodable { let src: String? }
-            struct Kind: Decodable { let value: String? }
-            struct External: Decodable { let id: Int?; let rating: Double? }
             let id: Int
             let year: Int?
-            let name: Name
+            let name: SearchRelease.Name
             let poster: Poster?
             let description: String?
-            let type: Kind?
-            let mal: External?
+            let type: SearchRelease.Kind?
+            let mal: SearchRelease.MAL?
             let episodes_total: Int?
             let is_blocked_by_geo: Bool?
             let is_blocked_by_copyrights: Bool?
@@ -327,14 +415,16 @@ struct AniLibriaSource {
             let allowed = row.is_blocked_by_geo != true && row.is_blocked_by_copyrights != true
             let kind = animeKind(row.type?.value)
             let original = CatalogIdentity.nonblank(row.name.english)
+            let alternative = CatalogIdentity.nonblank(row.name.alternative)
+            let aliases = [alternative].compactMap { $0 } + row.name.aliases.filter { $0 != alternative }
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.mal?.id,
                                                        fallback: "anilibria:\(row.id)"), title: name,
                                 overview: MetadataTextCleaner.clean(row.description), poster: poster?.absoluteString,
                                 kind: kind, anime: true, year: row.year,
                                 rating: row.mal?.rating, episodeCount: row.episodes_total,
                                 aniLibriaIDs: allowed ? [row.id] : nil,
-                                 originalTitle: original == name ? nil : original,
-                                 alternateTitles: CatalogIdentity.nonblank(row.name.alternative).map { [$0] })
+                                originalTitle: original == name ? nil : original,
+                                alternateTitles: aliases.isEmpty ? nil : aliases)
         }
     }
 
@@ -346,6 +436,21 @@ struct AniLibriaSource {
         let hls_480: String?
         let hls_720: String?
         let hls_1080: String?
+        private let skip: MediaSkipAniLibriaEpisode?
+
+        private enum CodingKeys: String, CodingKey { case id, name, ordinal, release_id, hls_480, hls_720, hls_1080 }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            id = try fields.decode(String.self, forKey: .id)
+            name = try fields.decodeIfPresent(String.self, forKey: .name)
+            ordinal = try fields.decode(Double.self, forKey: .ordinal)
+            release_id = try fields.decode(Int.self, forKey: .release_id)
+            hls_480 = try fields.decodeIfPresent(String.self, forKey: .hls_480)
+            hls_720 = try fields.decodeIfPresent(String.self, forKey: .hls_720)
+            hls_1080 = try fields.decodeIfPresent(String.self, forKey: .hls_1080)
+            skip = try? MediaSkipAniLibriaEpisode(from: decoder)
+        }
 
         var label: String {
             let number = ordinal.formatted(.number.grouping(.never).precision(.fractionLength(0...3)))
@@ -356,7 +461,8 @@ struct AniLibriaSource {
             [(1080, hls_1080), (720, hls_720), (480, hls_480)].compactMap { height, address in
                 guard let url = address.flatMap(httpsURL),
                       url.pathExtension.caseInsensitiveCompare("m3u8") == .orderedSame else { return nil }
-                return MediaLink(title: "AniLibria", url: url.absoluteString, voice: "AniLibria", quality: "\(height)p")
+                return MediaLink(title: "AniLibria", url: url.absoluteString, voice: "AniLibria", quality: "\(height)p",
+                                 playbackContainer: .hls, skipMetadata: skip?.metadata(for: url.absoluteString))
             }
         }
     }
@@ -373,6 +479,8 @@ struct AniLibriaSource {
     static func decodeEpisodeList(_ data: Data, release: Int) throws -> EpisodeList {
         struct Details: Decodable {
             let name: SearchRelease.Name?
+            let mal: SearchRelease.MAL?
+            let type: SearchRelease.Kind?
             let episodes: [Episode]?
             let is_blocked_by_geo: Bool?
             let is_blocked_by_copyrights: Bool?
@@ -386,8 +494,10 @@ struct AniLibriaSource {
             $0.release_id == release && $0.ordinal.isFinite && $0.ordinal >= 0 && !$0.id.isEmpty
                 && seen.insert($0.id).inserted
         }.sorted { ($0.ordinal, $0.id) < ($1.ordinal, $1.id) }
-        let season = [details.name?.main, details.name?.english].compactMap { $0 }
-            .compactMap(TitleMatching.extractedSeason).first
+        let namedSeasons = Set((details.name?.titles ?? []).compactMap(TitleMatching.extractedSeason))
+        let verified = animeKind(details.type?.value) == .series
+            ? AnimeSeasonMetadata.entry(for: details.mal?.id, aniLibriaID: release) : nil
+        let season = verified?.number ?? (namedSeasons.count == 1 ? namedSeasons.first : nil)
         return EpisodeList(season: season, episodes: episodes)
     }
 }

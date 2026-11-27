@@ -37,4 +37,55 @@ final class CatalogTitleSearchTests: XCTestCase {
         let items = CatalogIdentity.merged([localized, verified, remake])
         XCTAssertEqual(CatalogTitleSearch.rank(items, query: "Spider-Man").map(\.id), [verified.id, remake.id])
     }
+
+    func testTokyoRevengersQualifiedSearchMatchesTheVerifiedArc() {
+        // MAL 59088, AniLibria 10303. Cinemeta/TVDB number this arc season 4.
+        let arc = LibraryItem(id: "mal:anime:59088", title: "Токийские мстители: Арка Трёх Небожителей",
+                              kind: .series, anime: true, year: 2026)
+        let earlier = LibraryItem(id: "mal:anime:54918", title: "Tokyo Revengers: Tenjiku-hen",
+                                  kind: .series, anime: true, year: 2023)
+        let crossover = LibraryItem(id: "shiki:65232", title: "Garou Densetsu: CotW x Tokyo Revengers",
+                                    anime: true, year: 2026)
+        let franchise = LibraryItem(id: "stremio:series:tt13196080", title: "Tokyo Revengers",
+                                    kind: .series, year: 2021, catalogTMDBID: 105009)
+        let rows = [crossover, franchise, earlier, arc]
+        for query in [
+            "Tokyo Revengers 2026", "Токийские мстители (2026)", "Токийские мстители 2026 года",
+            "Tokyo Revengers Season 4", "Токийские мстители 4-й сезон", "Tokyo Revengers S4 (2026)",
+            "Tokyo Revengers (2026) 4th Season", "Tokyo Revengers: War of the Three Titans Arc"
+        ] {
+            XCTAssertEqual(CatalogTitleSearch.rank(rows, query: query).map(\.id), [arc.id], query)
+        }
+        XCTAssertEqual(CatalogTitleSearch.rank(rows, query: "Tokyo Revengers 3rd Season").map(\.id), [earlier.id])
+        XCTAssertTrue(CatalogTitleSearch.rank(rows, query: "Tokyo Revengers 4th Season 2023").isEmpty)
+        XCTAssertTrue(CatalogTitleSearch.rank(rows, query: "Tokyo Revengers 5th Season").isEmpty)
+    }
+
+    func testYearQualifierKeepsNumberedLiteralTitlesAndNeedsAConfirmedYearOtherwise() {
+        let film = LibraryItem(id: "blade-runner-2049", title: "Blade Runner 2049", kind: .movie, year: 2017)
+        let missingYear = LibraryItem(id: "unknown", title: "Blade Runner 2049: Extra", kind: .movie)
+        let original = LibraryItem(id: "blade-runner", title: "Blade Runner", kind: .movie, year: 1982)
+        let rows = [missingYear, original, film]
+        XCTAssertEqual(CatalogTitleSearch.rank(rows, query: "Blade Runner 2049").map(\.id), [film.id])
+        XCTAssertEqual(CatalogTitleSearch.rank(rows, query: "Blade Runner 2049 (2017)").map(\.id), [film.id])
+        XCTAssertTrue(CatalogTitleSearch.rank(rows, query: "Blade Runner 2018").isEmpty)
+    }
+
+    func testQualifiedProviderLookupPreservesLiteralAndQueriesBase() async throws {
+        let literal = LibraryItem(id: "literal", title: "Tokyo Revengers")
+        let base = LibraryItem(id: "arc", title: "Tokyo Revengers: Santen Sensou-hen")
+        let rows = try await CatalogTitleSearch.load(query: "Tokyo Revengers season 4") { term in
+            switch term {
+            case "Tokyo Revengers season 4": return [literal]
+            case "Tokyo Revengers": return [literal, base]
+            default: throw MediaLocationError.invalidCatalog
+            }
+        }
+        XCTAssertEqual(rows.map(\.id), [literal.id, base.id])
+        let recovered = try await CatalogTitleSearch.load(query: "Tokyo Revengers 2026") { term in
+            guard term == "Tokyo Revengers" else { throw MediaLocationError.invalidCatalog }
+            return [base]
+        }
+        XCTAssertEqual(recovered.map(\.id), [base.id])
+    }
 }

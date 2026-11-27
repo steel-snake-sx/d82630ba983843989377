@@ -1,0 +1,127 @@
+import XCTest
+@testable import NativeLite
+
+final class MediaSkipTests: XCTestCase {
+    private let stream = "https://media.example/episode-1/1080.m3u8?token=original"
+    private let lowerQuality = "https://media.example/episode-1/720.m3u8"
+
+    func testAniLibriaUsesEpisodeOffsetsForEachExactHLSLink() throws {
+        let episode = try decodeEpisode()
+        let metadata = try XCTUnwrap(episode.metadata(for: stream))
+        XCTAssertEqual(metadata.provider, .aniLibria)
+        XCTAssertEqual(metadata.episodeID, "a2e2a80b-b0a6-40d8-934c-888ef60cb413")
+        XCTAssertEqual(metadata.intervals.map(\.kind), [.opening, .ending])
+
+        let duration = 1422.416671
+        XCTAssertNil(metadata.activeInterval(at: 88.999, streamURL: stream, duration: duration))
+        XCTAssertEqual(metadata.activeInterval(at: 89, streamURL: stream, duration: duration)?.end, 179)
+        XCTAssertNil(metadata.activeInterval(at: 179, streamURL: stream, duration: duration))
+        XCTAssertEqual(metadata.activeInterval(at: 1325, streamURL: stream, duration: duration)?.end, 1415)
+        XCTAssertNil(metadata.activeInterval(at: 1415, streamURL: stream, duration: duration))
+
+        let alternative = try XCTUnwrap(episode.metadata(for: lowerQuality))
+        XCTAssertEqual(alternative.intervals, metadata.intervals)
+        XCTAssertEqual(alternative.trust(for: lowerQuality, duration: duration), .providerMatched)
+        XCTAssertEqual(metadata.trust(for: lowerQuality, duration: duration), .unverified)
+        XCTAssertNil(metadata.activeInterval(at: 110, streamURL: lowerQuality, duration: duration))
+
+        for other in [stream.replacingOccurrences(of: "original", with: "different"),
+                      stream.replacingOccurrences(of: "episode-1", with: "episode-2"),
+                      "https://kodik.example/episode-1/1080.m3u8",
+                      "https://youtube.example/watch?v=a2e2a80b"] {
+            XCTAssertNil(episode.metadata(for: other), other)
+            XCTAssertEqual(metadata.trust(for: other, duration: duration), .unverified, other)
+        }
+    }
+
+    func testMissingOrMalformedProviderMarkersLeaveValidSiblingAvailable() throws {
+        for invalidOpening in ["null", #"{"start":0,"stop":0}"#, #"{"start":0,"stop":1422}"#,
+                               #"{"start":-1,"stop":3}"#, #"{"start":10,"stop":2}"#, #"{"stop":3}"#,
+                               #"{"start":"89","stop":179}"#, #"{"start":true,"stop":179}"#, "[89,179]"] {
+            let metadata = try XCTUnwrap(decodeEpisode(opening: invalidOpening).metadata(for: stream), invalidOpening)
+            XCTAssertEqual(metadata.intervals.map(\.kind), [.ending], invalidOpening)
+        }
+        let missingOpening = try XCTUnwrap(decodeEpisode(opening: nil).metadata(for: stream))
+        XCTAssertEqual(missingOpening.intervals.map(\.kind), [.ending])
+
+        let onlyOpening = try XCTUnwrap(
+            decodeEpisode(opening: #"{"start":0,"stop":89.5}"#,
+                          ending: #"{"start":1325,"stop":1423}"#).metadata(for: stream)
+        )
+        XCTAssertEqual(onlyOpening.activeInterval(at: 0, streamURL: stream, duration: 1422)?.end, 89.5)
+        XCTAssertNil(try decodeEpisode(opening: nil, ending: "null").metadata(for: stream))
+    }
+
+    func testRejectsConflictingMarkersAndMissingReferenceTimeline() throws {
+        for ending in [#"{"start":150,"stop":190}"#, #"{"start":1,"stop":30}"#] {
+            XCTAssertNil(try decodeEpisode(ending: ending).metadata(for: stream))
+        }
+        let invalidDurations: [String?] = [nil, "null", "0", "-1422", #""1422""#, "true"]
+        for duration in invalidDurations {
+            XCTAssertNil(try decodeEpisode(duration: duration).metadata(for: stream))
+        }
+
+        let episodeWithoutMatchingHLS = try decodeEpisode(quality1080: "https://media.example/episode.mp4")
+        XCTAssertNil(episodeWithoutMatchingHLS.metadata(for: stream))
+        XCTAssertNil(episodeWithoutMatchingHLS.metadata(for: "https://media.example/episode.mp4"))
+    }
+
+    func testRuntimeRejectsUnknownOrDifferentDurationAndDoesNotClampDestination() throws {
+        let metadata = try XCTUnwrap(decodeEpisode(ending: #"{"start":1325,"stop":1422}"#).metadata(for: stream))
+        for duration in [Double.nan, .infinity, -.infinity, 0, -1422, 1419, 1427] {
+            XCTAssertEqual(metadata.trust(for: stream, duration: duration), .unverified)
+            XCTAssertNil(metadata.activeInterval(at: 110, streamURL: stream, duration: duration))
+        }
+        XCTAssertNil(metadata.activeInterval(at: .nan, streamURL: stream, duration: 1422))
+        XCTAssertNil(metadata.activeInterval(at: .infinity, streamURL: stream, duration: 1422))
+        XCTAssertNil(metadata.activeInterval(at: 1325, streamURL: stream, duration: 1421.7))
+        XCTAssertEqual(metadata.activeInterval(at: 1325, streamURL: stream, duration: 1422)?.end, 1422)
+    }
+
+    func testStrictModelInitializationAndCodableValidation() throws {
+        for (start, end) in [(Double.nan, 100), (0, .infinity), (-1, 10), (10, 10), (20, 10)] {
+            XCTAssertNil(MediaSkipInterval(kind: .opening, start: start, end: end))
+        }
+        let opening = try XCTUnwrap(MediaSkipInterval(kind: .opening, start: 0, end: 10))
+        let laterOpening = try XCTUnwrap(MediaSkipInterval(kind: .opening, start: 10, end: 15))
+        let ending = try XCTUnwrap(MediaSkipInterval(kind: .ending, start: 10, end: 30))
+        let decoder = JSONDecoder()
+
+        XCTAssertNil(MediaSkipMetadata(provider: .aniLibria, episodeID: "id", streamURL: stream,
+                                       referenceDuration: 40, intervals: [opening, laterOpening]))
+        XCTAssertNil(MediaSkipMetadata(provider: .aniLibria, episodeID: "id", streamURL: stream,
+                                       referenceDuration: 30, intervals: [opening, ending]))
+
+        let metadata = try XCTUnwrap(MediaSkipMetadata(provider: .aniLibria, episodeID: "id", streamURL: stream,
+                                                      referenceDuration: 40, intervals: [ending, opening]))
+        XCTAssertEqual(metadata.intervals, [opening, ending])
+        let encoded = try JSONEncoder().encode(metadata)
+        XCTAssertEqual(try decoder.decode(MediaSkipMetadata.self, from: encoded), metadata)
+        XCTAssertThrowsError(try decoder.decode(MediaSkipInterval.self,
+                                                from: Data(#"{"kind":"opening","start":10,"end":5}"#.utf8)))
+
+        var malformed = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        malformed["referenceDuration"] = 15
+        XCTAssertThrowsError(try decoder.decode(MediaSkipMetadata.self,
+                                                from: JSONSerialization.data(withJSONObject: malformed)))
+        malformed["referenceDuration"] = 40
+        malformed["streamURL"] = "http://media.example/episode.m3u8"
+        XCTAssertThrowsError(try decoder.decode(MediaSkipMetadata.self,
+                                                from: JSONSerialization.data(withJSONObject: malformed)))
+    }
+
+    private func decodeEpisode(opening: String? = #"{"start":89,"stop":179}"#,
+                               ending: String? = #"{"start":1325,"stop":1415}"#,
+                               duration: String? = "1422",
+                               quality1080: String? = nil) throws -> MediaSkipAniLibriaEpisode {
+        var fields = [
+            #""id":"a2e2a80b-b0a6-40d8-934c-888ef60cb413""#,
+            #""hls_1080":"\#(quality1080 ?? stream)""#,
+            #""hls_720":"\#(lowerQuality)""#
+        ]
+        fields += [opening.map { "\"opening\":\($0)" }, ending.map { "\"ending\":\($0)" },
+                   duration.map { "\"duration\":\($0)" }].compactMap { $0 }
+        return try JSONDecoder().decode(MediaSkipAniLibriaEpisode.self,
+                                        from: Data("{\(fields.joined(separator: ","))}".utf8))
+    }
+}
