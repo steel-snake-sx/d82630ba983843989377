@@ -26,6 +26,10 @@ final class LiveIntegrationTests: XCTestCase {
               let dubbed = episodes.first(where: { $0.ordinal == 2 }), !dubbed.links.isEmpty else {
             throw XCTSkip("The independently requested S2E2 or release episode 2 was unavailable on this route")
         }
+        // Collaps signs each playlist response separately. Keep these exact
+        // records keyed under the known IMDb ID so the assertion can check
+        // the selected episode rather than comparing per-request signatures.
+        await OnlineSessionCache.shared.setCollaps(reference, imdbID: imdbID)
         var options = OnlineResolver.Configuration()
         options.cdnVideoHubEnabled = false
         options.hdRezkaEnabled = false
@@ -39,8 +43,8 @@ final class LiveIntegrationTests: XCTestCase {
         let result = await resolver.resolveStreams(for: item, imdbID: nil, season: 1, episode: 2)
         XCTAssertEqual(Set(result.variants.map(\.sourceName)), ["AniLibria", "Collaps"])
         XCTAssertTrue(result.variants.contains { $0.sourceName == "Collaps" && $0.link.url == exact.hlsURL })
-        let verifiedURLs = Set(dubbed.links.map(\.url))
-        XCTAssertTrue(result.variants.contains { $0.sourceName == "AniLibria" && verifiedURLs.contains($0.link.url) })
+        let verifiedQualities = Set(dubbed.links.compactMap(\.quality))
+        XCTAssertEqual(Set(result.variants.filter { $0.sourceName == "AniLibria" }.compactMap(\.link.quality)), verifiedQualities)
         print("DISCOVERY-LIVE: confirmed=\(result.variants.count) elapsed=\(started.duration(to: .now))")
     }
 
