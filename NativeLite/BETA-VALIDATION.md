@@ -47,7 +47,8 @@
 | `07ff0f4` | [Автопереход #136](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981273643) | 1 прошло, 0 упало, 0 пропущено. После перемотки к концу плеер открыл вторую серию и продвинул её часы минимум на 2 с при сохранённых 1,25×. [Скриншот 1080p на 0:04](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981273643/artifacts/15190565396). |
 | `07ff0f4` | [Кандидат IPA #137](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981273669), [Time Profiler #138](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981431179) | Дополнительные прогоны того же кода приложения; импорт запланирован для #141. |
 | `07ff0f4` | [VideoHub #139](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981482858) | 2 прошло, 0 упало, 0 пропущено. 1080p и движение часов подтверждены на обоих маршрутах. |
-| `429c611` | [Целевые XCTest #140](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683021), [кандидат IPA #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416), [VideoHub #142](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982684205) | Кандидат с независимым от скорости кодировщика тестом геометрии. Импорт ожидает успешных #141 и #142 и сверки IPA. |
+| `429c611` | [Целевые XCTest #140](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683021), [кандидат IPA #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416) | Кандидат с проверкой геометрии на готовых H.264-фикстурах. Импорт ожидает результата #141 и сверки IPA. |
+| `429c611` | [VideoHub #142](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982684205) | 2 прошло, 0 упало, 0 пропущено. Обе проверки 1080p прошли на коммите кандидата #141. |
 
 Оба пропуска в #116 и #117 — внешний HDRezka HTTP 403 для анонимной сессии. Тесты получения видео по клиентам и отдельные проверки приватного libtorrent не заменяют устройство.
 
@@ -64,6 +65,8 @@
 Повтор `d2ae0e7`: Direct **4,26 / 9,48 с**, loopback **10,14 / 15,27 с**. В обоих проверенных образцах 1920×1080, 0 отброшенных кадров и 0 остановок в журнале AVPlayer.
 
 Повтор `07ff0f4`: Direct **5,91 / 11,30 с**, loopback **11,89 / 17,05 с**. Оба потока 1920×1080; остановок нет, AVPlayer зарегистрировал 2 отброшенных кадра на Direct и 0 на loopback.
+
+Кандидат `429c611`: Direct **5,33 / 10,64 с**, loopback **8,62 / 13,80 с**. Оба потока 1920×1080; остановок нет, отброшенных кадров 1 на Direct и 0 на loopback. Это один прогон на симуляторе.
 
 До начала этой ветки прокрутка карточки уже профилировалась на симуляторе: [Time Profiler baseline](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45905264950/artifacts/15157919301) и [UX pass 2](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45921205257/artifacts/15164624586): 256 → 122 выборки на главном потоке; [SwiftUI baseline](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45905265125/artifacts/15159560236) и [UX pass 2](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45921205228/artifacts/15164852468): 38,6 → 12,3 мс в `MediaDetailScreen.body`. Это измерения предшествующей UX-ветки, не заявляемый эффект текущих коммитов.
 
