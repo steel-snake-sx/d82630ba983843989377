@@ -23,7 +23,8 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
         var position = 0.0
         let player = YouTubePlayerView(
             item: PlayerLaunchItem(url: url, title: "Человек-паук: Новый день", subtitle: nil, position: 25,
-                                   context: nil, currentVoice: stream.voice, currentQuality: "1080p"),
+                                   context: nil, currentVoice: stream.voice, currentQuality: "1080p",
+                                   currentSource: "CDN VideoHub", container: stream.playbackContainer),
             session: session, switchEpisode: { _ in },
             reportProgress: { seconds, _ in position = seconds }
         )
@@ -50,15 +51,14 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(150))
         }
 
-        let layer = try XCTUnwrap(readyLayer, "The AVPlayer layer never indicated display readiness")
-        let displayTime = try XCTUnwrap(ready)
-        let resumedTime = try XCTUnwrap(clockAdvanced, "Playback did not advance after resuming")
-        let media = try XCTUnwrap(layer.player?.currentItem)
-        let log = media.accessLog()?.events.last
-        print("VIDEOHUB-COMPARE display=\(displayTime)s resumed=\(resumedTime)s " +
-              "position=\(position)s pixels=\(media.presentationSize.width)×\(media.presentationSize.height) " +
+        let media = readyLayer?.player?.currentItem
+        let log = media?.accessLog()?.events.last
+        print("VIDEOHUB-COMPARE avDisplay=\(ready ?? -1)s resumed=\(clockAdvanced ?? -1)s " +
+              "position=\(position)s pixels=\(media?.presentationSize.width ?? 0)×\(media?.presentationSize.height ?? 0) " +
               "bytes=\(log?.numberOfBytesTransferred ?? -1) observed=\(log?.observedBitrate ?? -1) " +
               "dropped=\(log?.numberOfDroppedVideoFrames ?? -1) stalls=\(log?.numberOfStalls ?? -1)")
+        XCTAssertNotNil(readyLayer, "The AVPlayer layer never indicated display readiness")
+        XCTAssertNotNil(clockAdvanced, "Playback did not advance after resuming")
     }
 
     private static func videoLayer(in layer: CALayer) -> AVPlayerLayer? {

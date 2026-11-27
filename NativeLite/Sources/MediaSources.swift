@@ -148,6 +148,10 @@ enum MediaKind: String, Codable {
     case movie, series, special
 }
 
+enum PlaybackContainer: String, Codable, Hashable, Sendable {
+    case mp4, hls
+}
+
 struct MediaLink: Codable, Hashable, Sendable {
     let title: String
     let url: String
@@ -159,6 +163,7 @@ struct MediaLink: Codable, Hashable, Sendable {
     var continuityID: String?
     var hdRezkaDownload: HDRezkaDownloadReference?
     var sourceName: String?
+    var playbackContainer: PlaybackContainer?
 
     var nativeSubtitles: [ExternalSubtitle] {
         var seen = Set<String>()

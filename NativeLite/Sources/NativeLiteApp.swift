@@ -1291,7 +1291,8 @@ private struct LibraryScreen: View {
                         subtitles: alt.nativeSubtitles,
                         source: source,
                         preference: metadata?.preference,
-                        headers: NetworkManager.playbackHeaders(for: altURL, hint: source)
+                        headers: NetworkManager.playbackHeaders(for: altURL, hint: source),
+                        container: alt.playbackContainer
                     )
                 }
                 func launch(_ playbackURL: URL, stop: (() -> Void)? = nil) {
@@ -1300,7 +1301,7 @@ private struct LibraryScreen: View {
                         position: position, context: context, subtitles: link.nativeSubtitles,
                         alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
                         headers: launchHeaders, stop: stop, originalURL: url,
-                        currentSource: sourceHint
+                        currentSource: sourceHint, container: link.playbackContainer
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {

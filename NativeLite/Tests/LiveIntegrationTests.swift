@@ -52,7 +52,8 @@ final class LiveIntegrationTests: XCTestCase {
 
         let playback = PlayerPlaybackSession(item: PlayerLaunchItem(
             url: url, title: "Человек-паук: Новый день", subtitle: nil, position: 25, context: nil,
-            currentVoice: match.voice, currentQuality: "1080p", currentSource: "CDN VideoHub"
+            currentVoice: match.voice, currentQuality: "1080p", currentSource: "CDN VideoHub",
+            container: match.playbackContainer
         ))
         let startedAt = ProcessInfo.processInfo.systemUptime
         playback.start()

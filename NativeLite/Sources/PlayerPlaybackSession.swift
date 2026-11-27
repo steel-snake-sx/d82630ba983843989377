@@ -21,6 +21,7 @@ struct PlaybackAlternative: StreamPickerVariant {
     var source: String? = nil
     var preference: PlaybackVariantPreference? = nil
     var headers: [String: String] = [:]
+    var container: PlaybackContainer? = nil
 
     var sourceName: String { source ?? title }
     var group: DetailSourceGroup {
@@ -52,7 +53,7 @@ extension PlaybackAlternative {
         self.init(id: "late-\(link.hashValue)", title: link.title, url: url, voice: link.voice,
                   quality: StreamQuality.declaredLabel(for: link), subtitles: link.nativeSubtitles,
                   source: source, preference: metadata?.preference,
-                  headers: NetworkManager.playbackHeaders(for: url, hint: source))
+                  headers: NetworkManager.playbackHeaders(for: url, hint: source), container: link.playbackContainer)
     }
 }
 
@@ -71,6 +72,7 @@ struct PlayerLaunchItem: Identifiable {
     var stop: (() -> Void)? = nil
     var originalURL: URL? = nil
     var currentSource: String? = nil
+    var container: PlaybackContainer? = nil
 
     var isOffline: Bool { url.isFileURL }
 
@@ -81,7 +83,8 @@ struct PlayerLaunchItem: Identifiable {
         return PlaybackAlternative(
             id: existing?.id ?? "launch", title: existing?.title ?? source ?? title,
             url: original, voice: currentVoice, quality: currentQuality ?? context?.declaredQuality,
-            subtitles: subtitles, source: source, preference: context?.variant, headers: headers
+            subtitles: subtitles, source: source, preference: context?.variant, headers: headers,
+            container: container ?? existing?.container
         )
     }
 }
@@ -222,7 +225,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         didStart = true
         let route = Route(url: item.url, headers: variant.headers.isEmpty
                           ? NetworkManager.playbackHeaders(for: variant.url, hint: variant.title) : variant.headers, stop: item.stop)
-        install(route: route, variant: variant, ffmpeg: Self.prefersFFmpeg(item.url),
+        install(route: route, variant: variant, ffmpeg: Self.prefersFFmpeg(item.url, container: variant.container),
                 resume: PlayerResumeRecovery(position: item.position))
     }
 
@@ -249,7 +252,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         guard failure == .playback || failure == .resume, let old = active else { return }
         failure = nil
         let resume = PlayerResumeRecovery(position: old.resume?.position ?? times.current)
-        install(route: old.route, variant: old.variant, ffmpeg: Self.prefersFFmpeg(old.route.url), resume: resume)
+        install(route: old.route, variant: old.variant,
+                ffmpeg: Self.prefersFFmpeg(old.route.url, container: old.variant.container), resume: resume)
     }
 
     func continueCurrent() {
@@ -381,7 +385,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             let route = await Self.openRoute(for: alternative)
             guard let self, !Task.isCancelled, switchID == id else { route?.close(); return }
             guard let route else { failSwitch(); return }
-            let lane = makeLane(route: route, variant: alternative, ffmpeg: Self.prefersFFmpeg(route.url), attempt: 0)
+            let lane = makeLane(route: route, variant: alternative,
+                                ffmpeg: Self.prefersFFmpeg(route.url, container: alternative.container), attempt: 0)
             candidate = lane
             lane.layer.prepareToPlay()
         }
@@ -714,9 +719,10 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         url.host == "127.0.0.1" || url.host == "localhost"
     }
 
-    private static func prefersFFmpeg(_ url: URL) -> Bool {
+    static func prefersFFmpeg(_ url: URL, container: PlaybackContainer? = nil) -> Bool {
         let ext = url.pathExtension.lowercased()
         if isLoopback(url) && ext != "m3u8" || url.isFileURL && ext == "m3u8" { return true }
+        if container != nil { return false }
         return !["m3u8", "mp4", "m4v", "mov"].contains(ext)
     }
 

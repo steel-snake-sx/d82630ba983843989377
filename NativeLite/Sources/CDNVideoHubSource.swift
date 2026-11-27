@@ -108,7 +108,7 @@ struct CDNVideoHubPlayerSource {
         var links: [MediaLink] = []
         if let hls = sources.hlsUrl.flatMap(httpsURL) {
             links.append(MediaLink(title: "CDNVideoHub · \(voice) · HLS", url: hls.absoluteString,
-                                   voice: voice, quality: "HLS"))
+                                   voice: voice, quality: "HLS", playbackContainer: .hls))
         }
         // Note from online_mod.js: mpeg2kUrl is 4K and mpeg4kUrl is 2K in CDNVideoHub responses.
         let mp4Candidates: [(String?, String)] = [
@@ -124,7 +124,7 @@ struct CDNVideoHubPlayerSource {
         for (raw, label) in mp4Candidates {
             guard let url = raw.flatMap(httpsURL), seenURLs.insert(url.absoluteString).inserted else { continue }
             links.append(MediaLink(title: "CDNVideoHub · \(voice) · \(label)", url: url.absoluteString,
-                                   voice: voice, quality: label))
+                                   voice: voice, quality: label, playbackContainer: .mp4))
         }
         return links
     }

@@ -3,6 +3,18 @@ import XCTest
 @testable import NativeLite
 
 final class PlayerUXTests: XCTestCase {
+    @MainActor
+    func testDeclaredProviderContainersKeepExtensionlessVideoOnAVPlayer() throws {
+        let url = try XCTUnwrap(URL(string: "https://media.example.org/video"))
+        XCTAssertFalse(PlayerPlaybackSession.prefersFFmpeg(url, container: .mp4))
+        XCTAssertFalse(PlayerPlaybackSession.prefersFFmpeg(url, container: .hls))
+        XCTAssertTrue(PlayerPlaybackSession.prefersFFmpeg(url))
+
+        let torrent = try XCTUnwrap(URL(string: "http://127.0.0.1:9010/video.mkv"))
+        XCTAssertTrue(PlayerPlaybackSession.prefersFFmpeg(torrent, container: .mp4))
+        XCTAssertTrue(PlayerPlaybackSession.prefersFFmpeg(URL(fileURLWithPath: "/offline/index.m3u8"), container: .hls))
+    }
+
     func testLandscapeViewportUsesFullWindowAndRotatesControlInsets() {
         let screen = CGSize(width: 414, height: 896)
         let safe = EdgeInsets(top: 44, leading: 0, bottom: 34, trailing: 0)
