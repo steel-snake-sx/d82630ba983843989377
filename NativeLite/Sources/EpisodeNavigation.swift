@@ -62,15 +62,7 @@ struct EpisodeNavigation: Sendable {
         }
 
         func matches(search query: String) -> Bool {
-            let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !query.isEmpty else { return true }
-            let locale = Locale(identifier: "en_US_POSIX")
-            if query.range(of: #"^\d+([.,]\d+)?$"#, options: .regularExpression) != nil,
-               let numeric = Decimal(string: query.replacingOccurrences(of: ",", with: "."), locale: locale) {
-                return number.flatMap { Decimal(string: $0.replacingOccurrences(of: ",", with: "."), locale: locale) } == numeric
-            }
-            return number?.localizedCaseInsensitiveContains(query) == true
-                || title?.localizedStandardContains(query) == true
+            EpisodeSearchQuery(query).matches(number: number, name: title)
         }
     }
 

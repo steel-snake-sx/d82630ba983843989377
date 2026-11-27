@@ -20,17 +20,7 @@ enum PlayerUXRules {
     }
 
     static func episodeMatches(_ query: String, number: String?, name: String?, label: String) -> Bool {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return true }
-        let numeric = #"^[0-9]+(?:[.,][0-9]+)?$"#
-        if query.range(of: numeric, options: .regularExpression) != nil {
-            let locale = Locale(identifier: "en_US_POSIX")
-            let candidate = number ?? label.range(of: #"(?<=Серия )[0-9]+(?:[.,][0-9]+)?"#, options: .regularExpression)
-                .map { String(label[$0]) }
-            return candidate.flatMap { Decimal(string: $0.replacingOccurrences(of: ",", with: "."), locale: locale) }
-                == Decimal(string: query.replacingOccurrences(of: ",", with: "."), locale: locale)
-        }
-        return name?.localizedStandardContains(query) == true || label.localizedStandardContains(query)
+        EpisodeSearchQuery(query).matches(number: number, name: name, label: label)
     }
 
     static let episodePageSize = 100
@@ -39,6 +29,42 @@ enum PlayerUXRules {
         max(1, (count + episodePageSize - 1) / episodePageSize)
     }
 
+}
+
+struct EpisodeSearchQuery {
+    private let text: String
+    private let ordinal: Decimal?
+
+    private static let locale = Locale(identifier: "en_US_POSIX")
+    private static let numberPattern = try! NSRegularExpression(pattern: #"^[0-9]+(?:[.,][0-9]+)?$"#)
+    private static let labelPattern = try! NSRegularExpression(pattern: #"(?<=Серия )[0-9]+(?:[.,][0-9]+)?"#)
+
+    init(_ query: String) {
+        text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        ordinal = Self.capture(Self.numberPattern, in: text).flatMap(Self.decimal)
+    }
+
+    var isEmpty: Bool { text.isEmpty }
+
+    func matches(number: String?, name: String?, label: String? = nil) -> Bool {
+        if isEmpty { return true }
+        if let ordinal {
+            let candidate = number ?? label.flatMap { Self.capture(Self.labelPattern, in: $0) }
+            return candidate.flatMap(Self.decimal) == ordinal
+        }
+        return name?.localizedStandardContains(text) == true || label?.localizedStandardContains(text) == true
+            || number?.localizedCaseInsensitiveContains(text) == true
+    }
+
+    private static func capture(_ pattern: NSRegularExpression, in text: String) -> String? {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = pattern.firstMatch(in: text, range: range), let found = Range(match.range, in: text) else { return nil }
+        return String(text[found])
+    }
+
+    private static func decimal(_ value: String) -> Decimal? {
+        Decimal(string: value.contains(",") ? value.replacingOccurrences(of: ",", with: ".") : value, locale: locale)
+    }
 }
 
 /// Carries the original absolute timestamp across decoder reopens. A shorter

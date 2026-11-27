@@ -336,6 +336,8 @@ struct PlayerEpisodesPanel: View {
     }
 
     var body: some View {
+        let search = EpisodeSearchQuery(query)
+        let visibleChoices = visibleChoices(matching: search)
         DetailSheet(title: "Эпизоды") {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
@@ -395,9 +397,9 @@ struct PlayerEpisodesPanel: View {
     private var inSeason: [PlayerEpisodeChoice] { bySeason[season, default: []] }
     private var queryIsEmpty: Bool { query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var pages: Int { PlayerUXRules.episodePages(inSeason.count) }
-    private var visibleChoices: [PlayerEpisodeChoice] {
-        if !queryIsEmpty {
-            return inSeason.filter { PlayerUXRules.episodeMatches(query, number: $0.number, name: $0.name, label: $0.label) }
+    private func visibleChoices(matching search: EpisodeSearchQuery) -> [PlayerEpisodeChoice] {
+        if !search.isEmpty {
+            return inSeason.filter { search.matches(number: $0.number, name: $0.name, label: $0.label) }
         }
         let offset = min(page, pages - 1) * PlayerUXRules.episodePageSize
         return Array(inSeason.dropFirst(offset).prefix(PlayerUXRules.episodePageSize))

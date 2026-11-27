@@ -713,6 +713,8 @@ struct DetailEpisodeBrowser: View {
     private let pageSize = 100
 
     var body: some View {
+        let search = EpisodeSearchQuery(query)
+        let visible = visibleEpisodes(matching: search)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
@@ -735,7 +737,7 @@ struct DetailEpisodeBrowser: View {
             .padding(.horizontal, 12)
             .frame(minHeight: 44)
             .background(UXColor.surface, in: .rect(cornerRadius: 10))
-            if searching {
+            if !search.isEmpty {
                 Text(visible.isEmpty ? "Серия не найдена" : "Найдено: \(visible.count)")
                     .font(.caption).foregroundStyle(UXColor.muted)
             } else if pageCount > 1 {
@@ -752,11 +754,10 @@ struct DetailEpisodeBrowser: View {
         .onAppear { page = (episodes.firstIndex { $0.id == currentID } ?? 0) / pageSize }
     }
 
-    private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var pageCount: Int { (episodes.count + pageSize - 1) / pageSize }
-    private var visible: [Episode] {
-        searching ? episodes.filter { $0.matches(search: query) }
-            : Array(episodes.dropFirst(page * pageSize).prefix(pageSize))
+    private func visibleEpisodes(matching search: EpisodeSearchQuery) -> [Episode] {
+        guard !search.isEmpty else { return Array(episodes.dropFirst(page * pageSize).prefix(pageSize)) }
+        return episodes.filter { search.matches(number: $0.number, name: $0.title) }
     }
 
     private var rangeControls: some View {
