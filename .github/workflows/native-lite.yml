@@ -42,6 +42,11 @@ jobs:
             -destination "platform=iOS Simulator,id=$ID" -parallel-testing-enabled NO
             -resultBundlePath NativeLite.xcresult CODE_SIGNING_ALLOWED=NO
           )
+          if [[ "$GITHUB_REF_NAME" == native-lite-tests-videohub-compare-* ]]; then
+            args+=(-only-testing:NativeLiteTests/VideoHubPlaybackComparisonTests)
+          else
+            args+=(-skip-testing:NativeLiteTests/VideoHubPlaybackComparisonTests)
+          fi
           if [[ "$GITHUB_REF_NAME" == native-lite-tests-ux-v1.3-focused-* ]]; then
             args+=(
               -only-testing:NativeLiteTests/DetailPlaybackTests
