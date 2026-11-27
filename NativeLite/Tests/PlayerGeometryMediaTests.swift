@@ -40,11 +40,12 @@ final class PlayerGeometryMediaTests: XCTestCase {
         let layer = try XCTUnwrap(play.videoView?.layer as? AVPlayerLayer
             ?? play.videoView?.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while !layer.isReadyForDisplay, play.failure == nil, ContinuousClock.now < deadline {
+        while !(play.isReady && layer.isReadyForDisplay), play.failure == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
         }
-        XCTAssertTrue(play.isReady, "Could not prepare \(size)")
-        XCTAssertTrue(layer.isReadyForDisplay)
+        let failure = play.failure.map { String(describing: $0) } ?? "no playback error"
+        XCTAssertTrue(play.isReady, "Could not prepare \(size): \(failure)")
+        XCTAssertTrue(layer.isReadyForDisplay, "No visible frame for \(size)")
         XCTAssertEqual(layer.player?.currentItem?.presentationSize, size)
         XCTAssertEqual(layer.videoGravity, .resizeAspect)
         let viewport = CGRect(x: 0, y: 0, width: 320, height: 180)
