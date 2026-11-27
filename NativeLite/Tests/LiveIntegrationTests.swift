@@ -27,6 +27,51 @@ final class LiveIntegrationTests: XCTestCase {
         XCTAssertNotNil(httpsURL(links[0].url))
     }
 
+    @MainActor
+    func testLiveCDNVideoHubRecordedMP4PlaysAndSeeks() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let source = CDNVideoHubPlayerSource(session: session)
+        let playlist = try await source.playlist(imdbID: "tt22084616")
+        guard let voice = playlist?.items.first(where: { $0.voiceStudio == "RedHeadSound" }) else {
+            throw XCTSkip("The recorded VideoHub dub is not available on the CI route")
+        }
+        let streams = await source.resolveStreams(for: [voice])
+        guard let match = streams.first(where: { $0.quality == "1080p" }), let url = httpsURL(match.url) else {
+            throw XCTSkip("The recorded VideoHub 1080p rendition is not available on the CI route")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        let (bytes, response) = try await session.bytes(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 206)
+        XCTAssertTrue(http.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes 0-1023/") == true)
+        var rangeLength = 0
+        for try await _ in bytes.prefix(1025) { rangeLength += 1 }
+        XCTAssertEqual(rangeLength, 1024)
+
+        let playback = PlayerPlaybackSession(item: PlayerLaunchItem(
+            url: url, title: "Человек-паук: Новый день", subtitle: nil, position: 25, context: nil,
+            currentVoice: match.voice, currentQuality: "1080p", currentSource: "CDN VideoHub"
+        ))
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        playback.start()
+        defer { playback.close() }
+        try await waitForPlayer("VideoHub resumed and advanced from 25 s", seconds: 35) {
+            playback.isReady && playback.times.current >= 28
+        }
+        let startup = ProcessInfo.processInfo.systemUptime - startedAt
+        if let layer = playback.videoView?.layer as? AVPlayerLayer {
+            try await waitForPlayer("AVPlayerLayer has video") { layer.isReadyForDisplay }
+            XCTAssertGreaterThan(layer.player?.currentItem?.presentationSize.width ?? 0, 0)
+        }
+        playback.seek(to: 90)
+        try await waitForPlayer("VideoHub advanced beyond the seek target", seconds: 30) {
+            playback.times.current > 91
+        }
+        print("VideoHub RedHeadSound 1080p: \(startup)s to resumed playback; seek continued; duration \(playback.times.duration)s")
+    }
+
     func testLiveHDRezkaSearchAndAdvertisedTranslators() async throws {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }

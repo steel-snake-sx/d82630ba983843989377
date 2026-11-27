@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import KSPlayer
 import MediaPlayer
+import os
 import SwiftUI
 import UIKit
 
@@ -91,6 +92,7 @@ struct PlayerLaunchItem: Identifiable {
 /// the original stream.
 @MainActor
 final class PlayerPlaybackSession: NSObject, ObservableObject {
+    private static let playbackTrace = OSSignposter(subsystem: "com.steelsnake.ilampa.lite", category: "Playback")
     struct Times: Equatable {
         var current = 0.0
         var duration = 0.0
@@ -153,17 +155,21 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let variant: PlaybackAlternative
         let ffmpeg: Bool
         let attempt: Int
+        let signpostID: OSSignpostID
+        var lastMetricsAt = 0.0
+        var sawDisplay = false
         var ready = false
         var resume: PlayerResumeRecovery?
         var resumeSeekStarted = false
         var didEnd = false
 
-        init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int) {
+        @MainActor init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int) {
             self.layer = layer
             self.route = route
             self.variant = variant
             self.ffmpeg = ffmpeg
             self.attempt = attempt
+            signpostID = PlayerPlaybackSession.playbackTrace.makeSignpostID()
         }
     }
 
@@ -403,6 +409,9 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         openTask?.cancel()
         candidateReadyTask?.cancel()
         switchTimeout?.cancel()
+        if let candidate {
+            Self.playbackTrace.emitEvent("Switch rollback", id: candidate.signpostID, "failed=\(failed)")
+        }
         retire(candidate, staged: true)
         candidate = nil
         if switchOrigin?.wasPlaying == true { active?.layer.play() }
@@ -425,6 +434,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             isSeeking = false
         }
         let time = PlayerUXRules.absoluteTime(switchOrigin?.seconds ?? times.current, duration: lane.layer.player.duration)
+        Self.playbackTrace.emitEvent("Switch seek", id: lane.signpostID, "position=\(time)")
         guard time > 0 else { completeHandoff(to: lane, at: 0); return }
         guard lane.layer.player.seekable else { failSwitch(); return }
         let id = switchID
@@ -437,6 +447,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     private func completeHandoff(to lane: Lane, at time: Double) {
+        Self.playbackTrace.emitEvent("Switch committed", id: lane.signpostID, "position=\(time)")
         let desiredAudio = audioTracks.first { $0.trackID == audioTrackID || (audioTrackID == nil && $0.isEnabled) }
         let desiredText = subtitleModel.selectedSubtitleInfo?.name
         let desiredExternal = externalSubtitle
@@ -513,7 +524,11 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         if route.url.isFileURL { options.formatContextOptions["protocol_whitelist"] = "file,crypto,data" }
         let layer = KSPlayerLayer(url: route.url, isAutoPlay: false, options: options, delegate: self)
         DebugDiagnosticsStore.log("Плеер", "engine=\(ffmpeg ? "KSMEPlayer" : "KSAVPlayer") urlHost=\(route.url.host ?? "file") ext=\(route.url.pathExtension)")
-        return Lane(layer: layer, route: route, variant: variant, ffmpeg: ffmpeg, attempt: attempt)
+        let lane = Lane(layer: layer, route: route, variant: variant, ffmpeg: ffmpeg, attempt: attempt)
+        let transport = route.url.isFileURL ? "file" : Self.isLoopback(route.url) ? "loopback" : "system"
+        Self.playbackTrace.emitEvent("Open", id: lane.signpostID,
+                                     "engine=\(ffmpeg ? "FFmpeg" : "AVPlayer", privacy: .public) transport=\(transport, privacy: .public) retry=\(attempt)")
+        return lane
     }
 
     private func adoptReadyLane(_ lane: Lane, embeddedName: String?, external: ExternalSubtitle?, audio: (any MediaPlayerTrack)?) {
@@ -740,6 +755,29 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         canUsePiP = false
         isPiPActive = false
     }
+
+    private func samplePlayback(_ lane: Lane, times: Times) {
+        let trace = Self.playbackTrace
+        guard trace.isEnabled else { return }
+        let player = lane.layer.player
+        let av = player as? KSAVPlayer
+        let info = player.dynamicInfo
+        if !lane.sawDisplay && (av?.playerLayer.isReadyForDisplay == true || (info?.displayFPS ?? 0) > 0) {
+            lane.sawDisplay = true
+            trace.emitEvent("Display observed", id: lane.signpostID)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lane.lastMetricsAt >= 10 else { return }
+        lane.lastMetricsAt = now
+        let ahead = max(0, times.buffered - times.current)
+        if let info {
+            trace.emitEvent("FFmpeg metrics", id: lane.signpostID,
+                            "buffer=\(ahead) bytes=\(info.bytesRead) fps=\(info.displayFPS) droppedVideo=\(info.droppedVideoFrameCount) sync=\(info.audioVideoSyncDiff)")
+        } else if let event = av?.player.currentItem?.accessLog()?.events.last {
+            trace.emitEvent("AVPlayer metrics", id: lane.signpostID,
+                            "buffer=\(ahead) bytes=\(event.numberOfBytesTransferred) observedBitrate=\(event.observedBitrate) droppedVideo=\(event.numberOfDroppedVideoFrames) stalls=\(event.numberOfStalls)")
+        }
+    }
 }
 
 extension PlayerPlaybackSession: KSPlayerLayerDelegate {
@@ -784,6 +822,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
         }
         let newTimes = makeTimes(for: active, current: currentTime, duration: totalTime)
         if times != newTimes { times = newTimes }
+        samplePlayback(active, times: newTimes)
         let player = layer.player
         let actualRate = player.playbackRate
         if actualRate.isFinite, actualRate >= 0.5, actualRate <= 2 {
@@ -847,7 +886,13 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
         }
     }
 
-    func player(layer _: KSPlayerLayer, bufferedCount _: Int, consumeTime _: TimeInterval) {}
+    func player(layer: KSPlayerLayer, bufferedCount: Int, consumeTime: TimeInterval) {
+        let trace = Self.playbackTrace
+        guard trace.isEnabled,
+              let lane = active?.layer === layer ? active : candidate,
+              lane.layer === layer else { return }
+        trace.emitEvent("Buffer ready", id: lane.signpostID, "count=\(bufferedCount) elapsed=\(consumeTime)")
+    }
 }
 
 extension PlayerPlaybackSession: AVPictureInPictureControllerDelegate {
