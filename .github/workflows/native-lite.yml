@@ -171,6 +171,33 @@ jobs:
           if [ -d NativeLite.xcresult ]; then
             ditto -c -k --keepParent NativeLite.xcresult NativeLite.xcresult.zip
           fi
+      - name: Summarize executed XCTest suites
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/test-summaries
+          {
+            printf '### XCTest results\n\n| Result bundle | Passed | Failed | Skipped |\n|---|---:|---:|---:|\n'
+            shopt -s nullglob
+            for bundle in NativeLite.xcresult build/ux-review/*.xcresult; do
+              [[ -d "$bundle" ]] || continue
+              label=$(basename "$bundle" .xcresult)
+              summary="build/test-summaries/$label.json"
+              if xcrun xcresulttool get test-results summary --path "$bundle" > "$summary"; then
+                python3 -c 'import json,sys
+          result = json.load(open(sys.argv[2]))
+          print("|", sys.argv[1], "|", result.get("passedTests", "—"), "|", result.get("failedTests", "—"), "|", result.get("skippedTests", "—"), "|")' "$label" "$summary"
+              else
+                printf '| %s | — | — | — |\n' "$label"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: test-summaries-${{ github.run_id }}
+          path: NativeLite/build/test-summaries/*.json
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-')) }}
         with:

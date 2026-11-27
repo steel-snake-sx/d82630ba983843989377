@@ -249,5 +249,6 @@ extension View {
     func uxSubnavigation(_ title: String, back: String) -> some View {
         toolbar(.hidden, for: .navigationBar)
             .safeAreaInset(edge: .top, spacing: 0) { UXBackBar(title: title, back: back) }
+            .background { UXInteractiveBack().allowsHitTesting(false).accessibilityHidden(true) }
     }
 }

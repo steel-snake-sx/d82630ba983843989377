@@ -88,6 +88,7 @@ struct WatchContext {
     var episodeRequest: PlayerEpisodeRequest? = nil
     var startingSubtitles: PlayerSubtitlePreference? = nil
     var fillsVideo = false
+    var prefetchNext: ((PlaybackVariantPreference) async -> Void)? = nil
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 

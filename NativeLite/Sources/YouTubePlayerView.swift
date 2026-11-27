@@ -101,6 +101,12 @@ struct YouTubePlayerView: View {
     var body: some View {
         playerEvents
             .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
+            .task(id: playback.isReady ? playback.continuityPreference : nil, priority: .utility) {
+                guard playback.isReady, let preference = playback.continuityPreference,
+                      let prefetch = item.context?.prefetchNext else { return }
+                do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                await prefetch(preference)
+            }
             .onChange(of: subtitleDelay, initial: true) { _, delay in playback.setSubtitleDelay(delay) }
             .onChange(of: mediaSkipMode, initial: true) { _, mode in playback.setSkipMode(mode) }
             .onChange(of: qualityFilterData) { _, _ in

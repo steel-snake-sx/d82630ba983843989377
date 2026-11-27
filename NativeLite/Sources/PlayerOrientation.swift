@@ -224,12 +224,17 @@ struct PlayerSceneProbe: UIViewRepresentable {
 
     final class Probe: UIView {
         var onScene: ((UIWindowScene) -> Void)?
+        private var notificationScheduled = false
         override func didMoveToWindow() { super.didMoveToWindow(); notify() }
         override func layoutSubviews() { super.layoutSubviews(); notify() }
 
         func notify() {
+            guard !notificationScheduled, window != nil else { return }
+            notificationScheduled = true
             DispatchQueue.main.async { [weak self] in
-                guard let self, let scene = window?.windowScene else { return }
+                guard let self else { return }
+                notificationScheduled = false
+                guard let scene = window?.windowScene else { return }
                 onScene?(scene)
             }
         }

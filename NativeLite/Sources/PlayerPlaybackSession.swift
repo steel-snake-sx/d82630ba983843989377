@@ -179,6 +179,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let ffmpeg: Bool
         let attempt: Int
         let signpostID: OSSignpostID
+        let openedAt = ProcessInfo.processInfo.systemUptime
         var lastMetricsAt = 0.0
         var sawDisplay = false
         var ready = false
@@ -206,6 +207,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var candidateReadyTask: Task<Void, Never>?
     private var switchTimeout: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
+    private var seekTimeout: Task<Void, Never>?
     private var nativeSubtitleGroup: (item: AVPlayerItem, group: AVMediaSelectionGroup)?
     private var externalTimeline: ExternalSubtitleTimeline?
     private var subtitleDelay = 0.0
@@ -290,6 +292,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         candidateReadyTask?.cancel()
         switchTimeout?.cancel()
         subtitleTask?.cancel()
+        seekTimeout?.cancel()
         detachPiP()
         subtitleModel.selectedSubtitleInfo = nil
         subtitleModel.url = nil
@@ -367,9 +370,22 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let id = seekID
         let atEnd = times.duration > 0 && target >= times.duration
         let seekTime = atEnd ? max(0, target - 0.1) : target
+        seekTimeout?.cancel()
+        seekTimeout = Task { @MainActor [weak self, weak lane] in
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            guard let self, let lane, active === lane, seekID == id else { return }
+            seekID = UUID()
+            isSeeking = false
+            queuedSeek = nil
+            DebugDiagnosticsStore.log("Плеер", "seek=timeout engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
+            let position = awaitingResumeTick ?? lane.layer.player.currentPlaybackTime
+            times.current = PlayerUXRules.absoluteTime(position, duration: times.duration)
+            if wantsPlayback { lane.layer.play() } else { lane.layer.pause() }
+        }
         lane.layer.seek(time: seekTime, autoPlay: false) { [weak self, weak lane] success in
             Task { @MainActor [weak self, weak lane] in
                 guard let self, let lane, active === lane, seekID == id else { return }
+                seekTimeout?.cancel()
                 if let queuedSeek {
                     performSeek(queuedSeek, in: lane)
                     return
@@ -554,6 +570,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             captureProgress()
             active?.layer.pause()
             seekID = UUID()
+            seekTimeout?.cancel()
             queuedSeek = nil
             isSeeking = false
         }
@@ -604,6 +621,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         isBuffering = true
         isPlaying = false
         seekID = UUID()
+        seekTimeout?.cancel()
         isSeeking = false
         queuedSeek = nil
         awaitingResumeTick = nil
@@ -916,14 +934,17 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     private func samplePlayback(_ lane: Lane, times: Times) {
         let trace = Self.playbackTrace
-        guard trace.isEnabled else { return }
+        guard !lane.sawDisplay || trace.isEnabled else { return }
         let player = lane.layer.player
         let av = player as? KSAVPlayer
         let info = player.dynamicInfo
         if !lane.sawDisplay && (av?.playerLayer.isReadyForDisplay == true || (info?.displayFPS ?? 0) > 0) {
             lane.sawDisplay = true
+            let milliseconds = Int((ProcessInfo.processInfo.systemUptime - lane.openedAt) * 1_000)
+            DebugDiagnosticsStore.log("Плеер", "first_frame_ms=\(milliseconds) engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
             trace.emitEvent("Display observed", id: lane.signpostID)
         }
+        guard trace.isEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lane.lastMetricsAt >= 10 else { return }
         lane.lastMetricsAt = now
@@ -955,6 +976,8 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
             switch state {
             case .readyToPlay where !active.ready:
                 active.ready = true
+                let milliseconds = Int((ProcessInfo.processInfo.systemUptime - active.openedAt) * 1_000)
+                DebugDiagnosticsStore.log("Плеер", "metadata_ms=\(milliseconds) engine=\(active.ffmpeg ? "FFmpeg" : "AVPlayer")")
                 waitForSeekRange(in: active, staging: false)
             case .buffering, .bufferFinished:
                 guard isReady, !active.didEnd else { return }

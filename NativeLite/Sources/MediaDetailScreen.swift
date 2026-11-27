@@ -65,6 +65,7 @@ struct MediaDetailScreen: View {
     @State private var launchingPlayback = false
     @State private var continuation: Continuation?
     @State private var unavailableContinuation: Episode.ID?
+    @State private var prefetchedEpisode: PrefetchedEpisode?
     @State private var chosenVariant: Variant?
     @State private var choseManually = false
     @State private var previousVariant: Variant?
@@ -198,6 +199,13 @@ struct MediaDetailScreen: View {
     }
     private var latestVariant: PlaybackVariantPreference? {
         watchRecords.first { $0.variant != nil && CatalogIdentity.matches($0.item, item) }?.variant
+    }
+
+    private struct PrefetchedEpisode {
+        let request: Lookup
+        let source: PlaybackVariantPreference.Source
+        let variants: [Variant]
+        let fetchedAt = Date()
     }
 
     private var tmdbTitle: CatalogCredits.TMDBTitle? { .init(item: item) }
@@ -1061,13 +1069,28 @@ struct MediaDetailScreen: View {
         }()
         let previous = step(to: neighbors.previous, from: episode.id)
         let next = step(to: neighbors.next, from: episode.id)
+        let prefetch: ((PlaybackVariantPreference) async -> Void)? = neighbors.next.map { target in
+            { preference in await prefetchEpisode(target, after: episode.id, preference: preference) }
+        }
         return WatchContext(item: item, episodeID: episode.id.historyID, episodeLabel: episode.historyLabel,
                              episodeChoices: choices,
                             variant: preference, declaredQuality: variant.quality,
                             playerVariantMetadata: metadata, previousEpisodeWithVariant: previous,
                               nextEpisodeWithVariant: next, liveAlternatives: liveAlternatives,
                               startingSpeed: transition?.speed, episodeRequest: transition?.request,
-                              startingSubtitles: transition?.subtitles, fillsVideo: transition?.fillsVideo ?? false)
+                              startingSubtitles: transition?.subtitles, fillsVideo: transition?.fillsVideo ?? false,
+                              prefetchNext: prefetch)
+    }
+
+    private func prefetchEpisode(_ id: Episode.ID, after current: Episode.ID, preference: PlaybackVariantPreference) async {
+        guard selection.episode == current, let episode = navigation.episode(id) else { return }
+        let request = lookup(for: id)
+        if localVariants(for: request).contains(where: { $0.preference == preference }) { return }
+        if let cached = prefetchedEpisode, cached.request == request, cached.source == preference.source,
+           Date().timeIntervalSince(cached.fetchedAt) < 45 { return }
+        let matches = await variants(for: episode, source: preference.source)
+        guard !Task.isCancelled, selection.episode == current, request == lookup(for: id), !matches.isEmpty else { return }
+        prefetchedEpisode = PrefetchedEpisode(request: request, source: preference.source, variants: matches)
     }
 
     private func playableAlternatives(in variants: [Variant]) -> [MediaLink] {
@@ -1137,7 +1160,12 @@ struct MediaDetailScreen: View {
         guard selection.episode == target else { return }
         continuation = Continuation(target: target, transition: transition, attemptsLeft: attempts - 1)
         let request = lookup
-        continuePlayback(for: request, resolved: [], exactOnly: true)
+        let warmed = prefetchedEpisode.flatMap { entry in
+            entry.request == request && entry.source == transition.preference?.source &&
+                Date().timeIntervalSince(entry.fetchedAt) < 45 ? entry.variants : nil
+        } ?? []
+        prefetchedEpisode = nil
+        continuePlayback(for: request, resolved: warmed, exactOnly: true)
         if request.needsResolution { startResolution(request) }
         else { continuePlayback(for: request, resolved: []) }
     }
