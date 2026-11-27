@@ -167,10 +167,10 @@ struct DetailSourcePresentation: Equatable, Sendable {
 
     init(_ variants: [DetailVariant], pending: Set<DetailSourceGroup>,
          settings: DisplayQualitySettings, unfiltered: Bool) {
-        let online = variants.filter { !$0.isTorrent }
-        visible = unfiltered ? online : DisplayQualityFilter.apply(
+        let online = DetailVariant.uniqueDisplayedStreams(variants.filter { !$0.isTorrent })
+        visible = unfiltered ? online : DisplayQualityFilter.filterBySettings(
             online, settings: settings, source: { $0.source.label }, voice: \.voice,
-            quality: \.quality, url: { $0.link.url }
+            quality: \.quality, sourceIdentity: { $0.group.key }
         )
         let byGroup = Dictionary(grouping: online, by: \.group)
         let shown = Dictionary(grouping: visible, by: \.group)
@@ -202,7 +202,8 @@ struct DetailSourcePresentation: Equatable, Sendable {
             } else if !unfiltered && permitted.contains(where: { !settings.permitsExplicit($0.quality, source: $0.source.label) }) {
                 "Исключение качества"
             } else { nil }
-            let highest = entries.filter { $0.height != nil }.max {
+            let offered = permitted.isEmpty ? entries : permitted
+            let highest = offered.filter { $0.height != nil }.max {
                 ($0.height ?? 0, $0.quality ?? "") < ($1.height ?? 0, $1.quality ?? "")
             }
             let voiceCount = Set(entries.compactMap { $0.voice == nil ? nil : $0.voiceKey }).count
@@ -401,6 +402,8 @@ struct DetailSourceSheet<Variant: StreamPickerVariant>: View {
     var playSymbol: (Variant) -> String
     var onSelect: ((Variant) -> Void)? = nil
     var onDownload: ((Variant) -> Void)? = nil
+    var toggleHidden: (() -> Void)? = nil
+    var showingHidden = false
     @State private var choice: Variant?
 
     private var selected: Variant? { choice ?? initial ?? best(candidates) }
@@ -451,6 +454,11 @@ struct DetailSourceSheet<Variant: StreamPickerVariant>: View {
                 Text("Можно выбрать качество вне фильтра просмотра.")
                     .font(.footnote).foregroundStyle(UXColor.muted)
             }
+            if let toggleHidden {
+                Button(showingHidden ? "Скрыть по фильтру" : "Показать скрытые качества", action: toggleHidden)
+                    .font(.subheadline.weight(.medium))
+                    .frame(minHeight: 44)
+            }
         } footer: {
             if let selected {
                 VStack(spacing: 4) {
@@ -470,6 +478,9 @@ struct DetailSourceSheet<Variant: StreamPickerVariant>: View {
             }
         }
         .onAppear { if choice == nil { choice = selected } }
+        .onChange(of: candidates) { _, options in
+            if let choice, !options.contains(choice) { self.choice = options.contains(where: { $0 == initial }) ? initial : best(options) }
+        }
         .sensoryFeedback(.selection, trigger: choice)
     }
 
@@ -570,7 +581,11 @@ struct DetailSourceSheet<Variant: StreamPickerVariant>: View {
 struct DetailTorrentSheet: View {
     let variants: [DetailVariant]
     let play: (DetailVariant) -> Void
-    @State private var sortBySeeds = true
+    private enum Sort: String, CaseIterable {
+        case availability = "По доступности", seeds = "По сидам", quality = "По качеству"
+    }
+    @State private var sort = Sort.availability
+    @State private var history = [String: TorrentAvailability.Observation]()
 
     var body: some View {
         DetailSheet(title: "Торренты") {
@@ -578,22 +593,29 @@ struct DetailTorrentSheet: View {
                 Text("Раздач: \(variants.count)").font(.subheadline).foregroundStyle(UXColor.muted)
                 Spacer(minLength: 8)
                 Menu {
-                    Button("По сидам") { sortBySeeds = true }
-                    Button("По качеству") { sortBySeeds = false }
+                    ForEach(Sort.allCases, id: \.self) { option in
+                        Button { sort = option } label: {
+                            if option == sort { Label(option.rawValue, systemImage: "checkmark") }
+                            else { Text(option.rawValue) }
+                        }
+                    }
                 } label: {
-                    Label(sortBySeeds ? "По сидам" : "По качеству", systemImage: "arrow.up.arrow.down")
+                    Label(sort.rawValue, systemImage: "arrow.up.arrow.down")
                         .font(.subheadline).frame(minHeight: 44)
                 }
                 .accessibilityLabel("Порядок раздач")
-                .accessibilityValue(sortBySeeds ? "По сидам" : "По качеству")
+                .accessibilityValue(sort.rawValue)
             }
+            Text("Сиды указаны каталогом. Доступность подтверждается только при подключении.")
+                .font(.footnote).foregroundStyle(UXColor.muted)
             #if !NATIVE_TORRENT
             Text("В этой сборке торрент-движок не подключён.").font(.footnote).foregroundStyle(UXColor.muted)
             #endif
             UXGroup {
                 ForEach(Array(ordered.enumerated()), id: \.element.id) { index, variant in
                     if index > 0 { UXRule() }
-                    let subtitle = [variant.source.label, variant.voice, formatDetails(variant.link.title)]
+                    let subtitle = [variant.source.label, variant.voice, formatDetails(variant.link.title),
+                                    observation(variant).map { $0.transferred ? "Данные получены ранее" : "Ранее не найдено" }]
                         .compactMap { $0 }.joined(separator: " · ")
                     DetailSourceRow(title: variant.link.title, subtitle: subtitle, symbol: "arrow.down.to.line",
                                     badge: variant.height.map { "\($0)p" }) { play(variant) }
@@ -603,25 +625,33 @@ struct DetailTorrentSheet: View {
                 }
             }
         } footer: { EmptyView() }
+        .onAppear { history = TorrentAvailability.recent() }
     }
 
     private var ordered: [DetailVariant] {
-        variants.enumerated().sorted { a, b in
-            let l = a.element, r = b.element
-            let s1 = seeds(l) ?? -1, s2 = seeds(r) ?? -1
-            let h1 = l.height ?? 0, h2 = r.height ?? 0
-            if sortBySeeds, s1 != s2 { return s1 > s2 }
-            if h1 != h2 { return h1 > h2 }
-            if s1 != s2 { return s1 > s2 }
-            return a.offset < b.offset
-        }.map(\.element)
+        variants.enumerated().map { index, variant in
+            let observation = observation(variant)
+            let evidence = observation.map { $0.transferred ? 1 : -1 } ?? 0
+            return (index: index, variant: variant, evidence: evidence, seeds: seeds(variant) ?? -1, height: variant.height ?? 0)
+        }.sorted { left, right in
+            if sort == .availability, left.evidence != right.evidence { return left.evidence > right.evidence }
+            if sort != .quality, left.seeds != right.seeds { return left.seeds > right.seeds }
+            if left.height != right.height { return left.height > right.height }
+            if left.seeds != right.seeds { return left.seeds > right.seeds }
+            return left.index < right.index
+        }.map(\.variant)
     }
+
+    private func observation(_ variant: DetailVariant) -> TorrentAvailability.Observation? {
+        guard let url = URL(string: variant.link.url), let id = TorrentAvailability.identifier(for: url) else { return nil }
+        return history[id]
+    }
+
+    private static let seedPattern = try! NSRegularExpression(pattern: #"(?i)(?:\bS:|👤|сид(?:ов)?\s*:|seed(?:s|ers)?\s*:?)\s*(\d+)"#)
 
     private func seeds(_ variant: DetailVariant) -> Int? {
         let raw = [variant.voice, variant.link.title].compactMap { $0 }.joined(separator: "\n")
-        let pattern = #"(?i)(?:\bS:|👤|сид(?:ов)?\s*:|seed(?:s|ers)?\s*:?)\s*(\d+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+        guard let match = Self.seedPattern.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
               let range = Range(match.range(at: 1), in: raw) else { return nil }
         return Int(raw[range])
     }

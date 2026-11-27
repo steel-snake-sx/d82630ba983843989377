@@ -44,12 +44,14 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
     var includeNearestLower: Bool = true
     var preferredHeight: Int? = 1080
     var includeUnknown = true
+    var hide1080pUltra = false
     var sourceOrder = Self.standardSources
     var sourceRules: [String: SourceQualityRule] = [:]
     var sourceSort: SourceSortMode = .quality
 
     private enum CodingKeys: String, CodingKey {
-        case showAll, selectedHeights, includeNearestLower, preferredHeight, includeUnknown, sourceOrder, sourceRules, sourceSort
+        case showAll, selectedHeights, includeNearestLower, preferredHeight, includeUnknown, hide1080pUltra
+        case sourceOrder, sourceRules, sourceSort
     }
 
     init(showAll: Bool = true, selectedHeights: [Int] = [1080, 720], includeNearestLower: Bool = true) {
@@ -65,6 +67,7 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
         includeNearestLower = try values.decodeIfPresent(Bool.self, forKey: .includeNearestLower) ?? true
         if !values.contains(.includeUnknown), selectedHeights.isEmpty { showAll = true }
         includeUnknown = try values.decodeIfPresent(Bool.self, forKey: .includeUnknown) ?? true
+        hide1080pUltra = try values.decodeIfPresent(Bool.self, forKey: .hide1080pUltra) ?? false
         preferredHeight = values.contains(.preferredHeight) ? try values.decodeIfPresent(Int.self, forKey: .preferredHeight) : 1080
         let order = try values.decodeIfPresent([String].self, forKey: .sourceOrder) ?? []
         var seen = Set<String>()
@@ -80,6 +83,7 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
         try values.encode(includeNearestLower, forKey: .includeNearestLower)
         try values.encode(preferredHeight, forKey: .preferredHeight)
         try values.encode(includeUnknown, forKey: .includeUnknown)
+        try values.encode(hide1080pUltra, forKey: .hide1080pUltra)
         try values.encode(sourceOrder, forKey: .sourceOrder)
         try values.encode(sourceRules, forKey: .sourceRules)
         try values.encode(sourceSort, forKey: .sourceSort)
@@ -150,6 +154,7 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
     }
 
     func permitsExplicit(_ quality: String?, source: String) -> Bool {
+        guard !hidesRendition(quality) else { return false }
         guard let height = DisplayQualityFilter.height(from: quality) else { return includeUnknown }
         return allowedHeights(for: source)?.contains(height) ?? true
     }
@@ -170,6 +175,11 @@ enum DisplayQualityFilter {
     /// Returns `nil` for adaptive master playlists (`"HLS"`, `"Auto"`, unspecified).
     static func height(from label: String?) -> Int? {
         StreamQuality.declaredHeight(of: label)
+    }
+
+    func hidesRendition(_ quality: String?) -> Bool {
+        hide1080pUltra && DisplayQualityFilter.height(from: quality) == 1080
+            && DisplayQualityFilter.renditionKey(quality ?? "").split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains("ultra")
     }
 
     /// Removes duplicate streams (same normalized source, voice, resolution/quality, and canonical URL).
@@ -233,7 +243,8 @@ enum DisplayQualityFilter {
         quality: (Element) -> String?,
         sourceIdentity: ((Element) -> String)? = nil
     ) -> [Element] {
-        if settings.showAll, settings.includeUnknown, settings.sourceRules.values.allSatisfy({ $0.selectedHeights == nil }) {
+        if settings.showAll, settings.includeUnknown, !settings.hide1080pUltra,
+           settings.sourceRules.values.allSatisfy({ $0.selectedHeights == nil }) {
             return items
         }
         let buckets = Dictionary(grouping: items.indices) { index in
@@ -245,7 +256,11 @@ enum DisplayQualityFilter {
         for indices in buckets.values {
             let label = source(items[indices[0]])
             let allowed = settings.allowedHeights(for: label).map { Set($0) }
-            let candidates = indices.map { (index: $0, height: height(from: quality(items[$0]))) }
+            let candidates = indices.compactMap { index -> (index: Int, height: Int?)? in
+                let label = quality(items[index])
+                guard !settings.hidesRendition(label) else { return nil }
+                return (index, height(from: label))
+            }
             let exact = candidates.filter { candidate in
                 candidate.height.map { allowed?.contains($0) ?? true } ?? false
             }
@@ -289,6 +304,8 @@ struct QualitySettingsView: View {
                 }.uxPreferenceControl()
                 UXRule()
                 Toggle("Неизвестное качество", isOn: bind(\.includeUnknown)).uxPreferenceControl()
+                UXRule()
+                Toggle("Скрывать 1080p Ultra", isOn: bind(\.hide1080pUltra)).uxPreferenceControl()
                 UXRule()
                 NavigationLink {
                     QualityExceptionsView()

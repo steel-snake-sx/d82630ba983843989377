@@ -56,6 +56,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
     // Most recently started range first, but keep deadlines for older live
     // requests (for example, a demuxer reading a header and tail together).
     private var httpReads: [(transfer: UUID, offset: Int64)] = []
+    private var recordedTransfer = false
 
     private init(handle: OpaquePointer, scratch: URL, metadataKey: String?) {
         self.handle = handle
@@ -143,6 +144,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             try await Task.sleep(for: .milliseconds(300))
         }
         DebugDiagnosticsStore.log("Торренты", "metadata=timeout connectedPeer=\(reachedPeer)")
+        if let metadataKey { TorrentAvailability.record(metadataKey, transferred: false) }
         throw reachedPeer ? Failure.noMetadata : Failure.noPeers
     }
 
@@ -272,6 +274,10 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                 if self.activeHandle == nil {
                     continuation.resume(returning: .failed(-3))
                 } else if bytes > 0, bytes <= cap {
+                    if !self.recordedTransfer, let metadataKey = self.metadataKey {
+                        self.recordedTransfer = true
+                        TorrentAvailability.record(metadataKey, transferred: true)
+                    }
                     let chunk = self.buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: Int(bytes)) }
                     continuation.resume(returning: .data(chunk))
                 } else if bytes == 0 {

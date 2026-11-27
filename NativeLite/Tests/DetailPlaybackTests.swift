@@ -101,6 +101,17 @@ final class DetailPlaybackTests: XCTestCase {
         XCTAssertEqual(combined.last?.seconds, 500)
     }
 
+    func testUltraCanBeHiddenWithoutRemovingStandard1080p() throws {
+        let regular = variant(source: .online(name: "HDRezka"), voice: "Studio", quality: "1080p", url: "1")
+        let ultra = variant(source: .online(name: "HDRezka"), voice: "Studio", quality: "1080p Ultra", url: "1")
+        var settings = DisplayQualitySettings()
+        settings.hide1080pUltra = true
+        let bytes = try JSONEncoder().encode(settings)
+        let reloaded = try JSONDecoder().decode(DisplayQualitySettings.self, from: bytes)
+        XCTAssertEqual(DetailSourcePresentation([regular, ultra], pending: [], settings: reloaded, unfiltered: false).visible, [regular])
+        XCTAssertEqual(DetailSourcePresentation([regular, ultra], pending: [], settings: reloaded, unfiltered: true).visible, [regular, ultra])
+    }
+
     private func alternateAddon() -> DetailVariant {
         variant(source: .addon(manifestDigest: "fixture", name: "Kodik"), voice: "AniDUB", quality: "1080p Ultra", url: "2")
     }

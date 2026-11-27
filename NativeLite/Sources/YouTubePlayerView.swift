@@ -38,6 +38,9 @@ struct YouTubePlayerView: View {
     @AppStorage("auto_next_duration") private var autoNextDuration = 10
     @AppStorage("player-subtitle-delay-v1") private var subtitleDelay = 0.0
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
+    @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
+    @State private var qualitySettings = DisplayQualitySettings.load()
+    @State private var showsHiddenQuality = false
 
     let item: PlayerLaunchItem
     let session: URLSession
@@ -100,6 +103,10 @@ struct YouTubePlayerView: View {
             .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
             .onChange(of: subtitleDelay, initial: true) { _, delay in playback.setSubtitleDelay(delay) }
             .onChange(of: mediaSkipMode, initial: true) { _, mode in playback.setSkipMode(mode) }
+            .onChange(of: qualityFilterData) { _, _ in
+                qualitySettings = DisplayQualitySettings.load()
+                showsHiddenQuality = false
+            }
             .sheet(item: $sheet, onDismiss: {
                 if let queuedPanel {
                     sheet = queuedPanel
@@ -709,13 +716,22 @@ struct YouTubePlayerView: View {
     }
 
     private func streamPicker(_ title: String, candidates: [PlaybackAlternative]) -> some View {
-        DetailSourceSheet(title: title, subtitle: "Сейчас: \(sourceLine)", candidates: candidates,
+        let visible = DisplayQualityFilter.filterBySettings(candidates, settings: qualitySettings,
+                                                            source: \.sourceName, voice: \.voice, quality: \.quality,
+                                                            sourceIdentity: { $0.group.key })
+        let selected = playback.variant
+        let hasHidden = candidates.contains { candidate in
+            candidate != selected && !visible.contains(candidate)
+        }
+        let options = showsHiddenQuality ? candidates : [selected] + visible.filter { $0 != selected }
+        return DetailSourceSheet(title: title, subtitle: "Сейчас: \(sourceLine)", candidates: options,
                           initial: playback.variant, best: { $0.first }, active: playback.variant,
                           onPlay: { choice in
                               sheet = nil
                               playback.beginSwitch(to: choice)
                           },
-                          playTitle: { _ in "Переключить" }, playSymbol: { _ in "arrow.triangle.2.circlepath" })
+                          playTitle: { _ in "Переключить" }, playSymbol: { _ in "arrow.triangle.2.circlepath" },
+                          toggleHidden: hasHidden ? { showsHiddenQuality.toggle() } : nil, showingHidden: showsHiddenQuality)
     }
 
     private func panelNavigation<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

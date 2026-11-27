@@ -850,9 +850,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let hint = alternative.sourceName
         let headers = alternative.headers.isEmpty ? NetworkManager.playbackHeaders(for: url, hint: hint) : alternative.headers
         if StreamProxyServer.shouldProxy(url: url, sourceHint: hint) {
-            let routedSession = RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: hint)
             do {
-                let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: hint, session: routedSession,
+                let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: hint,
                                                               container: alternative.container)
                 return Route(url: proxy.localMasterURL, headers: headers, stop: { proxy.stop() })
             } catch {
