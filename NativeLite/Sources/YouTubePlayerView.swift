@@ -281,7 +281,7 @@ struct YouTubePlayerView: View {
                 .scaleEffect(transform.scale)
                 .offset(transform.offset)
                 .accessibilityHidden(true)
-            gestureSurface(zoom: zoom)
+            gestureSurface()
             PlayerSubtitleOverlay(model: playback.subtitleModel, external: playback.externalCaption,
                                   padding: (controlsVisible && !screenLocked ? 92 : 18) + safe.bottom)
                 .padding(.leading, safe.leading)
@@ -336,6 +336,7 @@ struct YouTubePlayerView: View {
             }
         }
         .frame(width: zoom.viewport.width, height: zoom.viewport.height)
+        .simultaneousGesture(viewportGestures(zoom: zoom, safe: safe))
         .foregroundStyle(.white)
         .buttonStyle(.plain)
         .clipped()
@@ -363,7 +364,7 @@ struct YouTubePlayerView: View {
         }
     }
 
-    private func gestureSurface(zoom: PlayerZoom.Geometry) -> some View {
+    private func gestureSurface() -> some View {
         GeometryReader { geometry in
             Rectangle().fill(.clear).contentShape(Rectangle())
             .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
@@ -376,23 +377,35 @@ struct YouTubePlayerView: View {
                     else { toggleControls() }
                 }
             })
-            .simultaneousGesture(MagnifyGesture().simultaneously(with: DragGesture(minimumDistance: 26))
-                .updating($pinch) { value, pinch, _ in
-                    if let value = value.first { pinch = value }
-                }
-                .onChanged { _ in hideTask?.cancel() }
-                .onEnded { value in
-                    defer { scheduleHide() }
-                    guard !screenLocked else { return }
-                    if let pinch = value.first {
-                        finishPinch(pinch, in: zoom)
-                    } else if let drag = value.second, abs(drag.translation.height) > 42,
-                              abs(drag.translation.height) > 1.45 * abs(drag.translation.width) {
-                        playerRotation.setLandscape(drag.translation.height < 0)
-                    }
-                })
         }
-            .accessibilityHidden(true)
+        .accessibilityHidden(true)
+    }
+
+    private func viewportGestures(zoom: PlayerZoom.Geometry, safe: EdgeInsets) -> some Gesture {
+        // Both fingers may land over controls, so the stage owns the pinch.
+        // Combining it with the drag prevents a vertical pinch from rotating.
+        MagnifyGesture().simultaneously(with: DragGesture(minimumDistance: 26))
+            .updating($pinch) { value, pinch, _ in
+                if let value = value.first { pinch = value }
+            }
+            .onChanged { _ in hideTask?.cancel() }
+            .onEnded { value in
+                defer { scheduleHide() }
+                guard !screenLocked else { return }
+                if let pinch = value.first {
+                    finishPinch(pinch, in: zoom)
+                    return
+                }
+                guard let drag = value.second, abs(drag.translation.height) > 42,
+                      abs(drag.translation.height) > 1.45 * abs(drag.translation.width) else { return }
+                if controlsVisible {
+                    // Reserve the top controls and the whole scrubber/footer.
+                    let start = drag.startLocation.y
+                    guard scrubTime == nil, start > safe.top + 68,
+                          start < zoom.viewport.height - safe.bottom - 120 else { return }
+                }
+                playerRotation.setLandscape(drag.translation.height < 0)
+            }
     }
 
     private func controls(landscape: Bool, width: CGFloat) -> some View {
@@ -880,6 +893,7 @@ struct YouTubePlayerView: View {
                         videoZoom = nil
                         sheet = nil
                     }
+                    .accessibilityValue(videoZoom != nil ? "Приближено" : playback.isFilling ? "Заполнен экран" : "Исходный размер")
                     Button("Блокировка управления", systemImage: "lock") { sheet = nil; screenLocked = true; scheduleHide() }
                     if canPickSource {
                         Button("Источник", systemImage: "point.3.connected.trianglepath.dotted") { openPanelAfterSettings(.sources) }

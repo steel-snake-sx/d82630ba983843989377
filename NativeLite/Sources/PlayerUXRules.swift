@@ -77,7 +77,8 @@ struct PlayerZoom: Equatable {
         }
 
         func settled(_ zoom: PlayerZoom, by amount: CGFloat, wasFit: Bool, wasFill: Bool) -> Settlement {
-            if zoom.scale <= 1.02 || (amount <= 0.92 && (wasFill || zoom.scale <= fillScale * 1.02)) {
+            if zoom.scale <= 1.02 || (wasFill && amount <= 0.95) ||
+                (amount <= 0.92 && zoom.scale <= fillScale * 1.02) {
                 return .fit
             }
             if wasFit && fillScale > 1.02 && amount >= 1.08 && zoom.scale <= fillScale * 1.25 {

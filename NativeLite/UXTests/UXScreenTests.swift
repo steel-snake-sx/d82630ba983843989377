@@ -379,10 +379,12 @@ final class UXScreenTests: XCTestCase {
         app.pinch(withScale: 1.15, velocity: 1)
         app.buttons["Параметры плеера"].tap()
         XCTAssertTrue(fit.waitForExistence(timeout: 6))
+        XCTAssertEqual(fit.value as? String, "Заполнен экран")
         app.buttons["Готово"].tap()
         app.pinch(withScale: 0.80, velocity: -1)
         app.buttons["Параметры плеера"].tap()
         XCTAssertTrue(fill.waitForExistence(timeout: 6))
+        XCTAssertEqual(fill.value as? String, "Исходный размер")
         app.buttons["Готово"].tap()
         rotate.tap()
         XCUIDevice.shared.orientation = .landscapeRight
