@@ -17,6 +17,30 @@ struct PlayerEpisodeChoice: Identifiable {
     var selectWithVariant: ((EpisodePlaybackTransition) -> Void)? = nil
 }
 
+@MainActor
+final class PlayerEpisodeRequest {
+    var isCancelled = false
+    var onUnavailable: (([DetailVariant], @escaping (DetailVariant) -> Void) -> Void)?
+    var onFailure: ((String) -> Void)?
+    var onCancel: (() -> Void)?
+
+    func cancel() {
+        guard !isCancelled else { return }
+        isCancelled = true
+        let action = onCancel
+        onCancel = nil
+        onUnavailable = nil
+        onFailure = nil
+        action?()
+    }
+
+    func finish() {
+        onCancel = nil
+        onUnavailable = nil
+        onFailure = nil
+    }
+}
+
 struct EpisodePlaybackTransition {
     let preference: PlaybackVariantPreference?
     let source: String?
@@ -24,6 +48,9 @@ struct EpisodePlaybackTransition {
     let quality: String?
     let speed: Int
     var automaticAdvance = false
+    var request: PlayerEpisodeRequest?
+    var subtitles: PlayerSubtitlePreference?
+    var fillsVideo = false
 
     init(preference: PlaybackVariantPreference?, source: String? = nil, voice: String? = nil,
          quality: String? = nil, speed: Int = 100) {
@@ -58,6 +85,9 @@ struct WatchContext {
     var nextEpisodeWithVariant: ((EpisodePlaybackTransition) -> Void)? = nil
     var liveAlternatives: PlaybackAlternatives? = nil
     var startingSpeed: Int? = nil
+    var episodeRequest: PlayerEpisodeRequest? = nil
+    var startingSubtitles: PlayerSubtitlePreference? = nil
+    var fillsVideo = false
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 

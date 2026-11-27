@@ -45,6 +45,22 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertEqual(link.nativeSubtitles, [reliable])
     }
 
+    func testASSLoadsDialogueAndIgnoresVectorDrawings() throws {
+        let ass = #"""
+        [Script Info]
+        Title: Fixture
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:02.25,0:00:04.50,Default,,0,0,0,,{\i1}Привет, мир\NВторая строка
+        Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,,{\p1}m 0 0 l 50 50
+        """#
+        let timeline = try ExternalSubtitleTimeline(data: Data(ass.utf8))
+        XCTAssertNil(timeline.text(at: 2))
+        XCTAssertEqual(timeline.text(at: 2.25), "Привет, мир\nВторая строка")
+        XCTAssertNil(timeline.text(at: 4.5))
+        XCTAssertThrowsError(try ExternalSubtitleTimeline(data: Data("[Script Info]".utf8)))
+    }
+
     func testStremioCustomIDsAndContinuityStayScopedToOneEndpoint() throws {
         let a = try StremioEndpoint("https://test.example/personal-a/manifest.json")
         let b = try StremioEndpoint("https://test.example/personal-b/manifest.json")

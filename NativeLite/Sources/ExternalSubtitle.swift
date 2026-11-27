@@ -5,7 +5,7 @@ struct ExternalSubtitle: Codable, Hashable, Sendable {
     let url: String
 }
 
-/// WebVTT and SubRip cues for independent, HTTPS-delivered subtitle files.
+/// Text cues for independent WebVTT, SubRip and ASS subtitles.
 /// Display as text only: cue markup, positioning and styles are not executed.
 struct ExternalSubtitleTimeline {
     struct Cue: Equatable {
@@ -24,6 +24,10 @@ struct ExternalSubtitleTimeline {
         let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
             .components(separatedBy: .newlines)
+        if lines.first(where: { !$0.isEmpty }) == "[Script Info]" {
+            try self.init(cues: Self.assCues(lines))
+            return
+        }
         var blocks: [[String]] = []
         var current: [String] = []
         for line in lines {
@@ -55,14 +59,35 @@ struct ExternalSubtitleTimeline {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? nil : Cue(start: start, end: end, text: text)
         }
-        guard !parsed.isEmpty, parsed.count <= 10_000 else { throw MediaLocationError.invalidCatalog }
-        let sorted = parsed.sorted { $0.start < $1.start }
+        try self.init(cues: parsed)
+    }
+
+    private init(cues unsorted: [Cue]) throws {
+        guard !unsorted.isEmpty, unsorted.count <= 10_000 else { throw MediaLocationError.invalidCatalog }
+        let sorted = unsorted.sorted { $0.start < $1.start }
         cues = sorted
         var end = 0.0
         maximumEnd = sorted.map { cue in
             end = max(end, cue.end)
             return end
         }
+    }
+
+    static func load(_ subtitle: ExternalSubtitle, session: URLSession) async throws -> ExternalSubtitleTimeline {
+        let data: Data
+        if let url = URL(string: subtitle.url), url.isFileURL {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, let size = values.fileSize, size <= 1024 * 1024 else {
+                throw MediaLocationError.invalidCatalog
+            }
+            data = try Data(contentsOf: url)
+        } else if let url = httpsURL(subtitle.url) {
+            data = try await boundedHTTPSData(session: session, url: url, limit: 1024 * 1024)
+        } else {
+            throw MediaLocationError.invalidCatalog
+        }
+        try Task.checkCancellation()
+        return try .init(data: data)
     }
 
     func text(at time: Double) -> String? {
@@ -82,18 +107,59 @@ struct ExternalSubtitleTimeline {
         return matches.isEmpty ? nil : matches.reversed().joined(separator: "\n")
     }
 
-    private static func timestamp(_ value: String) -> Double? {
+    private static func assCues(_ lines: [String]) throws -> [Cue] {
+        let overrides = try NSRegularExpression(pattern: #"\{[^}]*\}"#)
+        let drawings = try NSRegularExpression(pattern: #"\{[^}]*\\p[1-9]"#)
+        var inEvents = false
+        var columns: [String] = []
+        var cues: [Cue] = []
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inEvents = line.caseInsensitiveCompare("[Events]") == .orderedSame
+                columns = []
+                continue
+            }
+            guard inEvents, let colon = line.firstIndex(of: ":") else { continue }
+            let value = line[line.index(after: colon)...]
+            switch line[..<colon].lowercased() {
+            case "format":
+                columns = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            case "dialogue":
+                guard (3...16).contains(columns.count), columns.last == "text",
+                      let startIndex = columns.firstIndex(of: "start"), let endIndex = columns.firstIndex(of: "end") else { continue }
+                let fields = value.split(separator: ",", maxSplits: columns.count - 1, omittingEmptySubsequences: false)
+                guard fields.count == columns.count,
+                      let start = timestamp(String(fields[startIndex]), fractionDigits: 2),
+                      let end = timestamp(String(fields[endIndex]), fractionDigits: 2), end > start else { continue }
+                let content = String(fields[columns.count - 1].prefix(1_440))
+                let range = NSRange(content.startIndex..., in: content)
+                guard drawings.firstMatch(in: content, range: range) == nil else { continue }
+                let text = overrides.stringByReplacingMatches(in: content, range: range, withTemplate: "")
+                    .replacingOccurrences(of: "\\N", with: "\n")
+                    .replacingOccurrences(of: "\\n", with: "\n")
+                    .replacingOccurrences(of: "\\h", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { cues.append(Cue(start: start, end: end, text: text)) }
+            default: break
+            }
+            guard cues.count <= 10_000 else { throw MediaLocationError.invalidCatalog }
+        }
+        return cues
+    }
+
+    private static func timestamp(_ value: String, fractionDigits: Int = 3) -> Double? {
         let text = value.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         let parts = text.split(separator: ":", omittingEmptySubsequences: false)
         guard (2...3).contains(parts.count),
               let minutes = Int(parts[parts.count - 2]), (0...59).contains(minutes),
               let final = parts.last else { return nil }
         let fraction = final.split(separator: ".", omittingEmptySubsequences: false)
-        guard fraction.count == 2, fraction[1].count == 3,
+        guard fraction.count == 2, fraction[1].count == fractionDigits,
               let seconds = Int(fraction[0]), (0...59).contains(seconds),
               let millis = Int(fraction[1]), (0...999).contains(millis) else { return nil }
         let hours = parts.count == 3 ? Int(parts[0]) : 0
         guard let hours, (0...99).contains(hours) else { return nil }
-        return Double(hours * 3600 + minutes * 60 + seconds) + Double(millis) / 1000
+        return Double(hours * 3600 + minutes * 60 + seconds) + Double(millis) / (fractionDigits == 2 ? 100 : 1000)
     }
 }

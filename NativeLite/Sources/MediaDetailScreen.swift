@@ -1,5 +1,17 @@
 import SwiftUI
 
+enum DetailHeroArtwork {
+    static func backdrop(catalog: String?, tmdb: String?, poster: String?, hasPersonalArtwork: Bool) -> URL? {
+        guard !hasPersonalArtwork else { return nil }
+        let posterURL = poster.flatMap(httpsURL)
+        return [catalog, tmdb].compactMap { $0.flatMap(httpsURL) }.first { $0 != posterURL }
+    }
+
+    static func isLandscape(_ size: CGSize) -> Bool {
+        size.height > 0 && size.width > size.height
+    }
+}
+
 @MainActor
 struct MediaDetailScreen: View {
     let item: LibraryItem
@@ -30,6 +42,8 @@ struct MediaDetailScreen: View {
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
     @State private var offlineDownloads: [OfflineEpisode] = []
     @State private var metadata: StremioMetadata?
+    @State private var tmdbCredits: (title: CatalogCredits.TMDBTitle, details: CatalogCredits.TMDBDetails)?
+    @State private var shikimoriCredits: (title: CatalogCredits.ShikimoriTitle, characters: [CatalogCredit])?
     @State private var loadedSummary: String?
     @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
@@ -186,6 +200,13 @@ struct MediaDetailScreen: View {
         watchRecords.first { $0.variant != nil && CatalogIdentity.matches($0.item, item) }?.variant
     }
 
+    private var tmdbTitle: CatalogCredits.TMDBTitle? { .init(item: item) }
+    private var shikimoriTitle: CatalogCredits.ShikimoriTitle? { .init(item: item) }
+    private var tmdbDetails: CatalogCredits.TMDBDetails? {
+        guard let tmdbCredits, tmdbCredits.title == tmdbTitle else { return nil }
+        return tmdbCredits.details
+    }
+
     private func lookup(for episodeID: Episode.ID?) -> Lookup {
         let stremioID: String? = item.stremio.flatMap { reference in
             guard !reference.allowedEndpoints(endpoints).isEmpty else { return nil }
@@ -222,6 +243,13 @@ struct MediaDetailScreen: View {
                         episodeSelector
                         synopsis
                         streams
+                        if let cast = tmdbDetails?.cast, !cast.isEmpty {
+                            CatalogCreditsSection(title: "В ролях", credits: cast)
+                        }
+                        if let shikimoriCredits, shikimoriCredits.title == shikimoriTitle,
+                           !shikimoriCredits.characters.isEmpty {
+                            CatalogCreditsSection(title: "Персонажи", credits: shikimoriCredits.characters)
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 24)
@@ -271,6 +299,18 @@ struct MediaDetailScreen: View {
                                                                   settings: presentation.settings, unfiltered: presentation.unfiltered)
             guard !Task.isCancelled, presentation.request == lookup else { return }
             if sourcePresentation != prepared { sourcePresentation = prepared }
+        }
+        .task(id: tmdbTitle, priority: .utility) {
+            guard let title = tmdbTitle, tmdbCredits?.title != title,
+                  let details = try? await CatalogCredits(session: session).tmdbDetails(for: title, token: tmdbToken),
+                  !Task.isCancelled else { return }
+            tmdbCredits = (title, details)
+        }
+        .task(id: shikimoriTitle, priority: .utility) {
+            guard let title = shikimoriTitle, shikimoriCredits?.title != title,
+                  let characters = try? await CatalogCredits(session: session).shikimoriCharacters(for: title),
+                  !Task.isCancelled else { return }
+            shikimoriCredits = (title, characters)
         }
         .onChange(of: allVariants) { _, variants in
             if isPlaybackPresented || launchingPlayback { updateLiveAlternatives(variants) }
@@ -493,14 +533,14 @@ struct MediaDetailScreen: View {
     }
 
     private var header: some View {
-        let poster = matchingPersonalConnection.flatMap { connection in
+        let personalArtwork = matchingPersonalConnection.flatMap { connection in
             item.personal.map { reference in
                 PersonalArtwork(source: PersonalLibrarySource(session: session, connection: connection), itemID: reference.itemID)
             }
         }
-        let catalogArtwork = (item.backdrop ?? item.poster).flatMap(httpsURL)
-        let backdrop = poster == nil && catalogArtwork != nil
-            ? (item.backdrop ?? metadata?.poster ?? item.poster).flatMap(httpsURL) ?? catalogArtwork : nil
+        let poster = item.poster ?? metadata?.poster
+        let backdrop = DetailHeroArtwork.backdrop(catalog: item.backdrop, tmdb: tmdbDetails?.backdrop,
+                                                 poster: poster, hasPersonalArtwork: personalArtwork != nil)
         let original = PlaybackVariantPreference.nonempty(item.originalTitle).flatMap {
             $0.compare(item.title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ? nil : $0
         }
@@ -508,7 +548,7 @@ struct MediaDetailScreen: View {
         return DetailHero(title: item.title, identity: identity, rating: item.rating ?? metadata?.imdbRating?.value.flatMap(Double.init),
                           episodeCount: selectedSeason?.episodes.count ?? item.episodeCount,
                           genres: unique((item.genres ?? []).compactMap(PlaybackVariantPreference.nonempty)),
-                           poster: item.poster ?? metadata?.poster, backdrop: backdrop, personal: poster)
+                          poster: poster, backdrop: backdrop, personal: personalArtwork)
             .equatable()
     }
 
@@ -531,36 +571,25 @@ struct MediaDetailScreen: View {
         }
 
         var body: some View {
-            ZStack(alignment: .top) {
-                if let backdrop {
-                    GeometryReader { geometry in
-                        RoutedRemoteImage(url: backdrop, contentMode: .fill, placeholderSymbol: "film")
-                            .frame(width: geometry.size.width, height: 190)
-                            .clipped()
-                            .overlay {
-                                LinearGradient(stops: [.init(color: .clear, location: 0.20),
-                                                       .init(color: UXColor.background, location: 1)],
-                                               startPoint: .top, endPoint: .bottom)
-                            }
-                    }
-                    .frame(height: 190)
-                    .accessibilityHidden(true)
-                }
+            Group {
                 if dynamicType.isAccessibilitySize {
                     VStack(alignment: .leading, spacing: 8) {
                         LitePoster(address: poster, artwork: personal).frame(width: 86)
                         heroText
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 65).padding(.bottom, 14)
                 } else {
                     HStack(alignment: .bottom, spacing: 13) {
                         LitePoster(address: poster, artwork: personal).frame(width: 86)
                         heroText
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20).padding(.top, backdrop == nil ? 22 : 108).padding(.bottom, 14)
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.top, dynamicType.isAccessibilitySize ? 24 : 60)
+            .padding(.bottom, 14)
+            .background(alignment: .top) {
+                DetailHeroBackdrop(url: backdrop).accessibilityHidden(true)
             }
         }
 
@@ -584,6 +613,46 @@ struct MediaDetailScreen: View {
             .font(.caption)
             .foregroundStyle(UXColor.muted)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private struct DetailHeroBackdrop: View {
+        let url: URL?
+        @State private var routePort = XrayCoreService.shared.activeHTTPPort
+        @State private var artwork: (url: URL, image: UIImage)?
+
+        private struct LoadKey: Equatable {
+            let url: URL?
+            let routePort: UInt16?
+        }
+
+        var body: some View {
+            let key = LoadKey(url: url, routePort: routePort)
+            GeometryReader { geometry in
+                ZStack {
+                    LinearGradient(colors: [UXColor.surface, UXColor.background], startPoint: .top, endPoint: .bottom)
+                    if let artwork, artwork.url == url {
+                        Image(uiImage: artwork.image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                            .overlay {
+                                LinearGradient(stops: [.init(color: .clear, location: 0.20),
+                                                       .init(color: UXColor.background, location: 1)],
+                                               startPoint: .top, endPoint: .bottom)
+                            }
+                    }
+                }
+            }
+            .frame(height: 190)
+            .onReceive(XrayCoreService.shared.$activeHTTPPort) { if routePort != $0 { routePort = $0 } }
+            .task(id: key, priority: .utility) {
+                guard let url = key.url,
+                      let image = await CatalogArtworkLoader.shared.image(at: url, pixels: 1_280, routePort: key.routePort),
+                      !Task.isCancelled, DetailHeroArtwork.isLandscape(image.size) else { return }
+                artwork = (url, image)
+            }
         }
     }
 
@@ -964,7 +1033,7 @@ struct MediaDetailScreen: View {
 
     private func playbackContext(for episode: Episode?, variant: Variant,
                                   preference: PlaybackVariantPreference?,
-                                  variants: [Variant], speed: Int?) -> WatchContext {
+                                  variants: [Variant], transition: EpisodePlaybackTransition?) -> WatchContext {
         let metadata = playbackMetadata(in: variants)
         guard let episode else {
             return WatchContext(item: item, episodeID: nil, episodeLabel: nil,
@@ -996,7 +1065,9 @@ struct MediaDetailScreen: View {
                              episodeChoices: choices,
                             variant: preference, declaredQuality: variant.quality,
                             playerVariantMetadata: metadata, previousEpisodeWithVariant: previous,
-                             nextEpisodeWithVariant: next, liveAlternatives: liveAlternatives, startingSpeed: speed)
+                              nextEpisodeWithVariant: next, liveAlternatives: liveAlternatives,
+                              startingSpeed: transition?.speed, episodeRequest: transition?.request,
+                              startingSubtitles: transition?.subtitles, fillsVideo: transition?.fillsVideo ?? false)
     }
 
     private func playableAlternatives(in variants: [Variant]) -> [MediaLink] {
@@ -1024,8 +1095,9 @@ struct MediaDetailScreen: View {
         liveAlternatives.update(playableAlternatives(in: variants), metadata: playbackMetadata(in: variants))
     }
 
-    private func playSelected(_ variant: Variant, for episode: Episode?, among variants: [Variant], speed: Int? = nil) {
-        guard episode?.id == selection.episode else { return }
+    private func playSelected(_ variant: Variant, for episode: Episode?, among variants: [Variant],
+                              transition: EpisodePlaybackTransition? = nil) {
+        guard episode?.id == selection.episode, transition?.request?.isCancelled != true else { return }
         // Local links may be selected while other links are being resolved.
         // An explicit selection cancels any pending automatic step.
         continuation = nil
@@ -1040,13 +1112,22 @@ struct MediaDetailScreen: View {
         updateLiveAlternatives(variants)
         if variant.isDirect { launchingPlayback = true }
         play(variant.playbackLink, playbackContext(for: episode, variant: variant, preference: preference,
-                                                   variants: variants, speed: speed), alternatives)
+                                                    variants: variants, transition: transition), alternatives)
     }
 
     private func step(to target: Episode.ID?, from current: Episode.ID) -> ((EpisodePlaybackTransition) -> Void)? {
         guard let target else { return nil }
         return { transition in
-            guard selection.episode == current, target != current else { return }
+            guard target != current, transition.request?.isCancelled != true else { return }
+            if let request = transition.request {
+                request.onCancel = { [weak request] in
+                    if let request, continuation?.transition.request === request { continuation = nil }
+                    if selection.episode != current {
+                        selectEpisode(current)
+                        startResolution(lookup)
+                    }
+                }
+            }
             beginContinuation(to: target, transition: transition, attempts: transition.automaticAdvance ? 3 : 1)
         }
     }
@@ -1056,31 +1137,47 @@ struct MediaDetailScreen: View {
         guard selection.episode == target else { return }
         continuation = Continuation(target: target, transition: transition, attemptsLeft: attempts - 1)
         let request = lookup
+        continuePlayback(for: request, resolved: [], exactOnly: true)
         if request.needsResolution { startResolution(request) }
         else { continuePlayback(for: request, resolved: []) }
     }
 
-    private func continuePlayback(for request: Lookup, resolved: [Variant]) {
+    private func continuePlayback(for request: Lookup, resolved: [Variant], exactOnly: Bool = false) {
         guard request == lookup, let pending = continuation, request.episodeID == pending.target,
+              pending.transition.request?.isCancelled != true,
               let episode = navigation.episode(pending.target) else { return }
-        continuation = nil
         let variants = unique(episodeVariants + resolved)
         let available = variants.filter(\.isDirect)
         let exact = pending.transition.preference?.uniqueMatch(in: available, identifiedBy: { $0.preference })
         let equivalent = available.filter(pending.transition.permits)
+        let preferred = exact ?? (equivalent.count == 1 ? equivalent.first : nil)
+        if exactOnly {
+            if let preferred { playSelected(preferred, for: episode, among: variants, transition: pending.transition) }
+            return
+        }
+        continuation = nil
         let visible = DisplayQualityFilter.apply(available, settings: qualitySettings, source: { $0.source.label },
-                                                 voice: \.voice, quality: \.quality, url: { $0.link.url })
-        guard let match = exact ?? (equivalent.count == 1 ? equivalent.first : nil)
-            ?? bestVariant(in: visible, matching: pending.transition.matchesVoiceAndSource)
-            ?? bestVariant(in: visible) else {
+                                                  voice: \.voice, quality: \.quality, url: { $0.link.url })
+        let fallback = bestVariant(in: visible, matching: pending.transition.matchesVoiceAndSource)
+        if let match = preferred ?? fallback {
+            playSelected(match, for: episode, among: variants, transition: pending.transition)
+        } else if let episodeRequest = pending.transition.request, !visible.isEmpty {
+            episodeRequest.onUnavailable?(visible) { choice in
+                guard visible.contains(choice) else { return }
+                playSelected(choice, for: episode, among: variants, transition: pending.transition)
+            }
+        } else {
             if pending.attemptsLeft > 0, let next = navigation.neighbors(of: pending.target).next {
                 beginContinuation(to: next, transition: pending.transition, attempts: pending.attemptsLeft)
                 return
             }
-            unavailableContinuation = pending.target
-            return
+            if let episodeRequest = pending.transition.request {
+                episodeRequest.onFailure?("Для этой серии нет доступного потока.")
+                episodeRequest.cancel()
+            } else {
+                unavailableContinuation = pending.target
+            }
         }
-        playSelected(match, for: episode, among: variants, speed: pending.transition.speed)
     }
 
     private struct MetadataCacheKey: Hashable {

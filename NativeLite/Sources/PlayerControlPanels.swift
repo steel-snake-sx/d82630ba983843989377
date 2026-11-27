@@ -115,6 +115,8 @@ struct PlayerScrubber: View {
 @MainActor
 struct PlayerSubtitleOverlay: View {
     @ObservedObject var model: SubtitleModel
+    @AppStorage("player-subtitle-size-v1") private var size = 16
+    @AppStorage("player-subtitle-background-v1") private var background = true
     let external: String?
     let padding: CGFloat
 
@@ -139,11 +141,12 @@ struct PlayerSubtitleOverlay: View {
     }
 
     private func caption(_ text: Text) -> some View {
-        text.font(.subheadline.weight(.semibold))
+        text.font(.system(size: CGFloat(min(26, max(12, size))), weight: .semibold))
             .multilineTextAlignment(.center)
             .foregroundStyle(.white)
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 4))
+            .background(.black.opacity(background ? 0.78 : 0), in: RoundedRectangle(cornerRadius: 4))
+            .shadow(color: .black.opacity(background ? 0 : 0.95), radius: 2)
     }
 }
 
@@ -161,15 +164,20 @@ func playerSelectionRow(_ title: String, selected: Bool) -> some View {
 struct PlayerSubtitlesRows: View {
     @ObservedObject var playback: PlayerPlaybackSession
     @ObservedObject var model: SubtitleModel
+    @AppStorage("player-subtitle-size-v1") private var size = 16
+    @AppStorage("player-subtitle-background-v1") private var background = true
+    @AppStorage("player-subtitle-delay-v1") private var delay = 0.0
     var done: () -> Void
 
     var body: some View {
+        if !playback.variant.subtitles.isEmpty || !model.subtitleInfos.isEmpty || !playback.nativeSubtitles.isEmpty {
         Section("Субтитры") {
             Button {
                 playback.selectSubtitle()
                 done()
             } label: {
-                playerSelectionRow("Выкл", selected: playback.externalSubtitle == nil && model.selectedSubtitleInfo == nil)
+                playerSelectionRow("Выкл", selected: playback.externalSubtitle == nil
+                                   && model.selectedSubtitleInfo == nil && playback.selectedNativeSubtitle == nil)
             }
             ForEach(playback.variant.subtitles, id: \.self) { subtitle in
                 Button {
@@ -187,6 +195,43 @@ struct PlayerSubtitlesRows: View {
                     playerSelectionRow(info.name, selected: model.selectedSubtitleInfo?.subtitleID == info.subtitleID)
                 }
             }
+            ForEach(playback.nativeSubtitles) { option in
+                Button {
+                    playback.selectNativeSubtitle(option)
+                    done()
+                } label: {
+                    playerSelectionRow(option.name, selected: playback.selectedNativeSubtitle == option.id)
+                }
+            }
+        }
+        if !playback.variant.subtitles.isEmpty || !model.subtitleInfos.isEmpty {
+            Section("Оформление субтитров") {
+                Stepper("Размер текста: \(size)", value: $size, in: 12...26, step: 2)
+                Toggle("Тёмный фон", isOn: $background)
+                Stepper(value: $delay, in: -5...5, step: 0.25) {
+                    Text("Задержка: \(delay.formatted(.number.precision(.fractionLength(2)))) с")
+                }
+            }
+        }
+        }
+    }
+}
+
+@MainActor
+struct PlayerSubtitleButton: View {
+    @ObservedObject var model: SubtitleModel
+    let hasOtherTracks: Bool
+    let action: () -> Void
+
+    var body: some View {
+        if hasOtherTracks || !model.subtitleInfos.isEmpty {
+            Button(action: action) {
+                Image(systemName: "captions.bubble")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Субтитры")
         }
     }
 }

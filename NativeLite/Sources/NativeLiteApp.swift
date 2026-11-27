@@ -37,6 +37,7 @@ private struct LibraryScreen: View {
     @AppStorage(UXSearchHistory.enabledKey) private var savesSearchHistory = true
     @AppStorage("ux-rotation-locked-v1") private var rotationLocked = true
     @AppStorage("auto_next_episode") private var autoplay = true
+    @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
@@ -263,18 +264,22 @@ private struct LibraryScreen: View {
             }
         }
         #endif
-        .fullScreenCover(item: $playback, onDismiss: {
+        .fullScreenCover(isPresented: Binding(get: { playback != nil }, set: { shown in
+            if !shown {
+                streamLaunchTask?.cancel()
+                streamLaunchTask = nil
+                playback = nil
+            }
+        }), onDismiss: {
             let action = afterPlayback
             afterPlayback = nil
             action?()
-        }) { launch in
-            YouTubePlayerView(item: launch, session: Self.session, switchEpisode: { action in
+        }) {
+            ContinuousPlayerPresentation(item: $playback, session: Self.session, switchEpisode: { action in
                 afterPlayback = action
-            }, reportVariantProgress: { seconds, duration, variant in
-                recordProgress(launch.context, seconds: seconds, duration: duration, variant: variant)
-            }) { seconds, duration in
-                recordProgress(launch.context, seconds: seconds, duration: duration, variant: launch.context?.variant)
-            }
+            }, reportProgress: { context, seconds, duration, variant in
+                recordProgress(context, seconds: seconds, duration: duration, variant: variant)
+            })
         }
         .alert("Не удалось выполнить действие", isPresented: Binding(
             get: { error != nil }, set: { if !$0 { error = nil } }
@@ -337,7 +342,7 @@ private struct LibraryScreen: View {
         case .storage:
             return AnyView(StorageSettingsView(onOpenDownloads: { selectedTab = 2; showDownloads = true }))
         case .appearance: return AnyView(appearanceSettingsView)
-        case .network: return AnyView(NetworkSettingsView(session: Self.session))
+        case .network: return AnyView(XrayNetworkSettingsView(session: Self.session))
         case .privacy: return AnyView(privacySettingsView)
         case .diagnostics: return AnyView(debugSettingsView)
         case .about:
@@ -672,6 +677,10 @@ private struct LibraryScreen: View {
         UXSettingsPage("Воспроизведение") {
             UXSettingsSection("Плеер") {
                 Toggle("Автовоспроизведение следующей серии", isOn: $autoplay).uxSettingInsets()
+                UXRule()
+                Picker("Пропуск заставок и титров", selection: $mediaSkipMode) {
+                    ForEach(MediaSkipMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
+                }.uxSettingInsets()
                 UXRule()
                 UXRowLabel(title: "Перемотка двойным тапом", subtitle: "На 10 секунд назад или вперёд")
                 UXRule()
@@ -1174,9 +1183,11 @@ private struct LibraryScreen: View {
         }
     }
 
-    private func playOfflineDownload(_ download: DownloadItem, speed: Int? = nil) {
+    private func playOfflineDownload(_ download: DownloadItem, transition: EpisodePlaybackTransition? = nil) {
+        let request = transition?.request
+        guard request?.isCancelled != true else { return }
         guard let fileURL = download.localPlaybackURL else {
-            error = "Локальный файл загрузки не найден."
+            reportPlaybackLaunchFailure("Локальный файл загрузки не найден.", request: request)
             return
         }
         streamLaunchTask?.cancel()
@@ -1187,21 +1198,22 @@ private struct LibraryScreen: View {
             streamLaunchTask = Task {
                 do {
                     try await DownloadManager.shared.verifyLegacyPlayback(download, at: fileURL, expected: expected)
-                    guard !Task.isCancelled else { return }
-                    launchOfflineDownload(download, at: fileURL, speed: speed)
+                    guard !Task.isCancelled, request?.isCancelled != true else { return }
+                    launchOfflineDownload(download, at: fileURL, transition: transition)
                 } catch {
                     guard !Task.isCancelled, !(error is CancellationError) else { return }
-                    self.error = "Локальное видео не прошло проверку длительности или чтения последних кадров. Файл сохранён."
+                    reportPlaybackLaunchFailure("Локальное видео не прошло проверку длительности или чтения последних кадров. Файл сохранён.",
+                                                request: request)
                 }
                 if !Task.isCancelled { streamLaunchTask = nil }
             }
             return
         }
         streamLaunchTask = nil
-        launchOfflineDownload(download, at: fileURL, speed: speed)
+        launchOfflineDownload(download, at: fileURL, transition: transition)
     }
 
-    private func launchOfflineDownload(_ download: DownloadItem, at fileURL: URL, speed: Int?) {
+    private func launchOfflineDownload(_ download: DownloadItem, at fileURL: URL, transition: EpisodePlaybackTransition?) {
         let libItem = download.toLibraryItem()
         let epID = UXOfflineHistory.episodeID(for: download, in: history)
 
@@ -1232,7 +1244,7 @@ private struct LibraryScreen: View {
                 season: peer.displaySeason.map { "Сезон \($0)" },
                 number: peer.episode.map(String.init),
                 name: peer.episodeTitle,
-                selectWithVariant: { playOfflineDownload(peer, speed: $0.speed) }
+                selectWithVariant: { playOfflineDownload(peer, transition: $0) }
             )
         }
 
@@ -1243,12 +1255,15 @@ private struct LibraryScreen: View {
             episodeChoices: choices,
             variant: UXOfflineHistory.record(for: download, in: history)?.variant,
             declaredQuality: download.quality,
-            previousEpisodeWithVariant: prevPeer.map { peer in { playOfflineDownload(peer, speed: $0.speed) } },
-            nextEpisodeWithVariant: nextPeer.map { peer in { playOfflineDownload(peer, speed: $0.speed) } },
-            startingSpeed: speed
+            previousEpisodeWithVariant: prevPeer.map { peer in { playOfflineDownload(peer, transition: $0) } },
+            nextEpisodeWithVariant: nextPeer.map { peer in { playOfflineDownload(peer, transition: $0) } },
+            startingSpeed: transition?.speed,
+            startingSubtitles: transition?.subtitles,
+            fillsVideo: transition?.fillsVideo ?? false
         )
         let record = UXOfflineHistory.record(for: download, in: history)
         let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
+        transition?.request?.finish()
         playback = PlayerLaunchItem(
             url: fileURL,
             title: download.title,
@@ -1264,8 +1279,10 @@ private struct LibraryScreen: View {
     }
 
     private func play(_ link: MediaLink, _ context: WatchContext?, _ alternatives: [MediaLink] = []) {
+        let episodeRequest = context?.episodeRequest
+        guard episodeRequest?.isCancelled != true else { return }
         guard link.opensExternally != true else {
-            error = "Этот источник не предоставляет нативный поток."
+            reportPlaybackLaunchFailure("Этот источник не предоставляет нативный поток.", request: episodeRequest)
             return
         }
         streamLaunchTask?.cancel()
@@ -1292,29 +1309,34 @@ private struct LibraryScreen: View {
                         source: source,
                         preference: metadata?.preference,
                         headers: NetworkManager.playbackHeaders(for: altURL, hint: source),
-                        container: alt.playbackContainer
+                        container: alt.playbackContainer, skipMetadata: alt.skipMetadata
                     )
                 }
                 func launch(_ playbackURL: URL, stop: (() -> Void)? = nil) {
+                    guard episodeRequest?.isCancelled != true else { stop?(); return }
+                    episodeRequest?.finish()
+                    var playerContext = context
+                    playerContext?.episodeRequest = nil
                     playback = PlayerLaunchItem(
                         url: playbackURL, title: context?.item.title ?? link.title, subtitle: context?.episodeLabel,
-                        position: position, context: context, subtitles: link.nativeSubtitles,
+                        position: position, context: playerContext, subtitles: link.nativeSubtitles,
                         alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
                         headers: launchHeaders, stop: stop, originalURL: url,
-                        currentSource: sourceHint, container: link.playbackContainer
+                        currentSource: sourceHint, container: link.playbackContainer, skipMetadata: link.skipMetadata
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
                     let playbackSession = RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: sourceHint)
                     streamLaunchTask = Task { @MainActor in
                         do {
-                            let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint, session: playbackSession)
+                            let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint,
+                                                                          session: playbackSession, container: link.playbackContainer)
                             guard !Task.isCancelled else { proxy.stop(); return }
                             launch(proxy.localMasterURL, stop: { proxy.stop() })
                         } catch {
                             guard !Task.isCancelled else { return }
-                            DebugDiagnosticsStore.log("Плеер", "StreamProxy startup: \(error.localizedDescription)")
-                            launch(url)
+                            DebugDiagnosticsStore.log("Плеер", "StreamProxy startup code=\((error as NSError).code)")
+                            reportPlaybackLaunchFailure("Не удалось открыть поток по выбранному маршруту.", request: episodeRequest)
                         }
                         streamLaunchTask = nil
                     }
@@ -1332,9 +1354,18 @@ private struct LibraryScreen: View {
                 #endif
             }
         }
-        catch { self.error = error.localizedDescription }
+        catch { reportPlaybackLaunchFailure(error.localizedDescription, request: episodeRequest) }
     }
 
+    private func reportPlaybackLaunchFailure(_ message: String, request: PlayerEpisodeRequest?) {
+        if let request {
+            guard !request.isCancelled else { return }
+            request.onFailure?(message)
+            request.cancel()
+        } else {
+            error = message
+        }
+    }
     private func matchingHistory(for item: LibraryItem, episodeID: String?) -> WatchRecord? {
         let records = history
         return records.first { $0.target == WatchTarget(itemID: item.id, episodeID: episodeID) }
