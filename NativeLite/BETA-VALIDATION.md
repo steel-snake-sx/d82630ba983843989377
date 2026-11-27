@@ -47,7 +47,8 @@
 | `07ff0f4` | [Автопереход #136](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981273643) | 1 прошло, 0 упало, 0 пропущено. После перемотки к концу плеер открыл вторую серию и продвинул её часы минимум на 2 с при сохранённых 1,25×. [Скриншот 1080p на 0:04](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981273643/artifacts/15190565396). |
 | `07ff0f4` | [Кандидат IPA #137](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981273669), [Time Profiler #138](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981431179) | Дополнительные прогоны того же кода приложения; импорт запланирован для #141. |
 | `07ff0f4` | [VideoHub #139](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981482858) | 2 прошло, 0 упало, 0 пропущено. 1080p и движение часов подтверждены на обоих маршрутах. |
-| `429c611` | [Целевые XCTest #140](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683021), [кандидат IPA #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416) | Кандидат с проверкой геометрии на готовых H.264-фикстурах. Импорт ожидает результата #141 и сверки IPA. |
+| `429c611` | [Целевые XCTest #140](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683021) | 33 прошло, 0 упало, 0 пропущено. Плеер показал кадр и верную геометрию во всех четырёх готовых H.264-фикстурах. Отмена TCP-проб также прошла. |
+| `429c611` | [Кандидат IPA #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416) | Импорт ожидает результата полного прогона и сверки IPA. |
 | `429c611` | [VideoHub #142](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982684205) | 2 прошло, 0 упало, 0 пропущено. Обе проверки 1080p прошли на коммите кандидата #141. |
 
 Оба пропуска в #116 и #117 — внешний HDRezka HTTP 403 для анонимной сессии. Тесты получения видео по клиентам и отдельные проверки приватного libtorrent не заменяют устройство.
