@@ -3,6 +3,26 @@ import XCTest
 @testable import NativeLite
 
 final class StreamProxyTests: XCTestCase {
+    func testSuffixRangeAvoidsHEADAndRetriesOnlyAnIncorrectResponse() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SuffixRangeFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        for host in ["valid.example", "fallback.example"] {
+            SuffixRangeFixture.clear()
+            let url = try XCTUnwrap(URL(string: "https://\(host)/file.mp4"))
+            let (bytes, response) = try await StreamProxyServer.fetchUpstream(
+                url, method: "GET", rangeHeader: "bytes=-10", sourceHint: "Range fixture", session: session
+            )
+            XCTAssertEqual(response.statusCode, 206)
+            XCTAssertEqual(response.value(forHTTPHeaderField: "Content-Range"), "bytes 90-99/100")
+            XCTAssertEqual(response.value(forHTTPHeaderField: "X-Request-Range"),
+                           host == "valid.example" ? "bytes=-10" : "bytes=90-99")
+            XCTAssertEqual(SuffixRangeFixture.calls, host == "valid.example" ? ["GET bytes=-10"] : ["GET bytes=-10", "GET bytes=90-99"])
+            bytes.task.cancel()
+        }
+    }
     private let url = URL(string: "https://media.example/film.mp4")!
 
     func testProviderRangeMetadataSurvivesLoopback() throws {
@@ -55,4 +75,32 @@ final class StreamProxyTests: XCTestCase {
         XCTAssertTrue(StreamProxyServer.satisfiesRange("bytes 999-999/1000", requested: "bytes=999-1005"))
         XCTAssertTrue(StreamProxyServer.satisfiesRange("bytes 999-1022/2000", requested: "bytes=999-"))
     }
+}
+
+private final class SuffixRangeFixture: URLProtocol {
+    private static let lock = NSLock()
+    private static var recorded: [String] = []
+    static var calls: [String] { lock.withLock { recorded } }
+    static func clear() { lock.withLock { recorded.removeAll() } }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix(".example") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let method = request.httpMethod ?? ""
+        let range = request.value(forHTTPHeaderField: "Range") ?? ""
+        Self.lock.withLock { Self.recorded.append("\(method) \(range)") }
+        let bad = url.host == "fallback.example" && range == "bytes=-10"
+        let headers = [
+            "Content-Range": bad ? "bytes 0-9/100" : "bytes 90-99/100",
+            "Content-Length": "10", "X-Request-Range": range
+        ]
+        let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 0, count: 10))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

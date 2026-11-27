@@ -12,8 +12,10 @@ final class StreamProxyServer: @unchecked Sendable {
     private let upstreamSession: URLSession?
     private let sourceHint: String
     private let rootPath: String
+    private let startupTrace: PlaybackStartupTrace?
     private var pendingPort: CheckedContinuation<UInt16, Error>?
     private var stopped = false
+    private var tracedRoot = false
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var requests: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var tokenMap: [String: URL] = [:]
@@ -22,8 +24,10 @@ final class StreamProxyServer: @unchecked Sendable {
     private static let uriAttribute = try! NSRegularExpression(pattern: #"URI="([^"]+)""#)
     private(set) var localMasterURL: URL
 
-    private init(streamURL: URL, sourceHint: String, session: URLSession?, container: PlaybackContainer?) throws {
+    private init(streamURL: URL, sourceHint: String, session: URLSession?, container: PlaybackContainer?,
+                 trace: PlaybackStartupTrace?) throws {
         self.sourceHint = sourceHint
+        startupTrace = trace
         let ext = streamURL.pathExtension.lowercased()
         switch container {
         case .hls: rootPath = "/master.m3u8"
@@ -49,8 +53,9 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     static func start(streamURL: URL, sourceHint: String, session: URLSession? = nil,
-                      container: PlaybackContainer? = nil) async throws -> StreamProxyServer {
-        let proxy = try StreamProxyServer(streamURL: streamURL, sourceHint: sourceHint, session: session, container: container)
+                      container: PlaybackContainer? = nil, trace: PlaybackStartupTrace? = nil) async throws -> StreamProxyServer {
+        let proxy = try StreamProxyServer(streamURL: streamURL, sourceHint: sourceHint, session: session,
+                                          container: container, trace: trace)
         do {
             let port = try await proxy.startListener()
             try Task.checkCancellation()
@@ -245,12 +250,15 @@ final class StreamProxyServer: @unchecked Sendable {
             .map { $0.trimmingCharacters(in: .whitespaces) }
 
         let isRoot = pathOnly == rootPath || pathOnly == "/"
+        let trace = isRoot && method == "GET" && !tracedRoot ? startupTrace : nil
+        if trace != nil { tracedRoot = true; trace?.mark(.firstRange) }
         requests[ObjectIdentifier(conn)] = Task { [weak self, sourceHint, upstreamSession] in
             var sentHead = false
             defer { conn.cancel() }
             do {
                 let (bytes, response) = try await Self.fetchUpstream(targetURL, method: method, rangeHeader: rangeHeader,
-                    sourceHint: sourceHint, session: upstreamSession)
+                    sourceHint: sourceHint, session: upstreamSession, trace: trace)
+                trace?.mark(.upstreamResponse, count: response.statusCode)
                 defer { bytes.task.cancel() }
                 let finalURL = response.url ?? targetURL
                 if isRoot, finalURL.host != targetURL.host, let host = finalURL.host {
@@ -297,6 +305,7 @@ final class StreamProxyServer: @unchecked Sendable {
                 if !chunk.isEmpty { try await Self.send(chunk, on: conn) }
             } catch {
                 guard !Task.isCancelled else { return }
+                trace?.mark(.routeFailed, count: (error as NSError).code)
                 DebugDiagnosticsStore.log("Плеер", "StreamProxy error host=\(targetURL.host ?? "") code=\((error as NSError).code)")
                 if !sentHead {
                     try? await Self.send(Self.responseHead("502 Bad Gateway", headers: ["Content-Length: 0"]), on: conn)
@@ -305,12 +314,14 @@ final class StreamProxyServer: @unchecked Sendable {
         }
     }
 
-    private static func fetchUpstream(_ url: URL, method: String, rangeHeader: String?, sourceHint: String,
-                                      session: URLSession?) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+    static func fetchUpstream(_ url: URL, method: String, rangeHeader: String?, sourceHint: String,
+                              session: URLSession?, trace: PlaybackStartupTrace? = nil) async throws
+        -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let candidates = Self.candidateURLs(for: url)
         var lastError: Error = MediaLocationError.invalidCatalog
-        for candidate in candidates {
+        for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
+            if index > 0 { trace?.mark(.upstreamRetry, count: index) }
             var req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 10)
             req.httpMethod = method
             req.setValue(rangeHeader, forHTTPHeaderField: "Range")
@@ -318,34 +329,38 @@ final class StreamProxyServer: @unchecked Sendable {
 
             do {
                 func fetch(_ session: URLSession) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
-                    var upstream = req
-                    if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=-") {
-                        var probe = req
-                        probe.httpMethod = "HEAD"
-                        probe.setValue(nil, forHTTPHeaderField: "Range")
-                        if let (body, response) = try? await session.bytes(for: probe) {
-                            body.task.cancel()
-                            if let http = response as? HTTPURLResponse, http.statusCode == 200,
-                               let explicit = Self.explicitSuffix(rangeHeader, size: http.expectedContentLength) {
-                                upstream.setValue(explicit, forHTTPHeaderField: "Range")
+                    let networkTiming = trace?.networkDelegate()
+                    var (bytes, http) = try await Self.upstreamResponse(session, for: req, delegate: networkTiming)
+                    if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=-"),
+                       (http.statusCode == 200 || http.statusCode == 206 || http.statusCode == 416),
+                       !Self.satisfiesRange(http.value(forHTTPHeaderField: "Content-Range"), requested: rangeHeader) {
+                        var length = Self.totalLength(http)
+                        if length <= 0 {
+                            var head = req
+                            head.httpMethod = "HEAD"
+                            head.setValue(nil, forHTTPHeaderField: "Range")
+                            if let (body, response) = try? await Self.upstreamResponse(session, for: head) {
+                                body.task.cancel()
+                                if response.statusCode == 200 { length = response.expectedContentLength }
                             }
+                            if Task.isCancelled { bytes.task.cancel(); throw CancellationError() }
                         }
-                        try Task.checkCancellation()
-                    }
-                    let (bytes, response) = try await session.bytes(for: upstream)
-                    if let http = response as? HTTPURLResponse, let final = http.url,
-                       httpsURL(final.absoluteString) != nil {
-                        if http.statusCode == 206, let rangeHeader,
-                           !Self.satisfiesRange(http.value(forHTTPHeaderField: "Content-Range"), requested: rangeHeader) {
+                        if let explicit = Self.explicitSuffix(rangeHeader, size: length) {
                             bytes.task.cancel()
-                            throw URLError(.badServerResponse)
+                            var retry = req
+                            retry.setValue(explicit, forHTTPHeaderField: "Range")
+                            trace?.mark(.upstreamRetry, count: http.statusCode)
+                            (bytes, http) = try await Self.upstreamResponse(session, for: retry, delegate: networkTiming)
                         }
-                        if (200...299).contains(http.statusCode) || http.statusCode == 416 { return (bytes, http) }
-                        bytes.task.cancel()
-                        throw MediaLocationError.http(http.statusCode)
                     }
+                    if http.statusCode == 206, let rangeHeader,
+                       !Self.satisfiesRange(http.value(forHTTPHeaderField: "Content-Range"), requested: rangeHeader) {
+                        bytes.task.cancel()
+                        throw URLError(.badServerResponse)
+                    }
+                    if (200...299).contains(http.statusCode) || http.statusCode == 416 { return (bytes, http) }
                     bytes.task.cancel()
-                    throw URLError(.badServerResponse)
+                    throw MediaLocationError.http(http.statusCode)
                 }
                 if let session { return try await fetch(session) }
                 return try await RoutedNetworkCore.shared.fetchRouted(for: candidate, sourceHint: sourceHint, fetch: fetch)
@@ -354,6 +369,22 @@ final class StreamProxyServer: @unchecked Sendable {
             }
         }
         throw lastError
+    }
+
+    private static func upstreamResponse(_ session: URLSession, for request: URLRequest, delegate: URLSessionTaskDelegate? = nil) async throws
+        -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse, let final = http.url, httpsURL(final.absoluteString) != nil else {
+            bytes.task.cancel()
+            throw URLError(.badServerResponse)
+        }
+        return (bytes, http)
+    }
+
+    private static func totalLength(_ response: HTTPURLResponse) -> Int64 {
+        if response.statusCode == 200 { return response.expectedContentLength }
+        let total = response.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last
+        return total.flatMap { Int64($0) } ?? -1
     }
 
     static func explicitSuffix(_ request: String, size: Int64) -> String? {

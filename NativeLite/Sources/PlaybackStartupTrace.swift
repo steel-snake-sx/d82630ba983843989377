@@ -7,7 +7,8 @@ struct PlaybackStartupTrace: Sendable {
         case torrentEngine, torrentMetadata, firstPeer, fileSelected, peerWaitExpired
         case firstUsefulBytes, torrentStartupData, firstRange, rangeTimedOut
         case engineOpen, engineReady, engineFailed, engineRetry, firstFrame, stablePlayback
-        case dns, tcp, demuxOpen, streamInfo, readVideo, decodeVideo, bufferReady
+        case dns, tcp, tls, demuxOpen, streamInfo, readVideo, decodeVideo, bufferReady
+        case sourceLookup, sourceResolved, upstreamResponse, upstreamRetry
     }
 
     let id = UUID()
@@ -21,4 +22,33 @@ struct PlaybackStartupTrace: Sendable {
         DebugDiagnosticsStore.log("Запуск видео", "attempt=\(id.uuidString) stage=\(stage.rawValue) elapsed_ms=\(milliseconds)\(metric)")
         #endif
     }
+
+    func networkDelegate() -> URLSessionTaskDelegate? {
+        #if DEBUG
+        NetworkTiming(trace: self)
+        #else
+        nil
+        #endif
+    }
+
+    #if DEBUG
+    private final class NetworkTiming: NSObject, URLSessionTaskDelegate {
+        let trace: PlaybackStartupTrace
+
+        init(trace: PlaybackStartupTrace) { self.trace = trace }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            for transaction in metrics.transactionMetrics {
+                record(.dns, transaction.domainLookupStartDate, transaction.domainLookupEndDate)
+                record(.tcp, transaction.connectStartDate, transaction.secureConnectionStartDate ?? transaction.connectEndDate)
+                record(.tls, transaction.secureConnectionStartDate, transaction.secureConnectionEndDate)
+            }
+        }
+
+        private func record(_ stage: Stage, _ start: Date?, _ end: Date?) {
+            guard let start, let end, end >= start else { return }
+            trace.mark(stage, count: Int(end.timeIntervalSince(start) * 1_000))
+        }
+    }
+    #endif
 }
