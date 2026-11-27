@@ -54,14 +54,9 @@ enum CatalogTitleSearch {
     static func load(query: String, recovery: Bool = false,
                      fetch: @escaping (String) async throws -> [LibraryItem]) async throws -> [LibraryItem] {
         let title = Query(query).title
-        guard title != query else {
-            let rows = try await fetch(query)
-            let words = tokens(query)
-            guard recovery, !hasFullMatch(rows, words: words) else { return rows }
-            return try await recover(title: query, rows: rows, fetch: fetch)
-        }
+        guard title != query else { return try await fetchTitle(query, recovery: recovery, fetch: fetch) }
         async let literal = fetch(query)
-        let baseItems = try? await load(query: title, recovery: recovery, fetch: fetch)
+        let baseItems = try? await fetchTitle(title, recovery: recovery, fetch: fetch)
         do {
             let literalItems = try await literal
             try Task.checkCancellation()
@@ -71,6 +66,13 @@ enum CatalogTitleSearch {
             if let baseItems { return baseItems }
             throw error
         }
+    }
+
+    private static func fetchTitle(_ title: String, recovery: Bool,
+                                   fetch: @escaping (String) async throws -> [LibraryItem]) async throws -> [LibraryItem] {
+        let rows = try await fetch(title)
+        guard recovery, !hasFullMatch(rows, words: tokens(title)) else { return rows }
+        return try await recover(title: title, rows: rows, fetch: fetch)
     }
 
     private static func recover(title: String, rows: [LibraryItem],
