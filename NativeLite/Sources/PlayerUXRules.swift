@@ -4,7 +4,29 @@ enum PlayerSpeedMode: String, CaseIterable {
     case quick, fine
 }
 
+enum PlayerSideButtonAction: String, CaseIterable {
+    static let key = "player-side-button-action-v1"
+    case seek, episodes
+
+    var title: String {
+        switch self {
+        case .seek: "Перемотка на 10 секунд"
+        case .episodes: "Предыдущая и следующая серия"
+        }
+    }
+
+    func forPlayback(hasEpisodes: Bool) -> Self { hasEpisodes ? self : .seek }
+}
+
 enum PlayerUXRules {
+    static let transportTargetSize: CGFloat = 64
+
+    static func transportTarget(in contentFrame: CGRect) -> CGRect {
+        let half = transportTargetSize / 2
+        return CGRect(x: contentFrame.midX - half, y: contentFrame.midY - half,
+                      width: transportTargetSize, height: transportTargetSize)
+    }
+
     // Integer hundredths keep both controls in sync without rounding a fine
     // value to the closest preset before the quick +/- button is applied.
     static let speeds = 50...200

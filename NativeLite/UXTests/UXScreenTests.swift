@@ -204,7 +204,8 @@ final class UXScreenTests: XCTestCase {
 
     func testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed() {
         let app = launch(theme: "dark", extraArguments: ["-auto_next_episode", "YES", "-auto_next_duration", "1",
-                                                         "-player-hide-controls-v1", "NO"])
+                                                         "-player-hide-controls-v1", "NO",
+                                                         "-player-side-button-action-v1", "seek"])
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 20))
         series.tap()
@@ -247,6 +248,35 @@ final class UXScreenTests: XCTestCase {
         }, evaluatedWith: nil)
         wait(for: [advancing], timeout: 10)
         capture("25-player-auto-next")
+    }
+
+    func testEpisodeSideButtonsSwitchImmediatelyAndDisableMissingNeighbor() {
+        let app = launch(theme: "dark", extraArguments: [
+            "-player-side-button-action-v1", "episodes", "-player-episode-advance-v1", "countdown",
+            "-auto_next_duration", "15", "-player-hide-controls-v1", "NO"
+        ])
+        let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
+        XCTAssertTrue(series.waitForExistence(timeout: 20))
+        series.tap()
+        let play = app.buttons["ux-detail-play"]
+        wait(for: [expectation(for: NSPredicate { _, _ in play.isHittable && play.isEnabled }, evaluatedWith: nil)], timeout: 12)
+        play.tap()
+        let first = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch
+        let second = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 12))
+        let previous = app.buttons["ux-player-side-previous"]
+        let next = app.buttons["ux-player-side-next"]
+        XCTAssertTrue(previous.exists)
+        XCTAssertFalse(previous.isEnabled)
+        XCTAssertTrue(next.isEnabled)
+        XCTAssertFalse(app.buttons["ux-player-side-forward"].exists)
+        next.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 14))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Следующая серия через")).firstMatch.exists)
+        XCTAssertTrue(previous.isEnabled)
+        previous.tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 14))
+        XCTAssertFalse(previous.isEnabled)
     }
 
     private func revealPlayerControls(in app: XCUIApplication) {
@@ -315,7 +345,7 @@ final class UXScreenTests: XCTestCase {
     }
 
     func testManualLandscapeAndSpeed() {
-        let app = launch(theme: "dark", extraArguments: ["-player-hide-controls-v1", "NO"])
+        let app = launch(theme: "dark", extraArguments: ["-player-hide-controls-v1", "NO", "-player-side-button-action-v1", "episodes"])
         tab("Настройки", in: app)
         app.staticTexts["Воспроизведение"].tap()
         let field = app.textFields["HTTPS-видео или magnet"]
@@ -334,6 +364,13 @@ final class UXScreenTests: XCTestCase {
         }, evaluatedWith: nil)
         wait(for: [playableFrame], timeout: 12)
         pausePlayer(in: app)
+        XCTAssertTrue(app.buttons["ux-player-side-back"].isEnabled)
+        XCTAssertTrue(app.buttons["ux-player-side-forward"].isEnabled)
+        XCTAssertFalse(app.buttons["ux-player-side-next"].exists)
+        XCTAssertTrue(app.buttons["ux-player-side-back"].isEnabled)
+        XCTAssertTrue(app.buttons["ux-player-side-forward"].isEnabled)
+        XCTAssertFalse(app.buttons["ux-player-side-next"].exists)
+        checkHiddenPlaybackTap(in: app)
         capture("12-player-portrait")
         let quality = app.buttons["ux-player-quality"]
         XCTAssertTrue(quality.isHittable)
@@ -352,6 +389,7 @@ final class UXScreenTests: XCTestCase {
         rotate.tap()
         let plus = app.buttons["ux-speed-rail-plus"]
         XCTAssertTrue(plus.waitForExistence(timeout: 6))
+        checkHiddenPlaybackTap(in: app)
         plus.tap()
         XCTAssertTrue(app.buttons["ux-speed-rail-value"].label.contains("25"))
         capture("13-player-landscape")
@@ -390,6 +428,24 @@ final class UXScreenTests: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeRight
         rotate.tap()
         capture("18-player-opposite-landscape")
+    }
+
+    private func checkHiddenPlaybackTap(in app: XCUIApplication) {
+        let toggle = app.buttons["ux-player-toggle-playback"]
+        XCTAssertEqual(toggle.label, "Воспроизвести")
+        let center = app.coordinate(withNormalizedOffset: CGVector(
+            dx: (toggle.frame.midX - app.frame.minX) / app.frame.width,
+            dy: (toggle.frame.midY - app.frame.minY) / app.frame.height
+        ))
+        revealPlayerControls(in: app)
+        wait(for: [expectation(for: NSPredicate { _, _ in !toggle.exists }, evaluatedWith: nil)], timeout: 4)
+        center.tap()
+        revealPlayerControls(in: app)
+        wait(for: [expectation(for: NSPredicate { _, _ in toggle.exists && toggle.label == "Пауза" }, evaluatedWith: nil)], timeout: 5)
+        revealPlayerControls(in: app)
+        wait(for: [expectation(for: NSPredicate { _, _ in !toggle.exists }, evaluatedWith: nil)], timeout: 4)
+        center.tap()
+        wait(for: [expectation(for: NSPredicate { _, _ in toggle.exists && toggle.label == "Воспроизвести" }, evaluatedWith: nil)], timeout: 5)
     }
 
     private func launch(theme: String, largeText: Bool = false, extraArguments: [String] = []) -> XCUIApplication {

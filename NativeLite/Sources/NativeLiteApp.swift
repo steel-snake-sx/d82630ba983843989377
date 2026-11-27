@@ -40,6 +40,7 @@ private struct LibraryScreen: View {
     @AppStorage(NextEpisodeSettings.modeKey) private var episodeMode = ""
     @AppStorage(NextEpisodeSettings.delayKey) private var episodeDelay = 10
     @AppStorage("player-hide-controls-v1") private var autoHidePlayerControls = true
+    @AppStorage(PlayerSideButtonAction.key) private var sideButtonAction = PlayerSideButtonAction.episodes
     @AppStorage("catalog-show-adult-v1") private var showAdult = false
     @AppStorage("catalog-unrated-v1") private var unrated = CatalogAgePolicy.Unknown.include
     @AppStorage("catalog-provider-filters-v1") private var storedCatalogFilters = Data()
@@ -809,6 +810,12 @@ private struct LibraryScreen: View {
         UXSettingsPage("Воспроизведение") {
             UXSettingsSection("Плеер") {
                 Toggle("Автоматически скрывать кнопки плеера", isOn: $autoHidePlayerControls).uxSettingInsets()
+                UXRule()
+                Picker("Действие боковых кнопок", selection: $sideButtonAction) {
+                    ForEach(PlayerSideButtonAction.allCases, id: \.self) { action in Text(action.title).tag(action) }
+                }
+                .uxSettingInsets()
+                .accessibilityIdentifier("ux-player-side-button-action")
                 UXRule()
                 UXRowLabel(title: "Перемотка двойным тапом", subtitle: "На 10 секунд назад или вперёд")
                 UXRule()

@@ -3,6 +3,21 @@ import XCTest
 @testable import NativeLite
 
 final class PlayerUXTests: XCTestCase {
+    func testEpisodeTransportFallsBackToSeekingForStandaloneMovies() {
+        XCTAssertEqual(PlayerSideButtonAction.seek.forPlayback(hasEpisodes: true), .seek)
+        XCTAssertEqual(PlayerSideButtonAction.episodes.forPlayback(hasEpisodes: false), .seek)
+        XCTAssertEqual(PlayerSideButtonAction.episodes.forPlayback(hasEpisodes: true), .episodes)
+    }
+
+    func testHiddenTransportUsesTheVisibleTargetWithRotatedSafeArea() {
+        let portrait = PlayerUXRules.transportTarget(in: CGRect(x: 0, y: 44, width: 414, height: 818))
+        XCTAssertEqual(portrait, CGRect(x: 175, y: 421, width: 64, height: 64))
+        let landscape = PlayerUXRules.transportTarget(in: CGRect(x: 44, y: 0, width: 818, height: 414))
+        XCTAssertEqual(landscape, CGRect(x: 421, y: 175, width: 64, height: 64))
+        XCTAssertFalse(landscape.contains(CGPoint(x: landscape.midX + 56, y: landscape.midY)))
+        XCTAssertTrue(landscape.contains(CGPoint(x: landscape.midX, y: landscape.midY)))
+    }
+
     @MainActor
     func testDeclaredProviderContainersKeepExtensionlessVideoOnAVPlayer() throws {
         let url = try XCTUnwrap(URL(string: "https://media.example.org/video"))

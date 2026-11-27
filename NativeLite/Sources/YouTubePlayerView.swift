@@ -39,6 +39,7 @@ struct YouTubePlayerView: View {
     @AppStorage(NextEpisodeSettings.modeKey) private var nextModeValue = ""
     @AppStorage(NextEpisodeSettings.delayKey) private var autoNextDuration = 10
     @AppStorage("player-hide-controls-v1") private var autoHideControls = true
+    @AppStorage(PlayerSideButtonAction.key) private var sideButtonAction = PlayerSideButtonAction.episodes
     @AppStorage("player-subtitle-delay-v1") private var subtitleDelay = 0.0
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage(MediaSkipMode.endingKey) private var endingModeValue = ""
@@ -329,7 +330,7 @@ struct YouTubePlayerView: View {
                 .scaleEffect(transform.scale)
                 .offset(transform.offset)
                 .accessibilityHidden(true)
-            gestureSurface()
+            gestureSurface(safe: safe)
             PlayerSubtitleOverlay(model: playback.subtitleModel, external: playback.externalCaption,
                                   padding: (controlsVisible && !screenLocked ? 92 : 18) + safe.bottom)
                 .padding(.leading, safe.leading)
@@ -424,21 +425,35 @@ struct YouTubePlayerView: View {
         }
     }
 
-    private func gestureSurface() -> some View {
+    private func gestureSurface(safe: EdgeInsets) -> some View {
         GeometryReader { geometry in
+            let content = CGRect(x: safe.leading, y: safe.top,
+                                 width: max(0, geometry.size.width - safe.leading - safe.trailing),
+                                 height: max(0, geometry.size.height - safe.top - safe.bottom))
+            let center = PlayerUXRules.transportTarget(in: content)
             Rectangle().fill(.clear).contentShape(Rectangle())
-            .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
-                switch tap {
-                case .first(let value):
-                    if !screenLocked { skip(value.location.x < geometry.size.width / 2 ? -10 : 10) }
-                case .second(let value):
-                    let step = value.location.x < geometry.size.width / 2 ? -10 : 10
-                    if !screenLocked, let seekFeedback, (seekFeedback > 0) == (step > 0) { skip(step) }
-                    else { toggleControls() }
-                }
-            })
+                .gesture(playerTaps(midX: geometry.size.width / 2) { location, step in
+                    if !controlsVisible, !screenLocked, center.contains(location), playback.failure == nil {
+                        togglePlayback()
+                    } else if !screenLocked, let seekFeedback, (seekFeedback > 0) == (step > 0) {
+                        skip(step)
+                    } else {
+                        toggleControls()
+                    }
+                })
         }
         .accessibilityHidden(true)
+    }
+
+    private func playerTaps(midX: CGFloat, singleTap: @escaping (CGPoint, Int) -> Void) -> some Gesture {
+        SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
+            switch tap {
+            case .first(let value):
+                if !screenLocked { skip(value.location.x < midX ? -10 : 10) }
+            case .second(let value):
+                singleTap(value.location, value.location.x < midX ? -10 : 10)
+            }
+        }
     }
 
     private func viewportGestures(zoom: PlayerZoom.Geometry, safe: EdgeInsets) -> some Gesture {
@@ -473,6 +488,10 @@ struct YouTubePlayerView: View {
         return ZStack {
             transport
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            if playback.isBuffering {
+                ProgressView().tint(.white).allowsHitTesting(false)
+                    .accessibilityLabel("Буферизация")
+            }
 
             speedCapsule
                 .padding(.leading, gutter + (landscape ? 8 : 1))
@@ -550,30 +569,42 @@ struct YouTubePlayerView: View {
 
     private var transport: some View {
         HStack(spacing: 24) {
-            icon("gobackward.10", label: "Назад 10 секунд", size: 21) { skip(-10) }
-                .disabled(!playback.canSeek)
-            Button {
-                cancelCountdown()
-                reachedEnd = false
-                playback.togglePlayback()
-                scheduleHide()
-            } label: {
-                ZStack {
-                    if playback.isBuffering {
-                        ProgressView().tint(.white)
-                    } else {
-                        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 29, weight: .semibold))
-                    }
-                }
-                .frame(width: 64, height: 64)
-                .background(.black.opacity(0.60), in: Circle())
+            sideTransport(next: false)
+            Color.clear
+                .frame(width: PlayerUXRules.transportTargetSize, height: PlayerUXRules.transportTargetSize)
                 .contentShape(Rectangle())
+                .gesture(playerTaps(midX: PlayerUXRules.transportTargetSize / 2) { _, _ in togglePlayback() })
+                .accessibilityElement()
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
+                .accessibilityIdentifier("ux-player-toggle-playback")
+                .accessibilityAction { togglePlayback() }
+            sideTransport(next: true)
+        }
+    }
+
+    private func togglePlayback() {
+        cancelCountdown()
+        playback.togglePlayback()
+        scheduleHide()
+    }
+
+    @ViewBuilder private func sideTransport(next: Bool) -> some View {
+        if sideButtonAction.forPlayback(hasEpisodes: hasEpisodes) == .episodes {
+            icon(next ? "forward.end.fill" : "backward.end.fill",
+                 label: next ? "Следующая серия" : "Предыдущая серия", size: 21) {
+                stepEpisode(next: next)
             }
-            .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
-            .accessibilityIdentifier("ux-player-toggle-playback")
-            icon("goforward.10", label: "Вперёд 10 секунд", size: 21) { skip(10) }
-                .disabled(!playback.canSeek)
+            .accessibilityIdentifier(next ? "ux-player-side-next" : "ux-player-side-previous")
+            .disabled(!(next ? hasNextEpisode : hasPreviousEpisode) || switchingEpisode || playback.isSwitching ||
+                      playback.isUsingOrStartingPiP)
+        } else {
+            icon(next ? "goforward.10" : "gobackward.10",
+                 label: next ? "Вперёд 10 секунд" : "Назад 10 секунд", size: 21) {
+                skip(next ? 10 : -10)
+            }
+            .accessibilityIdentifier(next ? "ux-player-side-forward" : "ux-player-side-back")
+            .disabled(!playback.canSeek)
         }
     }
 
@@ -749,6 +780,9 @@ struct YouTubePlayerView: View {
     }
 
     private var episodes: [PlayerEpisodeChoice] { item.context?.episodeChoices ?? [] }
+    private var hasEpisodes: Bool {
+        item.context?.item.kind == .series || item.context?.episodeID != nil || hasNextEpisode || hasPreviousEpisode || !episodes.isEmpty
+    }
     private var hasNextEpisode: Bool { item.context?.nextEpisodeWithVariant != nil || item.context?.nextEpisode != nil }
     private var hasPreviousEpisode: Bool { item.context?.previousEpisodeWithVariant != nil || item.context?.previousEpisode != nil }
     private var orientationLabel: String { playerRotation.direction.isLandscape ? "Вернуть портретный режим" : "Развернуть видео" }
@@ -956,6 +990,10 @@ struct YouTubePlayerView: View {
         case .settings:
             panelNavigation("Параметры плеера") {
                 Section {
+                    Picker("Действие боковых кнопок", selection: $sideButtonAction) {
+                        ForEach(PlayerSideButtonAction.allCases, id: \.self) { action in Text(action.title).tag(action) }
+                    }
+                    .accessibilityIdentifier("ux-player-side-button-action")
                     if playback.isSwitching {
                         Button("Отменить смену источника", role: .cancel) { playback.cancelSwitch(); sheet = nil }
                     }
