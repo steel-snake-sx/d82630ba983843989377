@@ -31,6 +31,68 @@ enum PlayerUXRules {
 
 }
 
+struct PlayerZoom: Equatable {
+    var scale: CGFloat = 1
+    var offset: CGSize = .zero
+
+    struct Geometry {
+        let viewport: CGSize
+        let fitted: CGSize
+        let fillScale: CGFloat
+
+        init(viewport: CGSize, video: CGSize, landscape: Bool) {
+            self.viewport = viewport
+            guard viewport.width > 0, viewport.height > 0,
+                  video.width.isFinite, video.height.isFinite, video.width > 0, video.height > 0 else {
+                fitted = viewport
+                fillScale = 1
+                return
+            }
+            let ratio = min(viewport.width / video.width, viewport.height / video.height)
+            fitted = CGSize(width: video.width * ratio, height: video.height * ratio)
+            let widthScale = viewport.width / fitted.width
+            // A wide video in portrait starts edge to edge, with its original
+            // aspect ratio. Only fullscreen landscape snaps to cover both edges.
+            fillScale = landscape ? max(widthScale, viewport.height / fitted.height) : widthScale
+        }
+
+        func clamped(_ zoom: PlayerZoom) -> PlayerZoom {
+            let x = max(0, (fitted.width * zoom.scale - viewport.width) / 2)
+            let y = max(0, (fitted.height * zoom.scale - viewport.height) / 2)
+            return PlayerZoom(scale: zoom.scale, offset: CGSize(
+                width: min(x, max(-x, zoom.offset.width)),
+                height: min(y, max(-y, zoom.offset.height))
+            ))
+        }
+
+        func magnify(_ initial: PlayerZoom, by amount: CGFloat, at anchor: CGPoint) -> PlayerZoom {
+            let scale = min(max(8, fillScale), max(1, initial.scale * amount))
+            let ratio = scale / initial.scale
+            let x = (anchor.x - 0.5) * viewport.width
+            let y = (anchor.y - 0.5) * viewport.height
+            return clamped(PlayerZoom(scale: scale, offset: CGSize(
+                width: x + (initial.offset.width - x) * ratio,
+                height: y + (initial.offset.height - y) * ratio
+            )))
+        }
+
+        func settled(_ zoom: PlayerZoom, by amount: CGFloat, wasFit: Bool, wasFill: Bool) -> Settlement {
+            if zoom.scale <= 1.02 || (amount <= 0.92 && (wasFill || zoom.scale <= fillScale * 1.02)) {
+                return .fit
+            }
+            if wasFit && fillScale > 1.02 && amount >= 1.08 && zoom.scale <= fillScale * 1.25 {
+                return .fill
+            }
+            if wasFill && abs(amount - 1) < 0.08 { return .fill }
+            return .detail(zoom)
+        }
+    }
+
+    enum Settlement: Equatable {
+        case fit, fill, detail(PlayerZoom)
+    }
+}
+
 struct EpisodeSearchQuery {
     private let text: String
     private let ordinal: Decimal?
@@ -67,36 +129,14 @@ struct EpisodeSearchQuery {
     }
 }
 
-/// Carries the original absolute timestamp across decoder reopens. A shorter
-/// failed cut may clamp its own seek, but must not lower the next attempt.
-struct PlayerResumeRecovery {
-    enum Stage: Equatable {
-        case primary, sameEngineRetry, alternateEngine
-    }
-
-    enum Retry: Equatable {
-        case reopenSameEngine, useAlternateEngine
-    }
-
-    let position: Double
-    let stage: Stage
-
-    init?(position: Double, stage: Stage = .primary) {
-        guard position.isFinite, position > 0 else { return nil }
-        self.position = position
-        self.stage = stage
-    }
-
-    func retry(afterSeekFailure: Bool) -> Retry? {
-        switch stage {
-        case .primary: afterSeekFailure ? .reopenSameEngine : .useAlternateEngine
-        case .sameEngineRetry: .useAlternateEngine
-        case .alternateEngine: nil
+enum PlayerResumeRecovery {
+    static func seekTime(_ position: Double, duration: Double) -> Double {
+        let target = PlayerUXRules.absoluteTime(position, duration: duration)
+        // A shorter rendition must land in playable media rather than at EOF.
+        if duration.isFinite, duration > 0, target >= duration {
+            return max(0, duration - 0.1)
         }
-    }
-
-    func target(duration: Double) -> Double {
-        PlayerUXRules.absoluteTime(position, duration: duration)
+        return target
     }
 
     static func confirmsTick(_ seconds: Double, target: Double) -> Bool {

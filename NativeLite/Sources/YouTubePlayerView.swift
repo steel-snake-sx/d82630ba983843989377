@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import KSPlayer
 import SwiftUI
 
@@ -59,6 +60,11 @@ struct YouTubePlayerView: View {
     @State private var queuedPanel: Panel?
     @State private var showsPlayerSheet = false
     @State private var showFineSpeed = false
+    @State private var showQualityPicker = false
+    @State private var presentedVideoSize: CGSize = .zero
+    @State private var hlsResolutions: [StreamQuality.Resolution] = []
+    @State private var hlsLimit: StreamQuality.Resolution?
+    @State private var inspectedHLS = false
     @State private var scrubTime: Double?
     @State private var hideTask: Task<Void, Never>?
     @State private var feedbackTask: Task<Void, Never>?
@@ -70,8 +76,8 @@ struct YouTubePlayerView: View {
     @State private var episodeRequest: PlayerEpisodeRequest?
     @State private var episodeFallback: EpisodeFallback?
     @State private var episodeError: String?
-    @State private var videoZoom: CGFloat = 1
-    @GestureState private var liveZoom: CGFloat = 1
+    @State private var videoZoom: PlayerZoom?
+    @GestureState private var pinch: MagnifyGesture.Value?
 
     private enum Panel: String, Identifiable {
         case settings, sources, quality, subtitles, episodes, episodeSources
@@ -103,6 +109,19 @@ struct YouTubePlayerView: View {
     var body: some View {
         playerEvents
             .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
+            .task(id: activeItemID) {
+                presentedVideoSize = .zero
+                guard let media = playback.activePlayerItem else { return }
+                for await size in media.publisher(for: \.presentationSize, options: [.initial, .new]).values {
+                    guard !Task.isCancelled, playback.activePlayerItem === media else { return }
+                    presentedVideoSize = size
+                }
+            }
+            .onChange(of: activeItemID) {
+                hlsResolutions = []
+                hlsLimit = nil
+                inspectedHLS = false
+            }
             .task(id: playback.isReady ? playback.continuityPreference : nil, priority: .utility) {
                 guard playback.isReady, let preference = playback.continuityPreference,
                       let prefetch = item.context?.prefetchNext else { return }
@@ -117,7 +136,10 @@ struct YouTubePlayerView: View {
             }
             .sheet(item: $sheet, onDismiss: {
                 showsPlayerSheet = false
-                if let queuedPanel {
+                if queuedPanel == .quality {
+                    showsHiddenQuality = false
+                    showQualityPicker = true
+                } else if let queuedPanel {
                     sheet = queuedPanel
                 } else if episodeFallback != nil && sheet == nil {
                     episodeFallback = nil
@@ -155,7 +177,10 @@ struct YouTubePlayerView: View {
                 let layout = PlayerViewport.size(geometry.size, rotatedBy: turns)
                 let landscape = playerRotation.direction.isLandscape
                 let safe = PlayerViewport.insets(safeArea.safeAreaInsets, rotatedBy: turns)
-                videoStage(landscape: landscape, width: max(0, layout.width - safe.leading - safe.trailing), safe: safe)
+                let video = presentedVideoSize.width > 0 && presentedVideoSize.height > 0
+                    ? presentedVideoSize : playback.presentationSize
+                let zoom = PlayerZoom.Geometry(viewport: layout, video: video, landscape: layout.width > layout.height)
+                videoStage(landscape: landscape, width: max(0, layout.width - safe.leading - safe.trailing), safe: safe, zoom: zoom)
                 .frame(width: layout.width, height: layout.height)
                 .rotationEffect(.degrees(Double(turns) * 90))
                 .frame(width: geometry.size.width, height: geometry.size.height)
@@ -208,12 +233,16 @@ struct YouTubePlayerView: View {
             .onChange(of: autoNext) { _, enabled in
                 if enabled { startCountdown() } else { cancelCountdown() }
             }
-            .onChange(of: playback.isFilling) { videoZoom = 1 }
+            .onChange(of: playerRotation.direction.isLandscape) { videoZoom = nil }
             .onChange(of: sheet) { _, value in
                 if value == nil { scheduleHide(); startCountdown() }
                 else { hideTask?.cancel(); suspendCountdown() }
             }
             .onChange(of: showFineSpeed) { _, visible in
+                if visible { hideTask?.cancel(); suspendCountdown() }
+                else { scheduleHide(); startCountdown() }
+            }
+            .onChange(of: showQualityPicker) { _, visible in
                 if visible { hideTask?.cancel(); suspendCountdown() }
                 else { scheduleHide(); startCountdown() }
             }
@@ -244,13 +273,15 @@ struct YouTubePlayerView: View {
         playback.close()
     }
 
-    private func videoStage(landscape: Bool, width: CGFloat, safe: EdgeInsets) -> some View {
-        ZStack {
+    private func videoStage(landscape: Bool, width: CGFloat, safe: EdgeInsets, zoom: PlayerZoom.Geometry) -> some View {
+        let transform = videoTransform(in: zoom, pinch: screenLocked ? nil : pinch)
+        return ZStack {
             PlayerVideoSurface(video: playback.videoView)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .scaleEffect(screenLocked ? videoZoom : min(3, max(1, videoZoom * liveZoom)))
+                .frame(width: zoom.fitted.width, height: zoom.fitted.height)
+                .scaleEffect(transform.scale)
+                .offset(transform.offset)
                 .accessibilityHidden(true)
-            gestureSurface()
+            gestureSurface(zoom: zoom)
             PlayerSubtitleOverlay(model: playback.subtitleModel, external: playback.externalCaption,
                                   padding: (controlsVisible && !screenLocked ? 92 : 18) + safe.bottom)
                 .padding(.leading, safe.leading)
@@ -304,12 +335,35 @@ struct YouTubePlayerView: View {
                 openingEpisodePrompt.padding(safe)
             }
         }
+        .frame(width: zoom.viewport.width, height: zoom.viewport.height)
         .foregroundStyle(.white)
         .buttonStyle(.plain)
         .clipped()
     }
 
-    private func gestureSurface() -> some View {
+    private func videoTransform(in geometry: PlayerZoom.Geometry, pinch: MagnifyGesture.Value?) -> PlayerZoom {
+        let initial = geometry.clamped(videoZoom ?? PlayerZoom(scale: playback.isFilling ? geometry.fillScale : 1))
+        guard let pinch else { return initial }
+        return geometry.magnify(initial, by: pinch.magnification, at: CGPoint(x: pinch.startAnchor.x, y: pinch.startAnchor.y))
+    }
+
+    private func finishPinch(_ pinch: MagnifyGesture.Value, in geometry: PlayerZoom.Geometry) {
+        let transform = videoTransform(in: geometry, pinch: pinch)
+        let result = geometry.settled(transform, by: pinch.magnification,
+                                      wasFit: videoZoom == nil && !playback.isFilling,
+                                      wasFill: videoZoom == nil && playback.isFilling)
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            switch result {
+            case .fit, .fill:
+                videoZoom = nil
+                playback.setFill(result == .fill)
+            case .detail(let zoom):
+                videoZoom = zoom
+            }
+        }
+    }
+
+    private func gestureSurface(zoom: PlayerZoom.Geometry) -> some View {
         GeometryReader { geometry in
             Rectangle().fill(.clear).contentShape(Rectangle())
             .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
@@ -322,25 +376,21 @@ struct YouTubePlayerView: View {
                     else { toggleControls() }
                 }
             })
-            .simultaneousGesture(DragGesture(minimumDistance: 26).onChanged { _ in
-                hideTask?.cancel()
-            }.onEnded { value in
-                if !screenLocked, abs(value.translation.height) > 42,
-                   abs(value.translation.height) > 1.45 * abs(value.translation.width) {
-                     playerRotation.setLandscape(value.translation.height < 0)
+            .simultaneousGesture(MagnifyGesture().simultaneously(with: DragGesture(minimumDistance: 26))
+                .updating($pinch) { value, pinch, _ in
+                    if let value = value.first { pinch = value }
                 }
-                scheduleHide()
-            })
-            .simultaneousGesture(MagnifyGesture()
-                .updating($liveZoom) { value, scale, _ in scale = value.magnification }
                 .onChanged { _ in hideTask?.cancel() }
                 .onEnded { value in
-                guard !screenLocked else { return }
-                let scaled = videoZoom * value.magnification
-                videoZoom = min(3, max(1, scaled))
-                if scaled < 0.9 { playback.setFill(false) }
-                scheduleHide()
-            })
+                    defer { scheduleHide() }
+                    guard !screenLocked else { return }
+                    if let pinch = value.first {
+                        finishPinch(pinch, in: zoom)
+                    } else if let drag = value.second, abs(drag.translation.height) > 42,
+                              abs(drag.translation.height) > 1.45 * abs(drag.translation.width) {
+                        playerRotation.setLandscape(drag.translation.height < 0)
+                    }
+                })
         }
             .accessibilityHidden(true)
     }
@@ -351,10 +401,9 @@ struct YouTubePlayerView: View {
             transport
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
-            speedCapsule(landscape: landscape)
+            speedCapsule
                 .padding(.leading, gutter + (landscape ? 8 : 1))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: landscape ? .leading : .topLeading)
-                .padding(.top, landscape ? 0 : 46)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 
             VStack(spacing: 0) {
                 topBar(width: width, landscape: landscape)
@@ -365,10 +414,6 @@ struct YouTubePlayerView: View {
                     }
                 Spacer(minLength: 0)
                 bottomBar(landscape: landscape)
-                    .background(alignment: .bottom) {
-                        LinearGradient(colors: [.clear, .black.opacity(0.70)], startPoint: .top, endPoint: .bottom)
-                            .allowsHitTesting(false)
-                    }
             }
             .padding(.horizontal, gutter)
         }
@@ -400,13 +445,7 @@ struct YouTubePlayerView: View {
                     sheet = .subtitles
                 }
             }
-            if canPickQuality, let quality = playback.variant.quality, landscape || width >= 375 {
-                Button { sheet = .quality } label: {
-                    Text(quality.split(separator: " ").first.map { String($0) } ?? quality)
-                        .font(.caption.weight(.bold)).lineLimit(1).frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Качество: \(quality)")
-            }
+            qualityControl
             if playback.canUsePiP {
                 icon(playback.isPiPActive ? "pip.exit" : "pip.enter", label: "Картинка в картинке") {
                     playback.togglePiP()
@@ -461,7 +500,7 @@ struct YouTubePlayerView: View {
         }
     }
 
-    private func speedCapsule(landscape: Bool) -> some View {
+    private var speedCapsule: some View {
         let height: CGFloat = 44
         return VStack(spacing: 0) {
             speedStep("plus", label: "Ускорить на 0,25", amount: 25, height: height)
@@ -640,13 +679,162 @@ struct YouTubePlayerView: View {
         let options = liveAlternatives.playerOptions.isEmpty ? item.alternatives : liveAlternatives.playerOptions
         return [playback.variant] + options.filter { !$0.sameVariant(as: playback.variant) }
     }
-    private var canPickSource: Bool { playback.isReady && !item.isOffline && variants.count > 1 }
+    private var canPickSource: Bool {
+        playback.isReady && !playback.isSwitching && !playback.isUsingOrStartingPiP && !item.isOffline && variants.count > 1
+    }
     private var qualityVariants: [PlaybackAlternative] {
         variants.filter { $0.group == playback.variant.group && $0.voiceKey == playback.variant.voiceKey }
     }
-    private var canPickQuality: Bool { playback.isReady && qualityVariants.count > 1 }
     private var sourceLine: String {
         [playback.variant.sourceName, playback.variant.voice, playback.variant.quality].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var qualityControl: some View {
+        Button {
+            showsHiddenQuality = false
+            showQualityPicker = true
+        } label: {
+            Group {
+                if let label = hlsLimit.map({ "\($0.height)p" }) ?? playback.variant.quality {
+                    Text(label).font(.caption2.weight(.bold)).lineLimit(1)
+                } else {
+                    Image(systemName: "waveform").font(.system(size: 16, weight: .medium))
+                }
+            }
+            .frame(minWidth: 44, maxWidth: 65, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Качество")
+        .accessibilityValue(hlsLimit?.dimensions ?? playback.variant.quality ?? "Не указано")
+        .accessibilityIdentifier("ux-player-quality")
+        .disabled(playback.isSwitching)
+        .popover(isPresented: $showQualityPicker, arrowEdge: .top) {
+            qualityPicker
+                .presentationCompactAdaptation(.popover)
+                .task(id: playback.isReady ? activeItemID : nil) { await loadAdaptiveQuality() }
+                .onDisappear {
+                    if queuedPanel == .sources {
+                        queuedPanel = nil
+                        sheet = .sources
+                    }
+                }
+        }
+    }
+
+    private var qualityPicker: some View {
+        let candidates = qualityVariants
+        let allowed = filteredVariants(candidates)
+        let selected = playback.variant
+        let options = showsHiddenQuality ? candidates : [selected] + allowed.filter { !$0.sameVariant(as: selected) }
+        let adaptive = DisplayQualityFilter.filterBySettings(
+            hlsResolutions, settings: qualitySettings,
+            source: { _ in selected.sourceName }, voice: { _ in selected.voice },
+            quality: { "\($0.height)p" }, sourceIdentity: { _ in selected.group.key }
+        )
+        let limits = showsHiddenQuality ? hlsResolutions : adaptive
+        let hasHidden = options.count < candidates.count || limits.count < hlsResolutions.count
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("Качество")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.top, 9)
+                .accessibilityAddTraits(.isHeader)
+            ViewThatFits(in: .vertical) {
+                qualityRows(options, limits: limits, hasHidden: hasHidden)
+                    .fixedSize(horizontal: false, vertical: true)
+                ScrollView { qualityRows(options, limits: limits, hasHidden: hasHidden) }
+            }
+        }
+        .padding(5)
+        .frame(width: 248)
+        .frame(maxHeight: 270)
+        .foregroundStyle(.primary)
+        .buttonStyle(.plain)
+    }
+
+    private func qualityRows(_ options: [PlaybackAlternative], limits: [StreamQuality.Resolution],
+                             hasHidden: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(options) { option in
+                let selected = option.sameVariant(as: playback.variant)
+                if !selected || hlsResolutions.isEmpty {
+                    Button {
+                        showQualityPicker = false
+                        if !selected { playback.beginSwitch(to: option) }
+                    } label: {
+                        playerSelectionRow(option.qualityLabel, selected: selected)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("ux-player-quality-\(option.qualityKey)")
+                    .disabled(!selected && (!playback.isReady || playback.isUsingOrStartingPiP))
+                }
+            }
+            if activeHLSAsset != nil && !inspectedHLS {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Читаем варианты HLS…")
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+            }
+            if !hlsResolutions.isEmpty {
+                Button { setHLSLimit(nil) } label: {
+                    playerSelectionRow("Авто (HLS)", selected: hlsLimit == nil)
+                        .padding(.horizontal, 12).frame(minHeight: 44)
+                }
+                ForEach(limits.reversed()) { limit in
+                    Button { setHLSLimit(limit) } label: {
+                        playerSelectionRow("До \(limit.dimensions)", selected: hlsLimit == limit)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                    }
+                }
+            }
+            if hasHidden || showsHiddenQuality {
+                Divider()
+                Button(showsHiddenQuality ? "Убрать скрытые" : "Показать скрытые") { showsHiddenQuality.toggle() }
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+            }
+            if canPickSource && variants.count > qualityVariants.count {
+                Divider()
+                Button("Другие источники…") {
+                    queuedPanel = .sources
+                    showQualityPicker = false
+                }
+                .foregroundStyle(.tint)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+            }
+        }
+        .font(.subheadline)
+    }
+
+    private var activeItemID: ObjectIdentifier? { playback.activePlayerItem.map(ObjectIdentifier.init) }
+
+    private var activeHLSAsset: AVURLAsset? {
+        guard let asset = playback.activePlayerItem?.asset as? AVURLAsset,
+              playback.variant.container == .hls || asset.url.pathExtension.lowercased() == "m3u8" else { return nil }
+        return asset
+    }
+
+    private func loadAdaptiveQuality() async {
+        guard !inspectedHLS, playback.isReady, let asset = activeHLSAsset else { return }
+        let itemID = activeItemID
+        let variants = try? await asset.load(.variants)
+        guard !Task.isCancelled, activeItemID == itemID else { return }
+        inspectedHLS = true
+        guard let variants else { return }
+        let sizes = variants.compactMap { variant -> StreamQuality.Resolution? in
+            guard let size = variant.videoAttributes?.presentationSize else { return nil }
+            return StreamQuality.presentedResolution(width: Double(size.width), height: Double(size.height))
+        }
+        hlsResolutions = Array(Set(sizes).sorted { ($0.height, $0.width) < ($1.height, $1.width) }.suffix(40))
+    }
+
+    private func setHLSLimit(_ limit: StreamQuality.Resolution?) {
+        guard let media = playback.activePlayerItem else { return }
+        media.preferredMaximumResolution = limit.map { CGSize(width: CGFloat($0.width), height: CGFloat($0.height)) } ?? .zero
+        hlsLimit = limit
+        showQualityPicker = false
     }
 
     @ViewBuilder private func panelView(_ panel: Panel) -> some View {
@@ -663,7 +851,7 @@ struct YouTubePlayerView: View {
         case .sources:
             streamPicker("Источники", candidates: variants)
         case .quality:
-            streamPicker("Качество", candidates: qualityVariants)
+            EmptyView()
         case .subtitles:
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
@@ -686,15 +874,17 @@ struct YouTubePlayerView: View {
                         Button("Отменить смену источника", role: .cancel) { playback.cancelSwitch(); sheet = nil }
                     }
                     Button(orientationLabel, systemImage: "rectangle.landscape.rotate") { sheet = nil; toggleOrientation() }
-                    Button(playback.isFilling ? "Вписать видео" : "Заполнить кадр", systemImage: "arrow.up.left.and.arrow.down.right") {
-                        playback.setFill(!playback.isFilling)
+                    Button(videoZoom != nil || playback.isFilling ? "Вписать видео" : "Заполнить кадр",
+                           systemImage: "arrow.up.left.and.arrow.down.right") {
+                        playback.setFill(videoZoom == nil && !playback.isFilling)
+                        videoZoom = nil
                         sheet = nil
                     }
                     Button("Блокировка управления", systemImage: "lock") { sheet = nil; screenLocked = true; scheduleHide() }
                     if canPickSource {
                         Button("Источник", systemImage: "point.3.connected.trianglepath.dotted") { openPanelAfterSettings(.sources) }
                     }
-                    if canPickQuality {
+                    if !playback.isSwitching {
                         Button("Качество", systemImage: "waveform") { openPanelAfterSettings(.quality) }
                     }
                     if hasNextEpisode {
@@ -739,10 +929,14 @@ struct YouTubePlayerView: View {
         }
     }
 
+    private func filteredVariants(_ candidates: [PlaybackAlternative]) -> [PlaybackAlternative] {
+        DisplayQualityFilter.filterBySettings(candidates, settings: qualitySettings,
+                                              source: \.sourceName, voice: \.voice, quality: \.quality,
+                                              sourceIdentity: { $0.group.key })
+    }
+
     private func streamPicker(_ title: String, candidates: [PlaybackAlternative]) -> some View {
-        let visible = DisplayQualityFilter.filterBySettings(candidates, settings: qualitySettings,
-                                                            source: \.sourceName, voice: \.voice, quality: \.quality,
-                                                            sourceIdentity: { $0.group.key })
+        let visible = filteredVariants(candidates)
         let selected = playback.variant
         let hasHidden = candidates.contains { candidate in
             candidate != selected && !visible.contains(candidate)
@@ -791,11 +985,12 @@ struct YouTubePlayerView: View {
 
     private func scheduleHide() {
         hideTask?.cancel()
-        guard autoHideControls, controlsVisible, playback.isPlaying, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
+        guard autoHideControls, controlsVisible, playback.isPlaying, !voiceOver,
+              sheet == nil, !showFineSpeed, !showQualityPicker, scrubTime == nil,
               !playback.isBuffering, !playback.isSwitching, nextCountdown == nil else { return }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, autoHideControls, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
+            guard !Task.isCancelled, autoHideControls, !voiceOver, sheet == nil, !showFineSpeed, !showQualityPicker, scrubTime == nil,
                   playback.isPlaying, !playback.isBuffering, !playback.isSwitching, nextCountdown == nil else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = false }
         }
@@ -820,7 +1015,8 @@ struct YouTubePlayerView: View {
     }
 
     private func startCountdown() {
-        guard reachedEnd, autoNext, scenePhase == .active, sheet == nil, !showFineSpeed, scrubTime == nil, !playback.isSwitching,
+        guard reachedEnd, autoNext, scenePhase == .active, sheet == nil, !showFineSpeed, !showQualityPicker,
+              scrubTime == nil, !playback.isSwitching,
                hasNextEpisode, nextTask == nil, !switchingEpisode else { return }
         let duration = min(60, max(1, autoNextDuration))
         nextCountdown = duration

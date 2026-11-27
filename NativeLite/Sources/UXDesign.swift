@@ -132,9 +132,22 @@ struct UXSettingsPage<Content: View>: View {
     }
 
     var body: some View {
+        page(showsTitle: true)
+    }
+
+    func uxSubnavigation(_ title: String, back: String) -> some View {
+        page(showsTitle: self.title != title).uxSubnavigation(title, back: back)
+    }
+
+    private func page(showsTitle: Bool) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                UXHeading(title, subtitle: subtitle)
+                if showsTitle {
+                    UXHeading(title, subtitle: subtitle)
+                } else if let subtitle {
+                    Text(subtitle).font(.footnote).foregroundStyle(UXColor.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 content
             }
             .padding(.horizontal, 19)

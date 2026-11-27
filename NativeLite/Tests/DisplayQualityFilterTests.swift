@@ -26,6 +26,26 @@ final class DisplayQualityFilterTests: XCTestCase {
                           settings.qualityRank("720p", source: "HDRezka"))
     }
 
+    func testOnlySelectedResolutionIsVisibleAcrossSourcesAndVoices() {
+        let fullHD = Stream("HDRezka", "Full HD", "fhd")
+        let hd = Stream("Kodik", "720p", "hd")
+        let fourK = Stream("HDRezka", "4K", "4k")
+        let sd = Stream("Filmix", "480p", "sd")
+        let otherVoice = Stream("HDRezka", "720p", "original", voice: "Оригинал")
+        let adaptive = Stream("Kodik", "HLS", "auto")
+        let streams = [fourK, fullHD, hd, sd, otherVoice, adaptive]
+        var settings = DisplayQualitySettings(selection: .only([]))
+
+        toggle(.resolution(1080), in: &settings)
+        XCTAssertEqual(visible(streams, settings), [fullHD])
+        toggle(.resolution(720), in: &settings)
+        XCTAssertEqual(visible(streams, settings), [fullHD, hd, otherVoice])
+        toggle(.resolution(480), in: &settings)
+        XCTAssertEqual(visible(streams, settings), [fullHD, hd, sd, otherVoice])
+        toggle(.resolution(1080), in: &settings)
+        XCTAssertEqual(visible(streams, settings), [hd, sd, otherVoice])
+    }
+
     func testFallbackIsNearestLowerOnlyWhenTheSourceAndVoiceHaveNoExactMatch() {
         let exact = Stream("HDRezka", "1080p", "a")
         let hidden = Stream(" hdrezka ", "720p", "b", voice: " дубляж ")
@@ -36,7 +56,7 @@ final class DisplayQualityFilterTests: XCTestCase {
         let onlyHigher = Stream("Filmix", "2160p", "g")
         let adaptive = Stream("Kodik (Anixart)", "HLS", "h")
         let streams = [exact, hidden, otherVoice, kodik, lower, higher, onlyHigher, adaptive]
-        var settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080, 480], includeNearestLower: true)
+        var settings = DisplayQualitySettings(selection: .only([.resolution(1080), .resolution(480)]), includeNearestLower: true)
         settings.includeUnknown = false
 
         XCTAssertEqual(visible(streams, settings), [exact, otherVoice, kodik])
@@ -60,33 +80,55 @@ final class DisplayQualityFilterTests: XCTestCase {
         let rezkaUnknown = Stream("HDRezka", nil, "d")
         let filmix = Stream("Filmix", "720p", "e")
         let streams = [kodik, kodikLower, rezka, rezkaUnknown, filmix]
-        var settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080], includeNearestLower: false)
+        var settings = DisplayQualitySettings(selection: .only([.resolution(1080)]))
         settings.includeUnknown = false
-        settings.updateRule(for: "Kodik") { $0.selectedHeights = [720] }
+        settings.updateRule(for: "Kodik") { $0.selection = .only([.resolution(720)]) }
         settings.updateRule(for: "HDRezka") {
-            $0.selectedHeights = []
+            $0.selection = .only([])
             $0.fallback = .allow
         }
 
         XCTAssertEqual(visible(streams, settings), [kodik])
-        settings.showAll = true
+        settings.select(.all())
         settings.includeUnknown = true
         XCTAssertEqual(visible(streams, settings), [kodik, rezkaUnknown, filmix])
     }
 
-    func testUltraAndRegularAreDistinctRenditionsAtTheSameResolution() {
+    func testNamed1080RenditionsAreRecognizedAndIndependentlySelectable() {
         let inferred = MediaLink(title: "HDRezka · Дубляж · 1080P  ULTRA", url: "https://example.test/video")
         let explicit = MediaLink(title: inferred.title, url: inferred.url, quality: "1080p")
+        let superLink = MediaLink(title: "HDRezka · Дубляж · 1080 Super", url: inferred.url)
         XCTAssertEqual(StreamQuality.declaredLabel(for: inferred), "1080p Ultra")
         XCTAssertEqual(StreamQuality.declaredLabel(for: explicit), "1080p")
+        XCTAssertEqual(StreamQuality.declaredLabel(for: superLink), "1080p Super")
         let ultra = Stream("HDRezka", StreamQuality.declaredLabel(for: inferred), "video")
+        let superHD = Stream("HDRezka", StreamQuality.declaredLabel(for: superLink), "video")
         let regular = Stream("HDRezka", StreamQuality.declaredLabel(for: explicit), "video")
         let alias = Stream("HDRezka", "Full HD", "video")
-        let settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080], includeNearestLower: false)
+        let streams = [ultra, superHD, regular, alias, ultra]
+        var settings = DisplayQualitySettings()
 
-        XCTAssertEqual(visible([ultra, regular, alias, ultra], settings), [ultra, regular])
+        XCTAssertEqual(visible(streams, settings), [ultra, superHD, regular])
+        toggle(.ultra1080, in: &settings)
+        XCTAssertEqual(visible(streams, settings), [superHD, regular])
+        toggle(.super1080, in: &settings)
+        XCTAssertEqual(visible(streams, settings), [regular])
+        settings.select(.only([.ultra1080]))
+        XCTAssertEqual(visible(streams, settings), [ultra])
+        settings.select(.only([.super1080]))
+        XCTAssertEqual(visible(streams, settings), [superHD])
         XCTAssertNotEqual(DisplayQualityFilter.renditionKey("1080p Ultra"), DisplayQualityFilter.renditionKey("1080p"))
+        XCTAssertNotEqual(DisplayQualityFilter.renditionKey("1080p Super"), DisplayQualityFilter.renditionKey("1080p Ultra"))
+        XCTAssertEqual(DisplayQualityFilter.renditionKey("1080 Super"), DisplayQualityFilter.renditionKey("1080p Super"))
         XCTAssertNotEqual(DisplayQualityFilter.renditionKey("1080i"), DisplayQualityFilter.renditionKey("1080p"))
+    }
+
+    func testFallbackDoesNotRestoreUncheckedNamedRenditions() {
+        let streams = [Stream("HDRezka", "1080p Ultra", "ultra"), Stream("HDRezka", "1080p Super", "super"),
+                       Stream("HDRezka", "720p", "regular")]
+        let settings = DisplayQualitySettings(selection: .only([.resolution(2160)]), includeNearestLower: true)
+
+        XCTAssertEqual(visible(streams, settings), [streams[2]])
     }
 
     func testResolutionParsingDoesNotMistakeIncidentalNumbersForFixedQuality() {
@@ -108,7 +150,7 @@ final class DisplayQualityFilterTests: XCTestCase {
                                      link: MediaLink(title: "1080p", url: "https://example.test/external", opensExternally: true))
         let download = DownloadVariantSelection(initial: hidden, currentEpisode: nil, seasonEpisodes: [], seasonLabel: nil)
         let sources = [otherVoice, allowed, kodik, adaptive, external]
-        var settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080], includeNearestLower: false)
+        var settings = DisplayQualitySettings(selection: .only([.resolution(1080), .ultra1080]))
         settings.includeUnknown = false
         settings.updateRule(for: "Kodik") { $0.fallback = .allow }
 
@@ -117,6 +159,10 @@ final class DisplayQualityFilterTests: XCTestCase {
         XCTAssertEqual(download.selectedVariant(in: available), allowed)
         XCTAssertEqual(download.selectedVariant(in: available, choice: hidden), allowed)
         XCTAssertEqual(download.selectedVariant(in: available, choice: kodik), kodik)
+        toggle(.ultra1080, in: &settings)
+        let withoutUltra = download.availableVariants(sources, settings: settings)
+        XCTAssertEqual(withoutUltra, [otherVoice, kodik])
+        XCTAssertNotEqual(download.selectedVariant(in: withoutUltra, choice: allowed), allowed)
         let none = download.availableVariants([external, adaptive], settings: settings)
         XCTAssertTrue(none.isEmpty)
         XCTAssertNil(download.selectedVariant(in: none, choice: hidden))
@@ -130,7 +176,7 @@ final class DisplayQualityFilterTests: XCTestCase {
         let fallback = variant(second, "720p", "b")
         let sameURL = variant(third, "1080p", "a")
         let download = DownloadVariantSelection(initial: exact, currentEpisode: nil, seasonEpisodes: [], seasonLabel: nil)
-        let settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080], includeNearestLower: true)
+        let settings = DisplayQualitySettings(selection: .only([.resolution(1080)]), includeNearestLower: true)
 
         XCTAssertEqual(download.availableVariants([fallback, sameURL], settings: settings), [exact, fallback, sameURL])
     }
@@ -141,9 +187,15 @@ final class DisplayQualityFilterTests: XCTestCase {
         link.continuityID = "alternate-version"
         let alternate = DetailVariant(source: initial.source, link: link)
         let download = DownloadVariantSelection(initial: initial, currentEpisode: nil, seasonEpisodes: [], seasonLabel: nil)
-        let settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080], includeNearestLower: false)
+        let settings = DisplayQualitySettings(selection: .only([.resolution(1080)]))
 
         XCTAssertEqual(download.availableVariants([initial, alternate], settings: settings), [initial, alternate])
+    }
+
+    private func toggle(_ option: StreamQuality.Option, in settings: inout DisplayQualitySettings) {
+        var selection = settings.selection
+        selection.toggle(option)
+        settings.select(selection)
     }
 
     private func visible(_ streams: [Stream], _ settings: DisplayQualitySettings) -> [Stream] {

@@ -56,7 +56,9 @@ private struct LibraryScreen: View {
 
     @State private var xrayPort = XrayCoreService.shared.activeHTTPPort
     @State private var selectedTab = 0
-    @State private var showDownloads = false
+    @State private var catalogPath: [MediaDetailRoute] = []
+    @State private var searchPath: [MediaDetailRoute] = []
+    @State private var libraryPath: [MyLibraryRoute] = []
     @State private var searchQuery = ""
     @State private var category: CatalogCategory = .all
 
@@ -143,7 +145,7 @@ private struct LibraryScreen: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            NavigationStack {
+            NavigationStack(path: $catalogPath) {
                 LiteCatalogScreen(
                     items: homeItems,
                     loading: homeLoading,
@@ -154,13 +156,16 @@ private struct LibraryScreen: View {
                     artwork: artwork(for:),
                     onReload: { homeReload = UUID() },
                     onOpenSearch: { selectedTab = 1 }
-                ) { item, episode in detail(item, episode: episode, backTitle: "Каталог") }
+                )
+                .navigationDestination(for: MediaDetailRoute.self) { route in
+                    detail(route.item, episode: route.episodeID, backTitle: "Каталог")
+                }
             }
             .uxTabSurface()
             .tabItem { uxTabLabel("Каталог", "film") }
             .tag(0)
 
-            NavigationStack {
+            NavigationStack(path: $searchPath) {
                 LiteSearchScreen(
                     query: $searchQuery,
                     results: searchResults,
@@ -182,7 +187,7 @@ private struct LibraryScreen: View {
             .tabItem { uxTabLabel("Поиск", "magnifyingglass") }
             .tag(1)
 
-            NavigationStack {
+            NavigationStack(path: $libraryPath) {
                 LiteMyLibraryScreen(
                     saved: saved,
                     history: history,
@@ -191,8 +196,7 @@ private struct LibraryScreen: View {
                     removeHistory: removeHistory,
                     clearHistory: { historyData = Data() },
                     playOffline: { playOfflineDownload($0) },
-                    onOpenSettings: { selectedTab = 3 },
-                    downloadsPresented: $showDownloads
+                    onOpenSettings: { selectedTab = 3 }
                 ) { item, episode in
                     detail(item, episode: episode, backTitle: "Моё")
                 }
@@ -341,7 +345,10 @@ private struct LibraryScreen: View {
         case .sources: return AnyView(sourcesSettingsView)
         case .catalogs: return AnyView(catalogsSettingsView)
         case .storage:
-            return AnyView(StorageSettingsView(onOpenDownloads: { selectedTab = 2; showDownloads = true }))
+            return AnyView(StorageSettingsView(onOpenDownloads: {
+                if !libraryPath.contains(.downloads) { libraryPath.append(.downloads) }
+                selectedTab = 2
+            }))
         case .appearance: return AnyView(appearanceSettingsView)
         case .network: return AnyView(XrayNetworkSettingsView(session: Self.session))
         case .privacy: return AnyView(privacySettingsView)

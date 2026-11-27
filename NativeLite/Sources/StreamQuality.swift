@@ -6,11 +6,32 @@ enum StreamQuality {
         "fhd": 1080, "fullhd": 1080, "full hd": 1080, "full-hd": 1080,
         "hd": 720, "sd": 480
     ]
-    private static let ultra = #"1080p?\s+ultra"#
+    static let commonHeights = [4320, 2160, 1440, 1080, 720, 576, 540, 480, 360, 240, 144]
+    private static let named1080 = #"(?:1080p?|fhd|full[ -]?hd)(?:[\s._-]+|\s*\(\s*)(?:ultra|super)"#
     private static let resolution = #"8k|4k|uhd|2k|qhd|fhd|full[ -]?hd|[1-9][0-9]{2,3}[pi]"#
-    private static let titleQuality = #"(?<![\p{L}\p{N}])("# + ultra + "|" + resolution + #")(?![\p{L}\p{N}])"#
-    private static let labelQuality = #"(?<![\p{L}\p{N}])("# + resolution
-        + #"|4320|2160|1440|1080|720|480|360|240)(?![\p{L}\p{N}])"#
+    private static let titleQuality = boundedPattern(named1080 + "|" + resolution)
+    private static let labelQuality = boundedPattern(named1080 + "|" + resolution + "|" + commonHeights.map(String.init).joined(separator: "|"))
+
+    enum Option: Hashable, Codable, Sendable {
+        case resolution(Int)
+        case ultra1080
+        case super1080
+
+        var height: Int {
+            switch self {
+            case .resolution(let height): height
+            case .ultra1080, .super1080: 1080
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .resolution(let height): "\(height)p"
+            case .ultra1080: "1080p Ultra"
+            case .super1080: "1080p Super"
+            }
+        }
+    }
 
     struct Resolution: Hashable, Identifiable {
         let width: Int
@@ -38,6 +59,7 @@ enum StreamQuality {
         case "4k", "uhd": return "2160p"
         default:
             let lower = quality.lowercased()
+            if let named = plainNamedOption(of: lower) { return named.label }
             return declared(in: lower) == lower ? lower : quality
         }
     }
@@ -46,17 +68,38 @@ enum StreamQuality {
         let title = title.lowercased()
         guard let match = title.range(of: titleQuality, options: .regularExpression) else { return nil }
         let token = String(title[match])
-        if token.hasSuffix("ultra") { return "1080p Ultra" }
+        if let named = namedOption(from: token) { return named.label }
         if let height = aliases[token] { return "\(height)p" }
         return tokenHeight(token) == nil ? nil : token
     }
 
     /// Height of a quality label, excluding incidental numbers and codec names.
     static func declaredHeight(of label: String?) -> Int? {
+        option(for: label)?.height
+    }
+
+    static func option(for label: String?) -> Option? {
         guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
-        if let height = tokenHeight(label) { return height }
+        if let height = tokenHeight(label) { return .resolution(height) }
         guard let match = label.range(of: labelQuality, options: .regularExpression) else { return nil }
-        return tokenHeight(String(label[match]))
+        let token = String(label[match])
+        return namedOption(from: token) ?? tokenHeight(token).map(Option.resolution)
+    }
+
+    /// Canonicalize standalone names without collapsing encodes with extra qualifiers.
+    static func plainNamedOption(of label: String) -> Option? {
+        guard let match = label.range(of: "^" + named1080 + #"\)?$"#, options: .regularExpression) else { return nil }
+        return namedOption(from: label[match].trimmingCharacters(in: CharacterSet(charactersIn: ")")))
+    }
+
+    private static func namedOption(from token: String) -> Option? {
+        if token.hasSuffix("ultra") { return .ultra1080 }
+        if token.hasSuffix("super") { return .super1080 }
+        return nil
+    }
+
+    private static func boundedPattern(_ alternatives: String) -> String {
+        #"(?<![\p{L}\p{N}])(?:"# + alternatives + #")(?![\p{L}\p{N}])"#
     }
 
     /// Plain progressive labels can share a rendition key. Interlaced labels and named encodes cannot.

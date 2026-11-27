@@ -115,7 +115,7 @@ final class DownloadsAndStorageTests: XCTestCase {
             Variant(source: "AniLibria", voice: "AniLibria", quality: "360p", url: "https://al/360.m3u8")
         ]
 
-        let settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080, 720], includeNearestLower: true)
+        let settings = DisplayQualitySettings(selection: .only([.resolution(1080), .resolution(720)]), includeNearestLower: true)
         let filtered = DisplayQualityFilter.apply(
             items,
             settings: settings,
@@ -127,7 +127,7 @@ final class DownloadsAndStorageTests: XCTestCase {
         XCTAssertEqual(filtered.count, 3)
         XCTAssertEqual(filtered.map(\.quality), ["1080p", "720p", "480p"])
 
-        let strictSettings = DisplayQualitySettings(showAll: false, selectedHeights: [1080, 720], includeNearestLower: false)
+        let strictSettings = DisplayQualitySettings(selection: .only([.resolution(1080), .resolution(720)]))
         let strict = DisplayQualityFilter.apply(
             items,
             settings: strictSettings,

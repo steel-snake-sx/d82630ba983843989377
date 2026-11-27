@@ -442,7 +442,8 @@ final class LiveIntegrationTests: XCTestCase {
             V(s: "AniLibria", v: "AniLibria", q: "480p", u: "https://ex/al480.m3u8"),
             V(s: "Collaps", v: "Дубляж", q: "HLS", u: "https://ex/c.m3u8")
         ]
-        let settings = DisplayQualitySettings(showAll: false, selectedHeights: [1080, 720], includeNearestLower: true)
+        var settings = DisplayQualitySettings(selection: .only([.resolution(1080), .resolution(720)]), includeNearestLower: true)
+        settings.includeUnknown = true
         let kept = DisplayQualityFilter.apply(all, settings: settings, source: \.s, voice: \.v, quality: \.q, url: \.u)
         let sourcesKept = Set(kept.map(\.s))
         XCTAssertEqual(sourcesKept, ["HDRezka", "Kodik", "AniLibria", "Collaps"])

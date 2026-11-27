@@ -57,6 +57,38 @@ final class PlayerUXTests: XCTestCase {
                        EdgeInsets(top: 0, leading: 34, bottom: 0, trailing: 44))
     }
 
+    func testLandscapePinchSnapsToTheScreenAndReverseRestoresFit() {
+        let geometry = PlayerZoom.Geometry(viewport: CGSize(width: 896, height: 414),
+                                           video: CGSize(width: 1920, height: 1080), landscape: true)
+        let center = CGPoint(x: 0.5, y: 0.5)
+        let outward = geometry.magnify(PlayerZoom(), by: 1.15, at: center)
+        XCTAssertEqual(geometry.settled(outward, by: 1.15, wasFit: true, wasFill: false), .fill)
+        XCTAssertEqual(geometry.fitted.width * geometry.fillScale, 896, accuracy: 0.01)
+        XCTAssertEqual(geometry.fitted.height * geometry.fillScale, 504, accuracy: 0.01)
+
+        let filled = PlayerZoom(scale: geometry.fillScale)
+        let inward = geometry.magnify(filled, by: 0.90, at: center)
+        XCTAssertEqual(geometry.settled(inward, by: 0.90, wasFit: false, wasFill: true), .fit)
+    }
+
+    func testPortraitWideVideoFitsFullWidthAndCanZoomTowardAPoint() {
+        let geometry = PlayerZoom.Geometry(viewport: CGSize(width: 414, height: 896),
+                                           video: CGSize(width: 1920, height: 1080), landscape: false)
+        XCTAssertEqual(geometry.fitted.width, 414, accuracy: 0.01)
+        XCTAssertEqual(geometry.fitted.height, 232.875, accuracy: 0.01)
+        XCTAssertEqual(geometry.fillScale, 1, accuracy: 0.01)
+
+        let anchor = CGPoint(x: 0.8, y: 0.5)
+        let detail = geometry.magnify(PlayerZoom(), by: 2, at: anchor)
+        XCTAssertLessThan(detail.offset.width, 0)
+        XCTAssertEqual(geometry.settled(detail, by: 2, wasFit: true, wasFill: false), .detail(detail))
+        let deeper = geometry.magnify(detail, by: 2, at: anchor)
+        XCTAssertEqual(deeper.scale, 4)
+        let restored = geometry.magnify(deeper, by: 0.25, at: anchor)
+        XCTAssertEqual(restored, PlayerZoom())
+        XCTAssertEqual(geometry.settled(restored, by: 0.25, wasFit: false, wasFill: false), .fit)
+    }
+
     func testRailAndFineSpeedUseTheSameUnsnappedRate() {
         let quick = PlayerUXRules.speed(100, adding: 25)
         let fine = PlayerUXRules.speed(quick, adding: 5)
@@ -77,22 +109,12 @@ final class PlayerUXTests: XCTestCase {
         XCTAssertEqual(PlayerUXRules.absoluteTime(-10, duration: 600), 0)
     }
 
-    func testResumeRetriesTheSameEngineBeforeOneAlternate() throws {
-        let primary = try XCTUnwrap(PlayerResumeRecovery(position: 743.25))
-        XCTAssertEqual(primary.retry(afterSeekFailure: true), .reopenSameEngine)
-        XCTAssertEqual(primary.retry(afterSeekFailure: false), .useAlternateEngine)
-        XCTAssertEqual(primary.target(duration: 600), 600)
-
-        let reopened = try XCTUnwrap(PlayerResumeRecovery(position: primary.position, stage: .sameEngineRetry))
-        XCTAssertEqual(reopened.target(duration: 900), 743.25)
-        XCTAssertEqual(reopened.retry(afterSeekFailure: true), .useAlternateEngine)
-        XCTAssertEqual(reopened.retry(afterSeekFailure: false), .useAlternateEngine)
-
-        let alternate = try XCTUnwrap(PlayerResumeRecovery(position: reopened.position, stage: .alternateEngine))
-        XCTAssertEqual(alternate.position, 743.25)
-        XCTAssertNil(alternate.retry(afterSeekFailure: true))
-        XCTAssertNil(alternate.retry(afterSeekFailure: false))
-        XCTAssertNil(PlayerResumeRecovery(position: 0))
+    func testPreparationSeeksInsideShorterCutAndKeepsAbsolutePositionForOtherCuts() {
+        XCTAssertEqual(PlayerResumeRecovery.seekTime(743.25, duration: 600), 599.9, accuracy: 0.0001)
+        XCTAssertEqual(PlayerResumeRecovery.seekTime(743.25, duration: 900), 743.25)
+        XCTAssertEqual(PlayerResumeRecovery.seekTime(743.25, duration: 0), 743.25)
+        XCTAssertEqual(PlayerResumeRecovery.seekTime(.nan, duration: 900), 0)
+        XCTAssertEqual(PlayerResumeRecovery.seekTime(0, duration: 900), 0)
     }
 
     func testResumeConfirmationIgnoresNearZeroStartupTicks() {

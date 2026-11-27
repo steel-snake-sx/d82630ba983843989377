@@ -25,76 +25,171 @@ enum QualityFallback: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum QualitySelection: Codable, Equatable, Sendable {
+    case all(excluding: Set<StreamQuality.Option> = [])
+    case only(Set<StreamQuality.Option>)
+
+    var explicitOptions: Set<StreamQuality.Option> {
+        switch self {
+        case .all(let excluded): excluded
+        case .only(let selected): selected
+        }
+    }
+
+    var includesAllResolutions: Bool {
+        if case .all = self { return true }
+        return false
+    }
+
+    var fallbackCeiling: Int? {
+        guard case .only(let selected) = self else { return nil }
+        return selected.map(\.height).max()
+    }
+
+    func contains(_ option: StreamQuality.Option) -> Bool {
+        switch self {
+        case .all(let excluded): !excluded.contains(option)
+        case .only(let selected): selected.contains(option)
+        }
+    }
+
+    mutating func toggle(_ option: StreamQuality.Option) {
+        switch self {
+        case .all(let excluded): self = .all(excluding: excluded.symmetricDifference([option]))
+        case .only(let selected): self = .only(selected.symmetricDifference([option]))
+        }
+    }
+
+    static func legacy(heights: [Int], hideUltra: Bool = false) -> Self {
+        var selected = Set(heights.map(StreamQuality.Option.resolution))
+        if heights.contains(1080) {
+            if !hideUltra { selected.insert(.ultra1080) }
+            selected.insert(.super1080)
+        }
+        return .only(selected)
+    }
+}
+
 struct SourceQualityRule: Codable, Equatable, Sendable {
     // nil inherits; 0 explicitly requests automatic ranking for this source.
     var preferredHeight: Int?
-    // nil inherits; [] is a deliberately empty fixed-resolution filter.
-    var selectedHeights: [Int]?
+    // nil inherits the general resolution filter.
+    var selection: QualitySelection?
     var fallback: QualityFallback = .inherit
+
+    private enum CodingKeys: String, CodingKey {
+        case preferredHeight, selection, fallback
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case selectedHeights
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        preferredHeight = try values.decodeIfPresent(Int.self, forKey: .preferredHeight)
+        selection = try values.decodeIfPresent(QualitySelection.self, forKey: .selection)
+        fallback = try values.decodeIfPresent(QualityFallback.self, forKey: .fallback) ?? .inherit
+        if selection == nil {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            if let heights = try legacy.decodeIfPresent([Int].self, forKey: .selectedHeights) {
+                selection = .legacy(heights: heights)
+            }
+        }
+    }
 }
 
 /// User-facing filtering and ranking; this does not restrict the playback engine.
 struct DisplayQualitySettings: Codable, Equatable, Sendable {
-    static let storageKey = "display-quality-filter-v1"
-    static let availableResolutions: [Int] = [2160, 1440, 1080, 720, 480, 360, 240]
+    static let storageKey = "display-quality-filter-v2"
+    // Older builds still read and write their own settings after a downgrade.
+    private static let legacyStorageKey = "display-quality-filter-v1"
     static let standardSources = ["HDRezka", "CDN VideoHub", "AniLibria", "Kodik", "Collaps", "Filmix", "Торренты"]
 
-    var showAll: Bool = true
-    var selectedHeights: [Int] = [1080, 720]
-    var includeNearestLower: Bool = true
+    private(set) var selection: QualitySelection
+    var includeNearestLower: Bool
     var preferredHeight: Int? = 1080
-    var includeUnknown = true
-    var hide1080pUltra = false
+    // Automatic includes unknown quality only without a fixed selection.
+    var includeUnknown: Bool?
     var sourceOrder = Self.standardSources
     var sourceRules: [String: SourceQualityRule] = [:]
     var sourceSort: SourceSortMode = .quality
 
     private enum CodingKeys: String, CodingKey {
-        case showAll, selectedHeights, includeNearestLower, preferredHeight, includeUnknown, hide1080pUltra
+        case selection, includeNearestLower, preferredHeight, includeUnknown
         case sourceOrder, sourceRules, sourceSort
     }
 
-    init(showAll: Bool = true, selectedHeights: [Int] = [1080, 720], includeNearestLower: Bool = true) {
-        self.showAll = showAll
-        self.selectedHeights = selectedHeights
+    private enum LegacyCodingKeys: String, CodingKey {
+        case showAll, selectedHeights, hide1080pUltra
+    }
+
+    init(selection: QualitySelection = .all(), includeNearestLower: Bool = false) {
+        self.selection = selection
         self.includeNearestLower = includeNearestLower
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        showAll = try values.decodeIfPresent(Bool.self, forKey: .showAll) ?? true
-        selectedHeights = try values.decodeIfPresent([Int].self, forKey: .selectedHeights) ?? [1080, 720]
-        includeNearestLower = try values.decodeIfPresent(Bool.self, forKey: .includeNearestLower) ?? true
-        if !values.contains(.includeUnknown), selectedHeights.isEmpty { showAll = true }
-        includeUnknown = try values.decodeIfPresent(Bool.self, forKey: .includeUnknown) ?? true
-        hide1080pUltra = try values.decodeIfPresent(Bool.self, forKey: .hide1080pUltra) ?? false
+        includeNearestLower = try values.decodeIfPresent(Bool.self, forKey: .includeNearestLower) ?? false
+        includeUnknown = try values.decodeIfPresent(Bool.self, forKey: .includeUnknown)
         preferredHeight = values.contains(.preferredHeight) ? try values.decodeIfPresent(Int.self, forKey: .preferredHeight) : 1080
         let order = try values.decodeIfPresent([String].self, forKey: .sourceOrder) ?? []
         var seen = Set<String>()
         sourceOrder = (order + Self.standardSources).filter { seen.insert(Self.sourceKey($0)).inserted }
         sourceRules = try values.decodeIfPresent([String: SourceQualityRule].self, forKey: .sourceRules) ?? [:]
         sourceSort = try values.decodeIfPresent(SourceSortMode.self, forKey: .sourceSort) ?? .quality
+        if let saved = try values.decodeIfPresent(QualitySelection.self, forKey: .selection) {
+            selection = saved
+        } else {
+            let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            let heights = try legacy.decodeIfPresent([Int].self, forKey: .selectedHeights) ?? [1080, 720]
+            let showAll = try legacy.decodeIfPresent(Bool.self, forKey: .showAll) ?? true
+            let hideUltra = try legacy.decodeIfPresent(Bool.self, forKey: .hide1080pUltra) ?? false
+            selection = showAll || (!values.contains(.includeUnknown) && heights.isEmpty)
+                ? .all(excluding: hideUltra ? [.ultra1080] : [])
+                : .legacy(heights: heights, hideUltra: hideUltra)
+            includeUnknown = includeUnknown ?? true
+            includeNearestLower = try values.decodeIfPresent(Bool.self, forKey: .includeNearestLower) ?? true
+            if hideUltra {
+                sourceRules = sourceRules.mapValues { rule in
+                    var rule = rule
+                    if rule.selection?.contains(.ultra1080) == true {
+                        rule.selection?.toggle(.ultra1080)
+                    }
+                    return rule
+                }
+            }
+        }
     }
 
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(showAll, forKey: .showAll)
-        try values.encode(selectedHeights, forKey: .selectedHeights)
+        try values.encode(selection, forKey: .selection)
         try values.encode(includeNearestLower, forKey: .includeNearestLower)
         try values.encode(preferredHeight, forKey: .preferredHeight)
-        try values.encode(includeUnknown, forKey: .includeUnknown)
-        try values.encode(hide1080pUltra, forKey: .hide1080pUltra)
+        try values.encodeIfPresent(includeUnknown, forKey: .includeUnknown)
         try values.encode(sourceOrder, forKey: .sourceOrder)
         try values.encode(sourceRules, forKey: .sourceRules)
         try values.encode(sourceSort, forKey: .sourceSort)
     }
 
     static func load(from defaults: UserDefaults = .standard) -> DisplayQualitySettings {
-        guard let data = defaults.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(DisplayQualitySettings.self, from: data) else {
-            return DisplayQualitySettings()
+        decode(defaults.data(forKey: storageKey), from: defaults)
+    }
+
+    static func decode(_ data: Data?, from defaults: UserDefaults = .standard) -> DisplayQualitySettings {
+        let decoder = JSONDecoder()
+        if let data, let decoded = try? decoder.decode(Self.self, from: data) {
+            return decoded
         }
-        return decoded
+        if let legacy = defaults.data(forKey: legacyStorageKey),
+           let decoded = try? decoder.decode(Self.self, from: legacy) {
+            return decoded
+        }
+        return Self()
     }
 
     func save(to defaults: UserDefaults = .standard) {
@@ -103,14 +198,13 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
         }
     }
 
-    mutating func toggleResolution(_ height: Int) {
-        showAll = false
-        if let idx = selectedHeights.firstIndex(of: height) {
-            selectedHeights.remove(at: idx)
-        } else {
-            selectedHeights.append(height)
-            selectedHeights.sort(by: >)
+    mutating func select(_ value: QualitySelection) {
+        if case .all = selection, case .only = value {
+            // A new fixed selection starts exact; source overrides remain in force.
+            includeNearestLower = false
+            includeUnknown = nil
         }
+        selection = value
     }
 
     static func sourceKey(_ label: String) -> String {
@@ -131,8 +225,8 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
         sourceRules[Self.sourceKey(label)] = rule == SourceQualityRule() ? nil : rule
     }
 
-    func allowedHeights(for label: String) -> [Int]? {
-        rule(for: label).selectedHeights ?? (showAll ? nil : selectedHeights)
+    func selection(for label: String) -> QualitySelection {
+        rule(for: label).selection ?? selection
     }
 
     func effectivePreferred(for label: String) -> Int? {
@@ -154,14 +248,9 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
     }
 
     func permitsExplicit(_ quality: String?, source: String) -> Bool {
-        guard !hidesRendition(quality) else { return false }
-        guard let height = DisplayQualityFilter.height(from: quality) else { return includeUnknown }
-        return allowedHeights(for: source)?.contains(height) ?? true
-    }
-
-    func hidesRendition(_ quality: String?) -> Bool {
-        guard hide1080pUltra, DisplayQualityFilter.height(from: quality) == 1080, let quality else { return false }
-        return quality.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains("ultra")
+        let selection = selection(for: source)
+        guard let option = StreamQuality.option(for: quality) else { return includeUnknown ?? selection.includesAllResolutions }
+        return selection.contains(option)
     }
 
     func allowsLower(for label: String) -> Bool {
@@ -199,9 +288,10 @@ enum DisplayQualityFilter {
         }
     }
 
-    /// Normalize plain resolution aliases, never named encodes (Ultra, HDR).
+    /// Normalize aliases without merging different encodes at the same resolution.
     static func renditionKey(_ quality: String) -> String {
         let label = quality.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if let named = StreamQuality.plainNamedOption(of: label) { return named.label.lowercased() }
         return StreamQuality.plainHeight(of: label).map(String.init) ?? label
     }
 
@@ -243,8 +333,8 @@ enum DisplayQualityFilter {
         quality: (Element) -> String?,
         sourceIdentity: ((Element) -> String)? = nil
     ) -> [Element] {
-        if settings.showAll, settings.includeUnknown, !settings.hide1080pUltra,
-           settings.sourceRules.values.allSatisfy({ $0.selectedHeights == nil }) {
+        if settings.selection == .all(), settings.includeUnknown != false,
+           settings.sourceRules.values.allSatisfy({ $0.selection == nil }) {
             return items
         }
         let buckets = Dictionary(grouping: items.indices) { index in
@@ -255,22 +345,26 @@ enum DisplayQualityFilter {
         var visible = Set<Int>()
         for indices in buckets.values {
             let label = source(items[indices[0]])
-            let allowed = settings.allowedHeights(for: label).map { Set($0) }
-            let candidates = indices.compactMap { index -> (index: Int, height: Int?)? in
-                let label = quality(items[index])
-                guard !settings.hidesRendition(label) else { return nil }
-                return (index, height(from: label))
+            let selection = settings.selection(for: label)
+            let candidates = indices.map { index in
+                (index: index, option: StreamQuality.option(for: quality(items[index])))
             }
             let exact = candidates.filter { candidate in
-                candidate.height.map { allowed?.contains($0) ?? true } ?? false
+                candidate.option.map(selection.contains) ?? false
             }
             visible.formUnion(exact.map(\.index))
-            if exact.isEmpty, let ceiling = allowed?.max(), settings.allowsLower(for: label),
-               let lower = candidates.compactMap(\.height).filter({ $0 < ceiling }).max() {
-                visible.formUnion(candidates.filter { $0.height == lower }.map(\.index))
+            if exact.isEmpty, let ceiling = selection.fallbackCeiling, settings.allowsLower(for: label) {
+                // An unchecked named encode stays hidden even if its height is below the ceiling.
+                let lower = candidates.compactMap { candidate -> Int? in
+                    guard case .resolution(let height)? = candidate.option, height < ceiling else { return nil }
+                    return height
+                }.max()
+                if let lower {
+                    visible.formUnion(candidates.filter { $0.option == .resolution(lower) }.map(\.index))
+                }
             }
-            if settings.includeUnknown {
-                visible.formUnion(candidates.filter { $0.height == nil }.map(\.index))
+            if settings.includeUnknown ?? selection.includesAllResolutions {
+                visible.formUnion(candidates.filter { $0.option == nil }.map(\.index))
             }
         }
         return items.indices.filter(visible.contains).map { items[$0] }
@@ -293,7 +387,7 @@ struct QualitySettingsView: View {
                 }
                 UXRule()
                 Button { showingResolutions = true } label: {
-                    UXRowLabel(title: "Отображаемые разрешения", subtitle: QualityResolutionSheet.description(settings.showAll ? nil : settings.selectedHeights), chevron: true)
+                    UXRowLabel(title: "Отображаемые разрешения", subtitle: QualityResolutionSheet.description(settings.selection), chevron: true)
                 }.buttonStyle(.plain)
                 UXRule()
                 Toggle(isOn: bind(\.includeNearestLower)) {
@@ -303,9 +397,10 @@ struct QualitySettingsView: View {
                     }
                 }.uxPreferenceControl()
                 UXRule()
-                Toggle("Неизвестное качество", isOn: bind(\.includeUnknown)).uxPreferenceControl()
-                UXRule()
-                Toggle("Скрывать 1080p Ultra", isOn: bind(\.hide1080pUltra)).uxPreferenceControl()
+                Toggle("Неизвестное качество", isOn: Binding(
+                    get: { settings.includeUnknown ?? settings.selection.includesAllResolutions },
+                    set: { value in change { $0.includeUnknown = value } }
+                )).uxPreferenceControl()
                 UXRule()
                 NavigationLink {
                     QualityExceptionsView()
@@ -345,11 +440,8 @@ struct QualitySettingsView: View {
         .uxSubnavigation("Предпочтения просмотра", back: backTitle)
         .sheet(isPresented: $showingResolutions) {
             QualityResolutionSheet(title: "Отображаемые разрешения", selection: Binding(
-                get: { settings.showAll ? nil : settings.selectedHeights },
-                set: { value in change {
-                    $0.showAll = value == nil
-                    if let value { $0.selectedHeights = value }
-                } }
+                get: { settings.selection },
+                set: { value in change { $0.select(value ?? .all()) } }
             ))
         }
         .confirmationDialog("Сбросить предпочтения просмотра?", isPresented: $showingReset, titleVisibility: .visible) {
@@ -421,7 +513,7 @@ struct QualitySettingsView: View {
 
 private enum QualitySettingsBinding {
     static func decode(_ data: Data) -> DisplayQualitySettings {
-        (try? JSONDecoder().decode(DisplayQualitySettings.self, from: data)) ?? .init()
+        DisplayQualitySettings.decode(data)
     }
     static func encode(_ settings: DisplayQualitySettings) -> Data {
         (try? JSONEncoder().encode(settings)) ?? Data()
@@ -458,7 +550,7 @@ private struct QualityHeightPicker: View {
         Picker("Предпочтительное качество", selection: $selection) {
             if inherit { Text("Общее").tag(nil as Int?) }
             Text("Авто").tag(inherit ? Optional(0) : nil)
-            ForEach(DisplayQualitySettings.availableResolutions, id: \.self) { height in
+            ForEach(StreamQuality.commonHeights, id: \.self) { height in
                 Text(verbatim: "\(height)p").tag(Optional(height))
             }
         }
@@ -496,7 +588,8 @@ struct SourceQualityControls: View {
     @AppStorage(DisplayQualitySettings.storageKey) private var data = Data()
     @State private var showingResolutions = false
 
-    private var rule: SourceQualityRule { QualitySettingsBinding.decode(data).rule(for: source) }
+    private var settings: DisplayQualitySettings { QualitySettingsBinding.decode(data) }
+    private var rule: SourceQualityRule { settings.rule(for: source) }
 
     var body: some View {
         menuRow("Предпочтительное качество") {
@@ -504,14 +597,14 @@ struct SourceQualityControls: View {
         }
         UXRule()
         Button { showingResolutions = true } label: {
-            UXRowLabel(title: "Отображаемое качество", subtitle: rule.selectedHeights == nil ? "Общий фильтр" : QualityResolutionSheet.description(rule.selectedHeights), chevron: true)
+            UXRowLabel(title: "Отображаемое качество", subtitle: rule.selection.map(QualityResolutionSheet.description) ?? "Общий фильтр", chevron: true)
         }.buttonStyle(.plain)
         UXRule()
         menuRow("Если нужного качества нет") {
             QualityFallbackPicker(selection: bind(\.fallback))
         }
         .sheet(isPresented: $showingResolutions) {
-            QualityResolutionSheet(title: "Качество · \(source)", selection: bind(\.selectedHeights), inherits: true)
+            QualityResolutionSheet(title: "Качество · \(source)", selection: bind(\.selection), inheritedSelection: settings.selection)
         }
     }
 
@@ -536,35 +629,51 @@ private struct QualityFallbackPicker: View {
 private struct QualityResolutionSheet: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
-    @Binding var selection: [Int]?
-    var inherits = false
+    @Binding var selection: QualitySelection?
+    var inheritedSelection: QualitySelection?
 
-    private var visible: [Int] {
-        if let selection { return selection }
-        let settings = DisplayQualitySettings.load()
-        return inherits && !settings.showAll ? settings.selectedHeights : DisplayQualitySettings.availableResolutions
+    private var visible: QualitySelection { selection ?? inheritedSelection ?? .all() }
+
+    private var options: [StreamQuality.Option] {
+        let common = StreamQuality.commonHeights.map(StreamQuality.Option.resolution) + [.ultra1080, .super1080]
+        return Self.sorted(visible.explicitOptions.union(common))
     }
 
-    static func description(_ values: [Int]?) -> String {
-        guard let values else { return "Все качества" }
-        return values.isEmpty ? "Не выбрано" : values.map { "\($0)p" }.joined(separator: " · ")
+    private static func sorted(_ options: Set<StreamQuality.Option>) -> [StreamQuality.Option] {
+        options.sorted { lhs, rhs in
+            lhs.height == rhs.height ? lhs.label < rhs.label : lhs.height > rhs.height
+        }
+    }
+
+    static func description(_ selection: QualitySelection) -> String {
+        let labels = sorted(selection.explicitOptions).map(\.label).joined(separator: " · ")
+        switch selection {
+        case .all(let excluded): return excluded.isEmpty ? "Все качества" : "Все, кроме: \(labels)"
+        case .only(let selected): return selected.isEmpty ? "Не выбрано" : labels
+        }
     }
 
     var body: some View {
         NavigationStack {
             UXSettingsPage(title) {
                 UXGroup {
-                    if inherits {
+                    if inheritedSelection != nil {
                         checkRow("Как в общих", checked: selection == nil) { selection = nil }
                         UXRule()
                     }
-                    checkRow("Все качества", checked: inherits ? selection == DisplayQualitySettings.availableResolutions : selection == nil) {
-                        selection = inherits ? DisplayQualitySettings.availableResolutions : nil
+                    checkRow("Все качества", checked: selection == .all()) {
+                        selection = .all()
                     }
-                    ForEach(DisplayQualitySettings.availableResolutions, id: \.self) { height in
+                    UXRule()
+                    checkRow("Снять выбор", checked: selection == .only([])) {
+                        selection = .only([])
+                    }
+                    ForEach(options, id: \.self) { option in
                         UXRule()
-                        checkRow("\(height)p", checked: visible.contains(height)) {
-                            selection = visible.contains(height) ? visible.filter { $0 != height } : (visible + [height]).sorted(by: >)
+                        checkRow(option.label, checked: visible.contains(option)) {
+                            var updated = visible
+                            updated.toggle(option)
+                            selection = updated
                         }
                     }
                 }

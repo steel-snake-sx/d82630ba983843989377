@@ -299,6 +299,19 @@ final class UXScreenTests: XCTestCase {
         }, evaluatedWith: nil)
         wait(for: [committed], timeout: 36)
         XCTAssertEqual(app.buttons["ux-player-toggle-playback"].label, "Воспроизвести")
+
+        let quality = app.buttons["ux-player-quality"]
+        XCTAssertTrue(quality.waitForExistence(timeout: 6))
+        quality.tap()
+        let fullHD = app.buttons["ux-player-quality-1080"]
+        XCTAssertTrue(fullHD.waitForExistence(timeout: 6))
+        capture("30-player-quality-portrait")
+        fullHD.tap()
+        let fullHDCommitted = expectation(for: NSPredicate { _, _ in
+            source.exists && source.label.contains("1080p")
+        }, evaluatedWith: nil)
+        wait(for: [fullHDCommitted], timeout: 36)
+        XCTAssertEqual(app.buttons["ux-player-toggle-playback"].label, "Воспроизвести")
     }
 
     func testManualLandscapeAndSpeed() {
@@ -322,6 +335,13 @@ final class UXScreenTests: XCTestCase {
         wait(for: [playableFrame], timeout: 12)
         pausePlayer(in: app)
         capture("12-player-portrait")
+        let quality = app.buttons["ux-player-quality"]
+        XCTAssertTrue(quality.isHittable)
+        quality.tap()
+        let currentQuality = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "ux-player-quality-"))
+            .firstMatch
+        XCTAssertTrue(currentQuality.waitForExistence(timeout: 6))
+        currentQuality.tap()
         app.buttons["ux-speed-open"].tap()
         let speedReset = app.buttons["ux-speed-reset"]
         XCTAssertTrue(speedReset.waitForExistence(timeout: 6))
@@ -356,6 +376,14 @@ final class UXScreenTests: XCTestCase {
         let fit = app.buttons["Вписать видео"]
         XCTAssertTrue(fit.waitForExistence(timeout: 6))
         fit.tap()
+        app.pinch(withScale: 1.15, velocity: 1)
+        app.buttons["Параметры плеера"].tap()
+        XCTAssertTrue(fit.waitForExistence(timeout: 6))
+        app.buttons["Готово"].tap()
+        app.pinch(withScale: 0.80, velocity: -1)
+        app.buttons["Параметры плеера"].tap()
+        XCTAssertTrue(fill.waitForExistence(timeout: 6))
+        app.buttons["Готово"].tap()
         rotate.tap()
         XCUIDevice.shared.orientation = .landscapeRight
         rotate.tap()

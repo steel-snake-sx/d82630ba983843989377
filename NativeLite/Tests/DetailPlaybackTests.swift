@@ -52,7 +52,6 @@ final class DetailPlaybackTests: XCTestCase {
         var settings = DisplayQualitySettings()
         settings.sourceSort = .quality
         settings.preferredHeight = 1080
-        settings.showAll = true
 
         let pending = DetailSourcePresentation([], pending: [source.group, torrent.group], settings: settings, unfiltered: false)
         XCTAssertEqual(pending.waiting.map(\.id), [source.group.key])
@@ -66,8 +65,7 @@ final class DetailPlaybackTests: XCTestCase {
         XCTAssertEqual(ready.visible, [regular, ultra])
         XCTAssertEqual(ready.torrentCount, 1)
 
-        settings.showAll = false
-        settings.selectedHeights = [720]
+        settings.select(.only([.resolution(720)]))
         settings.includeNearestLower = false
         let filtered = DetailSourcePresentation([regular, ultra], pending: [], settings: settings, unfiltered: false)
         XCTAssertTrue(filtered.visible.isEmpty)
@@ -101,15 +99,19 @@ final class DetailPlaybackTests: XCTestCase {
         XCTAssertEqual(combined.last?.seconds, 500)
     }
 
-    func testUltraCanBeHiddenWithoutRemovingStandard1080p() throws {
+    func testNamedRenditionsCanBeHiddenIndependentlyInSourcePresentation() throws {
         let regular = variant(source: .online(name: "HDRezka"), voice: "Studio", quality: "1080p", url: "1")
         let ultra = variant(source: .online(name: "HDRezka"), voice: "Studio", quality: "1080p Ultra", url: "1")
+        let superHD = variant(source: .online(name: "HDRezka"), voice: "Studio", quality: "1080p Super", url: "1")
+        let variants = [regular, ultra, superHD]
         var settings = DisplayQualitySettings()
-        settings.hide1080pUltra = true
+        settings.select(.all(excluding: [.ultra1080]))
         let bytes = try JSONEncoder().encode(settings)
-        let reloaded = try JSONDecoder().decode(DisplayQualitySettings.self, from: bytes)
-        XCTAssertEqual(DetailSourcePresentation([regular, ultra], pending: [], settings: reloaded, unfiltered: false).visible, [regular])
-        XCTAssertEqual(DetailSourcePresentation([regular, ultra], pending: [], settings: reloaded, unfiltered: true).visible, [regular, ultra])
+        var reloaded = try JSONDecoder().decode(DisplayQualitySettings.self, from: bytes)
+        XCTAssertEqual(DetailSourcePresentation(variants, pending: [], settings: reloaded, unfiltered: false).visible, [regular, superHD])
+        reloaded.select(.all(excluding: [.ultra1080, .super1080]))
+        XCTAssertEqual(DetailSourcePresentation(variants, pending: [], settings: reloaded, unfiltered: false).visible, [regular])
+        XCTAssertEqual(DetailSourcePresentation(variants, pending: [], settings: reloaded, unfiltered: true).visible, variants)
     }
 
     private func alternateAddon() -> DetailVariant {

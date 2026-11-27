@@ -1,5 +1,12 @@
 import SwiftUI
 
+enum MyLibraryRoute: Hashable {
+    case detail(MediaDetailRoute)
+    case history
+    case favorites
+    case downloads
+}
+
 struct LiteMyLibraryScreen<Detail: View>: View {
     let saved: [LibraryItem]
     let history: [WatchRecord]
@@ -9,17 +16,15 @@ struct LiteMyLibraryScreen<Detail: View>: View {
     let clearHistory: () -> Void
     let playOffline: (DownloadItem) -> Void
     let onOpenSettings: (() -> Void)?
-    private let downloadsPresented: Binding<Bool>?
     let detail: (LibraryItem, String?) -> Detail
 
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var showAllResumable = false
-    @State private var showDownloads = false
 
     init(saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
          removeSaved: @escaping (IndexSet) -> Void, removeHistory: @escaping (IndexSet) -> Void,
          clearHistory: @escaping () -> Void = {}, playOffline: @escaping (DownloadItem) -> Void = { _ in },
-         onOpenSettings: (() -> Void)? = nil, downloadsPresented: Binding<Bool>? = nil,
+         onOpenSettings: (() -> Void)? = nil,
          @ViewBuilder detail: @escaping (LibraryItem, String?) -> Detail) {
         self.saved = saved
         self.history = history
@@ -29,7 +34,6 @@ struct LiteMyLibraryScreen<Detail: View>: View {
         self.clearHistory = clearHistory
         self.playOffline = playOffline
         self.onOpenSettings = onOpenSettings
-        self.downloadsPresented = downloadsPresented
         self.detail = detail
     }
 
@@ -57,7 +61,7 @@ struct LiteMyLibraryScreen<Detail: View>: View {
                 .padding(.top, 28)
                 .padding(.bottom, 10)
             UXGroup {
-                NavigationLink { historyScreen } label: {
+                NavigationLink(value: MyLibraryRoute.history) {
                     UXLibraryRow("История просмотров", subtitle: "Записей: \(history.count)") {
                         UXLibraryIcon(symbol: "clock", color: UXColor.muted)
                     }
@@ -66,20 +70,25 @@ struct LiteMyLibraryScreen<Detail: View>: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .navigationDestination(isPresented: downloadsPresented ?? $showDownloads) {
-            DownloadsView(history: history, artwork: offlineArtwork, playOffline: playOffline)
+        .navigationDestination(for: MyLibraryRoute.self) { route in
+            switch route {
+            case .detail(let selection):
+                detail(selection.item, selection.episodeID)
+            case .history:
+                LiteWatchHistoryScreen(artwork: artwork, remove: removeHistory, clear: clearHistory,
+                                       playOffline: playOffline)
+            case .favorites:
+                LiteFavoritesScreen(artwork: artwork, remove: removeSaved)
+            case .downloads:
+                DownloadsView(history: history, artwork: offlineArtwork, playOffline: playOffline)
+            }
         }
-    }
-
-    private var historyScreen: some View {
-        LiteWatchHistoryScreen(artwork: artwork, remove: removeHistory, clear: clearHistory,
-                               playOffline: playOffline, detail: detail)
     }
 
     @ViewBuilder private var continueSection: some View {
         let resumable = history.filter(\.canResume)
         UXLibrarySectionHeader(title: "Продолжить просмотр") {
-            NavigationLink { historyScreen } label: { UXLibrarySectionAction("История") }
+            NavigationLink(value: MyLibraryRoute.history) { UXLibrarySectionAction("История") }
                 .buttonStyle(.plain)
         }
         .padding(.bottom, 7)
@@ -100,7 +109,7 @@ struct LiteMyLibraryScreen<Detail: View>: View {
                             Button { playOffline(offline) } label: { ContinueTile(record: record, artwork: artwork) }
                                 .buttonStyle(.plain)
                         } else {
-                            NavigationLink { detail(record.item, record.episodeID) } label: {
+                            NavigationLink(value: MyLibraryRoute.detail(MediaDetailRoute(record.item, episodeID: record.episodeID))) {
                                 ContinueTile(record: record, artwork: artwork)
                             }
                             .buttonStyle(.plain)
@@ -134,9 +143,7 @@ struct LiteMyLibraryScreen<Detail: View>: View {
         return VStack(alignment: .leading, spacing: 10) {
             UXSectionTitle("Офлайн")
             UXGroup {
-                Button {
-                    (downloadsPresented ?? $showDownloads).wrappedValue = true
-                } label: {
+                NavigationLink(value: MyLibraryRoute.downloads) {
                     UXLibraryRow("Загрузки", subtitle: subtitle) {
                         UXLibraryIcon(symbol: "arrow.down.to.line",
                                       color: UXColor.adaptive(dark: 0x9ACBFF, light: 0x375D93))
@@ -158,9 +165,7 @@ struct LiteMyLibraryScreen<Detail: View>: View {
     @ViewBuilder private var favoritesSection: some View {
         UXLibrarySectionHeader(title: "Мой список") {
             if !saved.isEmpty {
-                NavigationLink {
-                    LiteFavoritesScreen(artwork: artwork, remove: removeSaved, detail: detail)
-                } label: {
+                NavigationLink(value: MyLibraryRoute.favorites) {
                     UXLibrarySectionAction("Все")
                 }
                 .buttonStyle(.plain)
@@ -176,21 +181,18 @@ struct LiteMyLibraryScreen<Detail: View>: View {
         } else {
             CatalogPosterGrid {
                 ForEach(Array(saved.prefix(6).enumerated()), id: \.element.id) { index, item in
-                    favoriteLink(item, artwork: artwork(item), remove: { removeSaved(IndexSet(integer: index)) }) {
-                        detail(item, nil)
-                    }
+                    favoriteLink(item, artwork: artwork(item), remove: { removeSaved(IndexSet(integer: index)) })
                 }
             }
         }
     }
 }
 
-private struct LiteFavoritesScreen<Detail: View>: View {
+private struct LiteFavoritesScreen: View {
     @AppStorage("library") private var savedData = Data()
 
     let artwork: (LibraryItem) -> PersonalArtwork?
     let remove: (IndexSet) -> Void
-    let detail: (LibraryItem, String?) -> Detail
 
     private var saved: [LibraryItem] { (try? JSONDecoder().decode([LibraryItem].self, from: savedData)) ?? [] }
 
@@ -203,9 +205,7 @@ private struct LiteFavoritesScreen<Detail: View>: View {
             } else {
                 CatalogPosterGrid {
                     ForEach(Array(saved.enumerated()), id: \.element.id) { index, item in
-                        favoriteLink(item, artwork: artwork(item), remove: { remove(IndexSet(integer: index)) }) {
-                            detail(item, nil)
-                        }
+                        favoriteLink(item, artwork: artwork(item), remove: { remove(IndexSet(integer: index)) })
                     }
                 }
             }
@@ -214,10 +214,9 @@ private struct LiteFavoritesScreen<Detail: View>: View {
     }
 }
 
-private func favoriteLink<Destination: View>(_ item: LibraryItem, artwork: PersonalArtwork?,
-                                              remove: @escaping () -> Void,
-                                              @ViewBuilder destination: () -> Destination) -> some View {
-    NavigationLink { destination() } label: {
+private func favoriteLink(_ item: LibraryItem, artwork: PersonalArtwork?,
+                          remove: @escaping () -> Void) -> some View {
+    NavigationLink(value: MyLibraryRoute.detail(MediaDetailRoute(item))) {
         PosterTile(item: item, artwork: artwork)
     }
     .buttonStyle(.plain)
@@ -229,7 +228,7 @@ private func favoriteLink<Destination: View>(_ item: LibraryItem, artwork: Perso
     .accessibilityAction(named: Text("Убрать из избранного")) { remove() }
 }
 
-private struct LiteWatchHistoryScreen<Detail: View>: View {
+private struct LiteWatchHistoryScreen: View {
     @AppStorage("watch-history-v1") private var historyData = Data()
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var confirmClear = false
@@ -238,7 +237,6 @@ private struct LiteWatchHistoryScreen<Detail: View>: View {
     let remove: (IndexSet) -> Void
     let clear: () -> Void
     let playOffline: (DownloadItem) -> Void
-    let detail: (LibraryItem, String?) -> Detail
 
     private var records: [WatchRecord] { (try? JSONDecoder().decode([WatchRecord].self, from: historyData)) ?? [] }
 
@@ -296,7 +294,9 @@ private struct LiteWatchHistoryScreen<Detail: View>: View {
             Button { playOffline(offline) } label: { historyRow(record) }
                 .buttonStyle(.plain)
         } else {
-            NavigationLink { detail(record.item, record.episodeID) } label: { historyRow(record) }
+            NavigationLink(value: MyLibraryRoute.detail(MediaDetailRoute(record.item, episodeID: record.episodeID))) {
+                historyRow(record)
+            }
                 .buttonStyle(.plain)
         }
     }

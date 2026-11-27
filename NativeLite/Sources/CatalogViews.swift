@@ -1,6 +1,23 @@
 import SwiftUI
 import UIKit
 
+/// Keep the selection on the navigation stack while the originating rows update.
+struct MediaDetailRoute: Hashable {
+    let item: LibraryItem
+    let episodeID: String?
+
+    init(_ item: LibraryItem, episodeID: String? = nil) {
+        self.item = item
+        self.episodeID = episodeID
+    }
+
+    private var target: WatchTarget { WatchTarget(itemID: item.id, episodeID: episodeID) }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.target == rhs.target }
+
+    func hash(into hasher: inout Hasher) { hasher.combine(target) }
+}
+
 enum CatalogCategory: String, CaseIterable, Identifiable {
     case all = "В тренде"
     case movies = "Фильмы"
@@ -65,7 +82,7 @@ struct CategoryChips: View {
     }
 }
 
-struct LiteCatalogScreen<Detail: View>: View {
+struct LiteCatalogScreen: View {
     let items: [LibraryItem]
     let loading: Bool
     let messages: [String]
@@ -75,13 +92,11 @@ struct LiteCatalogScreen<Detail: View>: View {
     let artwork: (LibraryItem) -> PersonalArtwork?
     let onReload: () -> Void
     let onOpenSearch: () -> Void
-    let detail: (LibraryItem, String?) -> Detail
     @State private var filtersByCategory: [CatalogCategory: CatalogFilters] = [:]
 
     init(items: [LibraryItem], loading: Bool, messages: [String], category: Binding<CatalogCategory>,
          saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
-         onReload: @escaping () -> Void, onOpenSearch: @escaping () -> Void,
-         @ViewBuilder detail: @escaping (LibraryItem, String?) -> Detail) {
+         onReload: @escaping () -> Void, onOpenSearch: @escaping () -> Void) {
         self.items = items
         self.loading = loading
         self.messages = messages
@@ -91,7 +106,6 @@ struct LiteCatalogScreen<Detail: View>: View {
         self.artwork = artwork
         self.onReload = onReload
         self.onOpenSearch = onOpenSearch
-        self.detail = detail
     }
 
     var body: some View {
@@ -127,9 +141,7 @@ struct LiteCatalogScreen<Detail: View>: View {
 
             if category == .all, !selection.hasFilters, let record = history.first(where: \.canResume) {
                 let item = CatalogIdentity.enriched(record.item, from: items)
-                NavigationLink {
-                    detail(item, record.episodeID)
-                } label: {
+                NavigationLink(value: MediaDetailRoute(item, episodeID: record.episodeID)) {
                     CatalogContinueHero(record: record, item: item, artwork: artwork(item))
                 }
                 .buttonStyle(.plain)
@@ -212,7 +224,7 @@ struct LiteCatalogScreen<Detail: View>: View {
     private func posterGrid(_ visible: [LibraryItem]) -> some View {
         CatalogPosterGrid {
             ForEach(visible) { item in
-                NavigationLink { detail(item, nil) } label: {
+                NavigationLink(value: MediaDetailRoute(item)) {
                     PosterTile(item: item, artwork: artwork(item),
                                progress: history.first { CatalogIdentity.matches($0.item, item) }?.fraction)
                 }
@@ -269,6 +281,14 @@ struct LiteSearchScreen<Detail: View>: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .toolbar(.hidden, for: .navigationBar)
+        .navigationDestination(for: MediaDetailRoute.self) { route in
+            SearchOpenedDetail(content: detail(route.item)) {
+                isFocused = false
+                guard saveSearchHistory else { return }
+                if !trimmedQuery.isEmpty { recordQuery(query) }
+                openedHistoryData = UXSearchHistory.encode(UXSearchHistory.recording(opened: route.item, in: recentOpens))
+            }
+        }
         .onAppear { UXSearchHistory.migrate() }
     }
 
@@ -452,15 +472,8 @@ struct LiteSearchScreen<Detail: View>: View {
     }
 
     private func resultLink<Label: View>(_ item: LibraryItem, @ViewBuilder label: () -> Label) -> some View {
-        NavigationLink {
-            SearchOpenedDetail(content: detail(item)) {
-                isFocused = false
-                guard saveSearchHistory else { return }
-                if !trimmedQuery.isEmpty { recordQuery(query) }
-                openedHistoryData = UXSearchHistory.encode(UXSearchHistory.recording(opened: item, in: recentOpens))
-            }
-        } label: { label() }
-        .buttonStyle(.plain)
+        NavigationLink(value: MediaDetailRoute(item), label: label)
+            .buttonStyle(.plain)
     }
 
     private func quickChip(_ title: String) -> some View {

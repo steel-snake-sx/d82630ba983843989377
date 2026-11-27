@@ -72,7 +72,7 @@ struct BatchDownloadSheet: View {
     private var episodes: [Episode] { selection.seasonEpisodes }
 
     var body: some View {
-        let settings = (try? JSONDecoder().decode(DisplayQualitySettings.self, from: qualityFilterData)) ?? .init()
+        let settings = DisplayQualitySettings.decode(qualityFilterData)
         let available = selection.availableVariants(variants, settings: settings)
         let selected = selection.selectedVariant(in: available, choice: choice)
         DetailSheet(title: "Скачать", canClose: prepareTask == nil) {

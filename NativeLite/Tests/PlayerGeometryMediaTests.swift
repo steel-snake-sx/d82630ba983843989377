@@ -67,6 +67,75 @@ final class PlayerGeometryMediaTests: XCTestCase {
         XCTAssertEqual(fixture.transitions.count, 1)
     }
 
+    @MainActor
+    func testLoopbackResumeAndSwitchRetainTheOldLaneUntilCommit() async throws {
+        let original = try Data(contentsOf: Self.clip(CGSize(width: 160, height: 90)))
+        let replacement = try Data(contentsOf: Self.clip(CGSize(width: 160, height: 120)))
+        let originalServer = TorrentHTTPServer(loader: RangeFixture(data: original),
+                                               fileSize: Int64(original.count), fileExtension: "mp4")
+        let originalURL = try await originalServer.start()
+        defer { originalServer.stop() }
+        let reachedCandidate = expectation(description: "Candidate FFmpeg reached the loopback route")
+        let candidateSource = RangeFixture(data: replacement, blocked: true) { reachedCandidate.fulfill() }
+        let replacementServer = TorrentHTTPServer(loader: candidateSource, fileSize: Int64(replacement.count), fileExtension: "mp4")
+        let replacementURL = try await replacementServer.start()
+        defer { replacementServer.stop() }
+
+        let alternative = PlaybackAlternative(id: "replacement", title: "Replacement", url: replacementURL,
+                                              voice: nil, quality: nil, subtitles: [])
+        var releases = 0
+        let playback = PlayerPlaybackSession(item: PlayerLaunchItem(
+            url: originalURL, title: "Original", subtitle: nil, position: 0.7, context: nil,
+            stop: { releases += 1; originalServer.stop() }
+        ))
+        playback.start()
+        defer { playback.close() }
+        try await requirePlayback("FFmpeg advances beyond the saved position") {
+            playback.isReady && playback.times.current > 1
+        }
+        XCTAssertNil(playback.activePlayerItem, "The resume must succeed in the primary FFmpeg engine")
+        let originalView = try XCTUnwrap(playback.videoView)
+        playback.togglePlayback()
+        try await requirePlayback("Original playback is paused") { !playback.isPlaying }
+        playback.setSpeed(130)
+        playback.setFill(true)
+        playback.beginSwitch(to: alternative)
+        await fulfillment(of: [reachedCandidate], timeout: 8)
+        XCTAssertTrue(playback.videoView === originalView)
+        XCTAssertEqual(releases, 0)
+        playback.cancelSwitch()
+        XCTAssertFalse(playback.isSwitching)
+        await candidateSource.unblock()
+        XCTAssertNil(playback.failure)
+        XCTAssertTrue(playback.videoView === originalView)
+
+        playback.seek(to: 1.4)
+        playback.beginSwitch(to: alternative)
+        try await requirePlayback("The second attempt commits the new stream") { !playback.isSwitching }
+        XCTAssertEqual(playback.variant.url, replacementURL)
+        XCTAssertFalse(playback.videoView === originalView)
+        XCTAssertNil(playback.failure)
+        XCTAssertFalse(playback.isPlaying)
+        XCTAssertEqual(playback.times.current, 1.4, accuracy: 0.25)
+        XCTAssertEqual(playback.speed, 130)
+        XCTAssertTrue(playback.isFilling)
+        XCTAssertEqual(releases, 1)
+        playback.close()
+        XCTAssertEqual(releases, 1)
+    }
+
+    @MainActor
+    private func requirePlayback(_ description: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        guard condition() else {
+            XCTFail(description)
+            throw URLError(.timedOut)
+        }
+    }
+
     private static func clip(_ size: CGSize) throws -> URL {
         let name = "\(Int(size.width))x\(Int(size.height))"
         return try XCTUnwrap(Bundle(for: Self.self).url(forResource: name, withExtension: "mp4", subdirectory: "GeometryFixtures"))
@@ -146,6 +215,31 @@ final class PlayerGeometryMediaTests: XCTestCase {
         play.setFill(false)
         XCTAssertEqual(layer.videoGravity, .resizeAspect)
     }
+}
+
+private actor RangeFixture: TorrentChunkSource {
+    let data: Data
+    var blocked: Bool
+    var onRead: (@Sendable () -> Void)?
+
+    init(data: Data, blocked: Bool = false, onRead: (@Sendable () -> Void)? = nil) {
+        self.data = data
+        self.blocked = blocked
+        self.onRead = onRead
+    }
+
+    func readChunk(offset: Int64, length: Int32, transfer _: UUID) async -> TorrentChunk {
+        onRead?()
+        onRead = nil
+        guard !blocked else { return .pending }
+        let start = Int(offset)
+        guard start < data.count else { return .eof }
+        return .data(data.subdata(in: start..<min(start + Int(length), data.count)))
+    }
+
+    nonisolated func endRead(_: UUID) {}
+
+    func unblock() { blocked = false }
 }
 
 @MainActor
