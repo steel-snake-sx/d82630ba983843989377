@@ -44,6 +44,7 @@ struct CatalogFiltersSummary: View {
             }
             if !filters.isEmpty {
                 Text(filters.labels.joined(separator: " · "))
+                    .accessibilityIdentifier("catalogFiltersSelection")
             }
             switch filters.sortOrder {
             case .newest, .oldest: Text("Без года — в конце списка.")
@@ -70,6 +71,7 @@ struct CatalogFiltersEmpty: View {
                 .buttonStyle(.plain)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(UXColor.accent)
+                .accessibilityIdentifier("catalogFiltersReset")
         }
         .frame(maxWidth: .infinity)
     }
@@ -102,6 +104,8 @@ private struct CatalogFiltersSheet: View {
                         } label: {
                             CatalogFilterFacetLabel(title: "Годы выпуска", value: draft.years.label ?? "Любые")
                         }
+                        .accessibilityLabel("Годы выпуска")
+                        .accessibilityValue(draft.years.label ?? "Любые")
                         .accessibilityIdentifier("filterYear")
                     }
                     if !options.genres.isEmpty {
@@ -111,6 +115,8 @@ private struct CatalogFiltersSheet: View {
                             CatalogFilterFacetLabel(title: "Жанры",
                                                     value: draft.genres.isEmpty ? "Любые" : "Выбрано: \(draft.genres.count)")
                         }
+                        .accessibilityLabel("Жанры")
+                        .accessibilityValue(draft.genres.isEmpty ? "Любые" : "Выбрано: \(draft.genres.count)")
                         .accessibilityIdentifier("filterGenre")
                     }
                     if !options.ratings.isEmpty {
@@ -118,13 +124,9 @@ private struct CatalogFiltersSheet: View {
                                             selection: $draft.rating, options: options.ratings, label: \.title)
                     }
                     if options.sortOrders.count > 1 {
-                        Picker("Сортировка", selection: $draft.sortOrder) {
-                            ForEach(options.sortOrders, id: \.self) { order in
-                                Text(order.rawValue).tag(order)
-                            }
-                        }
-                        .pickerStyle(.navigationLink)
-                        .accessibilityIdentifier("catalogSortOrder")
+                        CatalogFilterPicker(title: "Сортировка", identifier: "catalogSortOrder", selection: $draft.sortOrder,
+                                            options: options.sortOrders, label: \.rawValue,
+                                            optionID: { String(describing: $0) })
                     }
                 }
                 classificationSection(options)
@@ -151,6 +153,7 @@ private struct CatalogFiltersSheet: View {
                         filters = draft
                         dismiss()
                     }
+                    .accessibilityIdentifier("catalogFiltersDone")
                 }
             }
         }
@@ -184,20 +187,80 @@ private struct CatalogFiltersSheet: View {
 
 private struct CatalogFilterPicker<Value: Hashable>: View {
     let title: String
-    let anyTitle: String
     let identifier: String
-    @Binding var selection: Value?
+    @Binding var selection: Value
     let options: [Value]
     let label: (Value) -> String
+    let optionID: (Value) -> String
 
     var body: some View {
-        Picker(title, selection: $selection) {
-            Text(anyTitle).tag(nil as Value?)
-            ForEach(options, id: \.self) { option in
-                Text(label(option)).tag(Optional(option))
+        NavigationLink {
+            CatalogFilterChoices(title: title, identifier: identifier, selection: $selection,
+                                 options: options, label: label, optionID: optionID)
+        } label: {
+            CatalogFilterFacetLabel(title: title, value: label(selection))
+        }
+        .accessibilityLabel(title)
+        .accessibilityValue(label(selection))
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+private extension CatalogFilterPicker {
+    init<Choice: Hashable>(title: String, anyTitle: String, identifier: String, selection: Binding<Choice?>,
+                           options: [Choice], label: @escaping (Choice) -> String) where Value == Choice? {
+        self.init(title: title, identifier: identifier, selection: selection, options: [nil] + options.map(Optional.some),
+                  label: { $0.map(label) ?? anyTitle },
+                  optionID: { $0.map { String(describing: $0) } ?? "any" })
+    }
+}
+
+private struct CatalogFilterChoices<Value: Hashable>: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let identifier: String
+    @Binding var selection: Value
+    let options: [Value]
+    let label: (Value) -> String
+    let optionID: (Value) -> String
+
+    var body: some View {
+        List(options, id: \.self) { option in
+            CatalogFilterOption(title: label(option), selected: selection == option,
+                                identifier: "\(identifier)-option-\(optionID(option))") {
+                selection = option
+                dismiss()
             }
         }
-        .pickerStyle(.navigationLink)
+        .listStyle(.insetGrouped)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct CatalogFilterOption: View {
+    let title: String
+    let selected: Bool
+    let identifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Text(title).multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(UXColor.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }
 }
@@ -247,24 +310,10 @@ private struct CatalogFilterGenres: View {
             Section {
                 ForEach(genres, id: \.self) { genre in
                     let selected = selection.contains(genre)
-                    Button {
+                    CatalogFilterOption(title: genre.title, selected: selected, identifier: "filterGenre-option-\(genre.key)") {
                         if selected { selection.remove(genre) }
                         else { selection.insert(genre) }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text(genre.title).multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            if selected {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(UXColor.accent)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             } header: {
                 Text("В карточке должны быть все выбранные жанры.")

@@ -5,26 +5,26 @@ final class CatalogFiltersTestsUX: XCTestCase {
         let app = launchOpenCinema()
         let sintel = app.staticTexts["Синтел"]
         XCTAssertTrue(sintel.waitForExistence(timeout: 10))
-        app.buttons["catalogFilters"].tap()
+        tapReachable(app.buttons["catalogFilters"], in: app)
         XCTAssertTrue(app.navigationBars["Фильтры"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.descendants(matching: .any)["filterRating"].firstMatch.exists)
         XCTAssertFalse(app.descendants(matching: .any)["filterAgeRating"].firstMatch.exists)
         let noMetadata = app.staticTexts["catalogFiltersUnavailableMetadata"]
         XCTAssertTrue(noMetadata.exists)
         XCTAssertTrue(noMetadata.label.contains("возрастная маркировка"))
-        selectYears(from: "2006", through: "2012", in: app)
-        toggleGenres(["Анимация", "Фантастика"], in: app)
-        app.buttons["Готово"].tap()
+        selectYears(from: 2006, through: 2012, in: app)
+        toggleGenres(["анимация", "фантастика"], in: app)
+        applyFilters(in: app)
         XCTAssertTrue(app.staticTexts["Слоновий сон"].waitForExistence(timeout: 5))
         XCTAssertFalse(sintel.exists)
         XCTAssertFalse(app.staticTexts["Слёзы стали"].exists)
 
-        app.buttons["catalogFilters"].tap()
-        toggleGenres(["Фэнтези"], in: app)
-        app.buttons["Готово"].tap()
+        tapReachable(app.buttons["catalogFilters"], in: app)
+        toggleGenres(["фэнтези"], in: app)
+        applyFilters(in: app)
         XCTAssertTrue(app.descendants(matching: .any)["catalogFiltersEmpty"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertFalse(sintel.exists)
-        app.buttons["Сбросить фильтры"].tap()
+        tapReachable(app.buttons["catalogFiltersReset"], in: app)
         XCTAssertTrue(sintel.waitForExistence(timeout: 5))
     }
 
@@ -34,11 +34,12 @@ final class CatalogFiltersTestsUX: XCTestCase {
         tapReachable(filters, in: app)
         XCTAssertTrue(app.navigationBars["Фильтры"].waitForExistence(timeout: 5))
         capture("catalog-filters-dark-accessibility")
-        selectYears(from: "2010", through: "2012", in: app)
-        select("Сначала старые", facet: "catalogSortOrder", parent: "Фильтры", in: app)
-        tapReachable(app.buttons["Готово"], in: app)
-        let summary = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "2010–2012")).firstMatch
+        selectYears(from: 2010, through: 2012, in: app)
+        select("oldest", facet: "catalogSortOrder", title: "Сортировка", parent: "Фильтры", in: app)
+        applyFilters(in: app)
+        let summary = app.staticTexts["catalogFiltersSelection"]
         XCTAssertTrue(summary.waitForExistence(timeout: 5))
+        XCTAssertTrue(summary.label.contains("2010–2012"))
         XCTAssertTrue(summary.label.contains("Сначала старые"))
     }
 
@@ -50,18 +51,25 @@ final class CatalogFiltersTestsUX: XCTestCase {
         capture("search-prompt-dark")
         query.tap()
         query.typeText("Sintel\n")
-        let sintel = searchTitle("Синтел", in: app)
+        let sintel = searchResult("open-cinema:sintel", in: app)
         XCTAssertTrue(sintel.waitForExistence(timeout: 10))
-        app.buttons["searchFilters"].tap()
-        toggleGenres(["Фэнтези"], in: app)
-        app.buttons["Готово"].tap()
+        tapReachable(app.buttons["searchFilters"], in: app)
+        toggleGenres(["фэнтези"], in: app)
+        applyFilters(in: app)
         XCTAssertTrue(sintel.waitForExistence(timeout: 5))
 
-        app.buttons["Очистить запрос"].tap()
+        tapReachable(app.buttons["Очистить запрос"], in: app)
         query.typeText("Tears of Steel\n")
-        XCTAssertTrue(app.descendants(matching: .any)["catalogFiltersEmpty"].firstMatch.waitForExistence(timeout: 10))
-        app.buttons["Сбросить фильтры"].tap()
-        XCTAssertTrue(searchTitle("Слёзы стали", in: app).waitForExistence(timeout: 5))
+        let empty = app.descendants(matching: .any)["catalogFiltersEmpty"].firstMatch
+        let tearsOfSteel = searchResult("open-cinema:tears-of-steel", in: app)
+        XCTAssertTrue(empty.waitForExistence(timeout: 10))
+        XCTAssertFalse(tearsOfSteel.exists)
+        tapReachable(app.buttons["catalogFiltersReset"], in: app)
+        guard tearsOfSteel.waitForExistence(timeout: 5) else {
+            capture("search-after-reset-missing-result")
+            return XCTFail("Сброс не вернул карточку «Слёзы стали»")
+        }
+        XCTAssertFalse(empty.exists)
         XCTAssertEqual(query.value as? String, "Tears of Steel")
     }
 
@@ -82,43 +90,61 @@ final class CatalogFiltersTestsUX: XCTestCase {
         return app
     }
 
-    private func searchTitle(_ title: String, in app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+    private func searchResult(_ id: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any)["catalogSearchResult-\(id)"].firstMatch
     }
 
-    private func selectYears(from: String, through: String, in app: XCUIApplication) {
+    private func selectYears(from: Int, through: Int, in app: XCUIApplication) {
         tapReachable(app.descendants(matching: .any)["filterYear"].firstMatch, in: app)
-        select(from, facet: "filterStartYear", parent: "Годы выпуска", in: app)
-        select(through, facet: "filterEndYear", parent: "Годы выпуска", in: app)
-        returnTo("Фильтры", in: app)
+        XCTAssertTrue(app.navigationBars["Годы выпуска"].waitForExistence(timeout: 5))
+        select(String(from), facet: "filterStartYear", title: "Начальный год", parent: "Годы выпуска", in: app)
+        select(String(through), facet: "filterEndYear", title: "Конечный год", parent: "Годы выпуска", in: app)
+        goBack(from: "Годы выпуска", to: "Фильтры", in: app)
     }
 
-    private func toggleGenres(_ genres: [String], in app: XCUIApplication) {
+    private func toggleGenres(_ keys: [String], in app: XCUIApplication) {
         tapReachable(app.descendants(matching: .any)["filterGenre"].firstMatch, in: app)
-        for genre in genres {
-            tapReachable(app.buttons[genre].firstMatch, in: app)
+        XCTAssertTrue(app.navigationBars["Жанры"].waitForExistence(timeout: 5))
+        for key in keys {
+            tapReachable(app.buttons["filterGenre-option-\(key)"], in: app)
         }
-        returnTo("Фильтры", in: app)
+        goBack(from: "Жанры", to: "Фильтры", in: app)
     }
 
-    private func select(_ value: String, facet: String, parent: String, in app: XCUIApplication) {
+    private func select(_ value: String, facet: String, title: String, parent: String, in app: XCUIApplication) {
         tapReachable(app.descendants(matching: .any)[facet].firstMatch, in: app)
-        tapReachable(app.staticTexts[value].firstMatch, in: app)
-        returnTo(parent, in: app)
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
+        tapReachable(app.buttons["\(facet)-option-\(value)"], in: app)
+        XCTAssertTrue(app.navigationBars[parent].waitForExistence(timeout: 5))
     }
 
-    private func returnTo(_ title: String, in app: XCUIApplication) {
-        let bar = app.navigationBars[title]
-        if !bar.waitForExistence(timeout: 2) {
-            app.navigationBars.buttons.firstMatch.tap()
-            XCTAssertTrue(bar.waitForExistence(timeout: 5))
+    private func goBack(from title: String, to parent: String, in app: XCUIApplication) {
+        let buttons = app.navigationBars[title].buttons
+        let back = buttons[parent]
+        tapReachable(back.exists ? back : buttons.firstMatch, in: app)
+        XCTAssertTrue(app.navigationBars[parent].waitForExistence(timeout: 5))
+    }
+
+    private func applyFilters(in app: XCUIApplication) {
+        let done = app.buttons["catalogFiltersDone"]
+        tapReachable(done, in: app)
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !done.exists }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+    }
+
+    private func tapReachable(_ element: XCUIElement, in app: XCUIApplication,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        _ = element.waitForExistence(timeout: 2)
+        for _ in 0..<4 where !element.exists || !element.isHittable {
+            let scroller = [app.collectionViews, app.tables, app.scrollViews].lazy
+                .compactMap { $0.allElementsBoundByIndex.first(where: \.isHittable) }.first
+            if let scroller { scroller.swipeUp() }
+            else { app.swipeUp() }
         }
-    }
-
-    private func tapReachable(_ element: XCUIElement, in app: XCUIApplication) {
-        _ = element.waitForExistence(timeout: 5)
-        for _ in 0..<3 where !element.isHittable { app.swipeUp() }
-        XCTAssertTrue(element.isHittable)
+        guard element.exists, element.isHittable else {
+            capture("catalog-filter-control-not-hittable")
+            return XCTFail("Недоступный элемент: \(element)", file: file, line: line)
+        }
         element.tap()
     }
 

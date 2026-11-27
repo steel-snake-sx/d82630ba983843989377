@@ -444,6 +444,7 @@ struct LiteSearchScreen<Detail: View>: View {
                                     .frame(width: 42, height: 63)
                             }
                         }
+                        .accessibilityIdentifier("catalogSearchResult-\(item.id)")
                     }
                 }
             }
