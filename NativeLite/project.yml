@@ -55,7 +55,12 @@ targets:
   NativeLiteTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [Tests]
+    sources:
+      - path: Tests
+        excludes: [GeometryFixtures]
+      - path: Tests/GeometryFixtures
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: NativeLite
     settings:
