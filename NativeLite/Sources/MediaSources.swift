@@ -599,6 +599,7 @@ struct TMDBCatalog {
         let external_ids: ExternalIDs?
         let seasons: [Season]?
         let original_language: String?
+        let runtime: Int?
         let genres: [Genre]?
 
         struct Genre: Decodable, Sendable { let id: Int }

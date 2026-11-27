@@ -59,13 +59,16 @@ final class PlaybackDiscoveryTests: XCTestCase {
         let frierenTarget = PlaybackDiscoveryTarget(item: frieren, local: .init(season: 1, number: 1),
                                                       global: .init(season: 2, number: 1))
         XCTAssertNil(frierenTarget.rejection(names: ["Sousou no Frieren 2"], year: 2026, kind: .series))
-        XCTAssertEqual(frierenTarget.rejection(names: ["Sousou no Frieren"], year: 2023, kind: .series), .title)
+        XCTAssertEqual(frierenTarget.rejection(names: ["Sousou no Frieren"], year: 2023, kind: .series), .year)
         let movie = LibraryItem(id: "tmdb:movie:1", title: "Dune", kind: .movie, year: 2021)
         let film = PlaybackDiscoveryTarget(item: movie, local: nil, global: nil)
         XCTAssertEqual(film.rejection(names: ["Dune"], year: 1984, kind: .movie), .year)
         XCTAssertEqual(film.rejection(names: ["Dune"], year: 2021, kind: .series), .kind)
         XCTAssertEqual(film.rejection(names: ["Dune: Part Two"], year: 2021, kind: .movie), .title)
         XCTAssertNil(film.rejection(names: ["Dune"], year: 2021, kind: .movie))
+        var timed = film
+        timed.durationMinutes = 155
+        XCTAssertEqual(timed.rejection(names: ["Dune"], year: 2021, kind: .movie, candidateDuration: 27), .duration)
     }
 
     func testKodikDoesNotBorrowTheSameEpisodeNumberFromAnotherSeason() throws {

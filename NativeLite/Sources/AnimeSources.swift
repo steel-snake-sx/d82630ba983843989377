@@ -133,6 +133,7 @@ struct ShikimoriCatalog {
         let kind: String?
         let episodes: Int?
         let episodesAired: Int?
+        let duration: Int?
         let airedOn: AirDate?
         let related: [Relation]?
 
@@ -150,7 +151,7 @@ struct ShikimoriCatalog {
         var request = try Self.graphQL("""
             query PlaybackWorks($ids: String!) {
                 animes(ids: $ids, limit: 24) {
-                    id malId name russian english japanese synonyms episodes episodesAired kind airedOn { year }
+                    id malId name russian english japanese synonyms episodes episodesAired duration kind airedOn { year }
                     related { relationKind anime { malId } }
                 }
             }
@@ -311,6 +312,7 @@ struct AniLibriaSource {
         let is_blocked_by_geo: Bool?
         let is_blocked_by_copyrights: Bool?
         var mal: MAL? = nil
+        var average_duration_of_episode: Int? = nil
         var mediaKind: MediaKind? { animeKind(type?.value) }
     }
 
@@ -408,7 +410,7 @@ struct AniLibriaSource {
            (PlaybackDiscoveryTarget.explicitSeason(row.name.titles) ?? 1) != selected.season { return .season }
         return target.rejection(names: row.name.titles, year: row.year, kind: row.mediaKind, identified: matchedID,
                                 expectedEpisodeCount: target.releaseScoped ? target.item.episodeCount : nil,
-                                candidateEpisodeCount: row.episodes_total)
+                                candidateEpisodeCount: row.episodes_total, candidateDuration: row.average_duration_of_episode)
     }
 
     static func pickBestRelease(from releases: [SearchRelease], queries: [String], year: Int?,

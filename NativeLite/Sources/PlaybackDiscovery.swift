@@ -9,7 +9,7 @@ struct PlaybackDiscoveryTarget: Sendable {
     }
 
     enum Rejection: String, Sendable {
-        case title, year, kind, season, episode, identity, ambiguous, unavailable
+        case title, year, kind, duration, season, episode, identity, ambiguous, unavailable
     }
 
     let item: LibraryItem
@@ -21,6 +21,7 @@ struct PlaybackDiscoveryTarget: Sendable {
     let releaseScoped: Bool
     var seasonNames: [String] = []
     var adjacentMALIDs: Set<Int> = []
+    var durationMinutes: Int?
 
     init(item: LibraryItem, titles: [String]? = nil, malID: Int? = nil, shikimoriID: Int? = nil, local: Episode?, global: Episode?,
          releaseScoped: Bool? = nil) {
@@ -81,7 +82,8 @@ struct PlaybackDiscoveryTarget: Sendable {
     /// Exact normalized titles retain numerals and subtitles. A match by
     /// provider ID still has to agree with the type and selected coordinates.
     func rejection(names: [String], year: Int?, kind: MediaKind?, identified: Bool = false,
-                   expectedEpisodeCount: Int? = nil, candidateEpisodeCount: Int? = nil) -> Rejection? {
+                   expectedEpisodeCount: Int? = nil, candidateEpisodeCount: Int? = nil,
+                   candidateDuration: Int? = nil) -> Rejection? {
         if let expected = item.kind, let kind, expected != kind { return .kind }
         if let expected = item.year, let year, !Self.yearsAgree(expected, year) { return .year }
         if identified { return nil }
@@ -99,7 +101,12 @@ struct PlaybackDiscoveryTarget: Sendable {
         guard exact || sameNumberedRelease else { return .title }
         let yearMatches = item.year != nil && item.year == year
         let countMatches = expectedEpisodeCount.map { $0 > 0 && $0 == candidateEpisodeCount } ?? false
-        guard yearMatches || countMatches ||
+        let durationMatches: Bool
+        if let durationMinutes, let candidateDuration, (1...600).contains(durationMinutes), (1...600).contains(candidateDuration) {
+            durationMatches = abs(durationMinutes - candidateDuration) <= max(5, durationMinutes / 5)
+            if !durationMatches { return .duration }
+        } else { durationMatches = false }
+        guard yearMatches || countMatches || (kind == item.kind && durationMatches) ||
                 (kind != nil && kind == item.kind && item.year != nil && year != nil) else { return .identity }
         return nil
     }
@@ -250,11 +257,13 @@ struct PlaybackDiscoveryPlan: Sendable {
             var target = PlaybackDiscoveryTarget(item: updated, titles: names, local: local,
                                                   global: requiresMapping ? nil : displayed)
             target.seasonNames = [season?.name].compactMap { $0 }
+            target.durationMinutes = catalog?.runtime
             plan = .init(target: target, imdbID: requiresMapping ? nil : (suppliedID ?? catalogIMDb))
         } else {
             var exact = PlaybackDiscoveryTarget(item: updated, titles: names, malID: work?.malId.flatMap(Int.init),
                                                  shikimoriID: work.flatMap { Int($0.id) }, local: local, global: displayed)
             exact.adjacentMALIDs = adjacentIDs(work)
+            exact.durationMinutes = work?.duration
             plan = .init(target: exact, release: exact, imdbID: item.kind == .series ? nil : suppliedID)
         }
         // Release-local APIs can start using these IDs and names immediately.
@@ -329,6 +338,7 @@ struct PlaybackDiscoveryPlan: Sendable {
                                                malID: ids.mal_id, shikimoriID: Int(work.id),
                                                local: exact, global: displayed, releaseScoped: true)
         release.adjacentMALIDs = adjacentIDs(work)
+        release.durationMinutes = work.duration
         plan.release = release
         plan.kitsuID = ids.kitsu_id
         if let exact, let global = index.global(exact, for: ids, order: .tvdb) {
