@@ -65,8 +65,8 @@ final class XrayLifecycleTests: XCTestCase {
         defer { store.cleanup() }
         let core = RoutedNetworkCore()
         let runtime = RuntimeGate()
-        let service = store.makeService(routingCore: core, start: { link, rules in
-            await runtime.start(link: link, rules: rules)
+        let service = store.makeService(routingCore: core, start: { link, rules, preferIPv4 in
+            await runtime.start(link: link, rules: rules, preferIPv4: preferIPv4)
         }, stop: {
             await runtime.stop()
         })
@@ -88,20 +88,22 @@ final class XrayLifecycleTests: XCTestCase {
     }
 
     @MainActor
-    func testManualRulesAndNodeChangesDuringStartApplyLatestConfiguration() async throws {
+    func testSettingsAndNodeChangesDuringStartApplyLatestConfiguration() async throws {
         let store = try Store()
         defer { store.cleanup() }
         let core = RoutedNetworkCore()
         let runtime = RuntimeGate()
-        let service = store.makeService(routingCore: core, start: { link, rules in
-            await runtime.start(link: link, rules: rules)
+        let service = store.makeService(routingCore: core, start: { link, rules, preferIPv4 in
+            await runtime.start(link: link, rules: rules, preferIPv4: preferIPv4)
         }, stop: {
             await runtime.stop()
         })
         let importing = Task {
             await service.importInput("\(Self.firstLink)\n\(Self.secondLink)", session: .shared)
         }
-        _ = await runtime.started(0)
+        let first = await runtime.started(0)
+        XCTAssertTrue(first.preferIPv4)
+        store.setPreferIPv4(false)
         service.selectedNodeID = service.nodes.last?.id
         core.updateManualRouting(ManualRoutingSettings(serviceOverrides: ["kodik": .proxy]))
         service.applyManualRoutingUpdate()
@@ -109,6 +111,7 @@ final class XrayLifecycleTests: XCTestCase {
         let newest = await runtime.started(1)
         XCTAssertEqual(newest.link, Self.secondLink)
         XCTAssertEqual(newest.rules.first { $0.domain == "kodikplayer.com" }?.route, .proxy)
+        XCTAssertFalse(newest.preferIPv4)
         XCTAssertNil(core.currentProxySession())
         await runtime.finish(1, http: 18082)
         await importing.value
@@ -116,6 +119,30 @@ final class XrayLifecycleTests: XCTestCase {
         XCTAssertEqual(service.activeHTTPPort, 18082)
         let events = await runtime.events
         XCTAssertEqual(events, ["stop", "start", "stop", "start"])
+    }
+
+    func testIPv4PreferenceOnlyChangesTheDirectXrayOutbound() throws {
+        func outbounds(preferIPv4: Bool) throws -> [[String: Any]] {
+            let config = try XrayCoreService.buildRuntimeConfig(
+                for: #"{"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIPv6"}}]}"#,
+                httpPort: 18080,
+                socksPort: 18081,
+                preferIPv4: preferIPv4
+            )
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any])
+            return try XCTUnwrap(json["outbounds"] as? [[String: Any]])
+        }
+        func strategy(_ outbounds: [[String: Any]], tag: String) -> String? {
+            let settings = outbounds.first { $0["tag"] as? String == tag }?["settings"] as? [String: Any]
+            return settings?["domainStrategy"] as? String
+        }
+
+        let enabled = try outbounds(preferIPv4: true)
+        let disabled = try outbounds(preferIPv4: false)
+        XCTAssertEqual(strategy(enabled, tag: "direct"), "UseIPv4")
+        XCTAssertEqual(strategy(disabled, tag: "direct"), "AsIs")
+        XCTAssertEqual(strategy(enabled, tag: "proxy"), "UseIPv6")
+        XCTAssertEqual(strategy(disabled, tag: "proxy"), "UseIPv6")
     }
 
     @MainActor
@@ -230,8 +257,8 @@ final class XrayLifecycleTests: XCTestCase {
 
         func makeService(
             routingCore: RoutedNetworkCore = RoutedNetworkCore(),
-            start: @escaping @Sendable (String, XrayCoreService.DomainRules) async -> Result<XrayCoreService.RuntimePorts, Error>
-                = { _, _ in .success((18080, 18081)) },
+            start: @escaping @Sendable (String, XrayCoreService.DomainRules, Bool) async -> Result<XrayCoreService.RuntimePorts, Error>
+                = { _, _, _ in .success((18080, 18081)) },
             stop: @escaping @Sendable () async -> Void = {}
         ) -> XrayCoreService {
             XrayCoreService(defaults: defaults, nodesFileURL: directory.appendingPathComponent("nodes.json"),
@@ -241,6 +268,12 @@ final class XrayLifecycleTests: XCTestCase {
                                 self.secrets[key] = values
                                 return true
                             }, startRuntime: start, stopRuntime: stop)
+        }
+
+        func setPreferIPv4(_ enabled: Bool) {
+            var settings = NetworkSettings.load(from: defaults)
+            settings.preferIPv4 = enabled
+            settings.save(to: defaults)
         }
 
         func cleanup() {
@@ -254,6 +287,7 @@ private actor RuntimeGate {
     struct Start: Sendable {
         let link: String
         let rules: XrayCoreService.DomainRules
+        let preferIPv4: Bool
     }
 
     private(set) var events: [String] = []
@@ -261,9 +295,9 @@ private actor RuntimeGate {
     private var waiting: [Int: CheckedContinuation<Start, Never>] = [:]
     private var pending: [Int: CheckedContinuation<UInt16, Never>] = [:]
 
-    func start(link: String, rules: XrayCoreService.DomainRules) async -> Result<XrayCoreService.RuntimePorts, Error> {
+    func start(link: String, rules: XrayCoreService.DomainRules, preferIPv4: Bool) async -> Result<XrayCoreService.RuntimePorts, Error> {
         let index = starts.count
-        let start = Start(link: link, rules: rules)
+        let start = Start(link: link, rules: rules, preferIPv4: preferIPv4)
         starts.append(start)
         events.append("start")
         let http = await withCheckedContinuation { continuation in

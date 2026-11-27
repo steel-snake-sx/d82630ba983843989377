@@ -191,7 +191,7 @@ final class XrayCoreService: ObservableObject {
     private let nodesFileURL: URL
     private let routingCore: RoutedNetworkCore
     private let saveSecret: ([String], String) -> Bool
-    private let startRuntime: @Sendable (String, DomainRules) async -> Result<RuntimePorts, Error>
+    private let startRuntime: @Sendable (String, DomainRules, Bool) async -> Result<RuntimePorts, Error>
     private let stopRuntime: @Sendable () async -> Void
 
     private var operationID: UUID?
@@ -207,8 +207,10 @@ final class XrayCoreService: ObservableObject {
                   routingCore: .shared,
                   loadSecret: AddonSettings.load,
                   saveSecret: AddonSettings.save,
-                  startRuntime: { link, rules in
-                      await Task.detached(priority: .userInitiated) { Self.startCore(for: link, domainRules: rules) }.value
+                  startRuntime: { link, rules, preferIPv4 in
+                      await Task.detached(priority: .userInitiated) {
+                          Self.startCore(for: link, domainRules: rules, preferIPv4: preferIPv4)
+                      }.value
                   },
                   stopRuntime: {
                       await Task.detached { _ = try? Self.invokeJSON(method: "stopXray") }.value
@@ -222,7 +224,7 @@ final class XrayCoreService: ObservableObject {
         routingCore: RoutedNetworkCore,
         loadSecret: (String) -> [String],
         saveSecret: @escaping ([String], String) -> Bool,
-        startRuntime: @escaping @Sendable (String, DomainRules) async -> Result<RuntimePorts, Error>,
+        startRuntime: @escaping @Sendable (String, DomainRules, Bool) async -> Result<RuntimePorts, Error>,
         stopRuntime: @escaping @Sendable () async -> Void
     ) {
         self.defaults = defaults
@@ -442,7 +444,8 @@ final class XrayCoreService: ObservableObject {
                 lastError = "Сначала добавьте подписку или ключ Xray."
                 return
             }
-            let result = await startRuntime(node.rawLink, routingCore.xrayDomainRoutingRules())
+            let preferIPv4 = NetworkSettings.load(from: defaults).preferIPv4
+            let result = await startRuntime(node.rawLink, routingCore.xrayDomainRoutingRules(), preferIPv4)
             guard revision == lifecycleRevision else { continue }
             switch result {
             case .success(let ports):
@@ -629,7 +632,8 @@ final class XrayCoreService: ObservableObject {
         for shareLinkOrJSON: String,
         httpPort: UInt16,
         socksPort: UInt16,
-        domainRules: DomainRules = []
+        domainRules: DomainRules = [],
+        preferIPv4: Bool = true
     ) throws -> String {
         let proxyOutbound: [String: Any]
         let trimmed = shareLinkOrJSON.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -710,7 +714,7 @@ final class XrayCoreService: ObservableObject {
             ],
             "outbounds": [
                 proxyOutbound,
-                ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": "UseIPv4"]],
+                ["tag": "direct", "protocol": "freedom", "settings": ["domainStrategy": preferIPv4 ? "UseIPv4" : "AsIs"]],
                 ["tag": "block", "protocol": "blackhole"]
             ],
             "routing": [
@@ -727,7 +731,8 @@ final class XrayCoreService: ObservableObject {
 
     private nonisolated static func startCore(
         for rawLink: String,
-        domainRules: DomainRules
+        domainRules: DomainRules,
+        preferIPv4: Bool
     ) -> Result<RuntimePorts, Error> {
         do {
             let portsData = try invokeJSON(method: "getFreePorts", payload: ["count": 2])
@@ -740,7 +745,8 @@ final class XrayCoreService: ObservableObject {
                 for: rawLink,
                 httpPort: httpPort,
                 socksPort: socksPort,
-                domainRules: domainRules
+                domainRules: domainRules,
+                preferIPv4: preferIPv4
             )
             _ = try invokeJSON(method: "runXray", payload: ["xrayJson": configJSON])
             return .success((http: httpPort, socks: socksPort))
@@ -752,16 +758,26 @@ final class XrayCoreService: ObservableObject {
     // MARK: - TCP Ping & Connect (Xray) Ping
 
     nonisolated static func measureTCPBatch(for nodes: [XrayNode]) async -> [UUID: Int] {
-        var results: [UUID: Int] = [:]
+        await measureTCPBatch(for: nodes) { node in
+            await measureSingleTCP(host: node.host, portString: node.port)
+        }
+    }
+
+    nonisolated static func measureTCPBatch(
+        for nodes: [XrayNode], probe: @escaping @Sendable (XrayNode) async -> Int
+    ) async -> [UUID: Int] {
+        let concurrency = 12
+        var remaining = nodes.dropFirst(concurrency).makeIterator()
+        var results: [UUID: Int] = nodes.reduce(into: [:]) { $0[$1.id] = -1 }
         await withTaskGroup(of: (UUID, Int).self) { group in
-            for node in nodes {
-                group.addTask {
-                    let ms = await measureSingleTCP(host: node.host, portString: node.port)
-                    return (node.id, ms)
-                }
+            for node in nodes.prefix(concurrency) {
+                guard group.addTaskUnlessCancelled(operation: { (node.id, await probe(node)) }) else { break }
             }
             for await (id, ms) in group {
                 results[id] = ms
+                if !group.isCancelled, let node = remaining.next() {
+                    _ = group.addTaskUnlessCancelled { (node.id, await probe(node)) }
+                }
             }
         }
         return results
@@ -769,44 +785,12 @@ final class XrayCoreService: ObservableObject {
 
     private nonisolated static func measureSingleTCP(host: String, portString: String) async -> Int {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty,
+        guard !Task.isCancelled, !trimmedHost.isEmpty,
               let portInt = UInt16(portString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let port = NWEndpoint.Port(rawValue: portInt) else {
             return -1
         }
-        return await withCheckedContinuation { continuation in
-            let queue = DispatchQueue(label: "com.steelsnake.ilampa.xray.tcpping")
-            let conn = NWConnection(host: NWEndpoint.Host(trimmedHost), port: port, using: .tcp)
-            let started = Date()
-            let lock = NSLock()
-            var finished = false
-
-            func complete(_ ms: Int) {
-                lock.lock()
-                let already = finished
-                if !already { finished = true }
-                lock.unlock()
-                guard !already else { return }
-                conn.cancel()
-                continuation.resume(returning: ms)
-            }
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
-                    complete(ms)
-                case .failed, .cancelled:
-                    complete(-1)
-                default:
-                    break
-                }
-            }
-            conn.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + 3.5) {
-                complete(-1)
-            }
-        }
+        return await XrayTCPProbe(host: NWEndpoint.Host(trimmedHost), port: port).run()
     }
 
     private nonisolated static func measureConnectBatch(for nodes: [XrayNode]) -> [UUID: Int] {
@@ -878,6 +862,62 @@ final class XrayCoreService: ObservableObject {
 
 private extension XrayServiceError {
     static var invalidPayload: Self { .coreError("Не удалось закодировать запрос Xray.") }
+}
+
+private final class XrayTCPProbe: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.steelsnake.ilampa.xray.tcpping")
+    private let connection: NWConnection
+    private var continuation: CheckedContinuation<Int, Never>?
+    private var timeout: DispatchWorkItem?
+    private var finished = false
+
+    init(host: NWEndpoint.Host, port: NWEndpoint.Port) {
+        connection = NWConnection(host: host, port: port, using: .tcp)
+    }
+
+    func run() async -> Int {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !self.finished else {
+                        continuation.resume(returning: -1)
+                        return
+                    }
+                    self.continuation = continuation
+                    let started = DispatchTime.now()
+                    self.connection.stateUpdateHandler = { [weak self] state in
+                        switch state {
+                        case .ready:
+                            let elapsed = DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds
+                            self?.finish(max(1, Int(elapsed / 1_000_000)))
+                        case .failed, .cancelled:
+                            self?.finish(-1)
+                        default:
+                            break
+                        }
+                    }
+                    self.connection.start(queue: self.queue)
+                    let timeout = DispatchWorkItem { [weak self] in self?.finish(-1) }
+                    self.timeout = timeout
+                    self.queue.asyncAfter(deadline: started + 3.5, execute: timeout)
+                }
+            }
+        } onCancel: {
+            self.queue.async { self.finish(-1) }
+        }
+    }
+
+    // State changes, cancellation, and the deadline all finish on the connection queue.
+    private func finish(_ latency: Int) {
+        guard !finished else { return }
+        finished = true
+        timeout?.cancel()
+        timeout = nil
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        continuation?.resume(returning: latency)
+        continuation = nil
+    }
 }
 
 private final class XraySubscriptionRedirectDelegate: NSObject, URLSessionTaskDelegate {

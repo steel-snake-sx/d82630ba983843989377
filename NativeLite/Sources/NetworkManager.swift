@@ -1100,7 +1100,9 @@ struct NetworkSettingsView: View {
             UXRule()
             LabeledContent("Активный резолвер", value: network.activeDoHStatus).uxSettingInsets()
             UXRule()
-            Toggle("Предпочитать IPv4", isOn: $network.settings.preferIPv4).uxSettingInsets()
+            Toggle("Предпочитать IPv4 для прямых соединений Xray", isOn: $network.settings.preferIPv4).uxSettingInsets()
+            Text("Применяется при следующем запуске ядра Xray.")
+                .font(.footnote).foregroundStyle(UXColor.muted).uxSettingInsets()
             UXRule()
             NavigationLink {
                 Form { XrayProxySettingsSection(session: session) }
