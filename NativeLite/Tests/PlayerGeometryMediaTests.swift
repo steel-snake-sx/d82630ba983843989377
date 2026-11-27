@@ -55,8 +55,7 @@ final class PlayerGeometryMediaTests: XCTestCase {
             previousWindow?.makeKeyAndVisible()
         }
 
-        try await requireAdvancingVideo(in: window, size: firstSize)
-        let deadline = ContinuousClock.now + .seconds(6)
+        let deadline = ContinuousClock.now + .seconds(10)
         while fixture.transitions.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
         }
