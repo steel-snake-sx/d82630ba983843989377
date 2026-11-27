@@ -213,12 +213,7 @@ final class UXScreenTests: XCTestCase {
             scrubber.isHittable && (scrubber.value as? String)?.hasSuffix("из 0:00") == false
         }, evaluatedWith: nil)
         wait(for: [seekable], timeout: 25)
-        // Pause before manipulating controls so the normal four-second hide
-        // timer can't remove them while XCTest snapshots the accessibility tree.
-        let pause = app.buttons["Пауза"]
-        if !pause.isHittable { revealPlayerControls(in: app) }
-        XCTAssertTrue(pause.isHittable)
-        pause.tap()
+        pausePlayer(in: app)
         let faster = app.buttons["ux-speed-rail-plus"]
         XCTAssertTrue(faster.isHittable)
         faster.tap()
@@ -238,6 +233,25 @@ final class UXScreenTests: XCTestCase {
         app.coordinate(withNormalizedOffset: .init(dx: 0.76, dy: 0.34)).tap()
     }
 
+    private func pausePlayer(in app: XCUIApplication) {
+        let toggle = app.buttons["ux-player-toggle-playback"]
+        for _ in 0..<3 {
+            if !toggle.isHittable { revealPlayerControls(in: app) }
+            let playing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                toggle.isHittable && toggle.label == "Пауза"
+            }, object: nil)
+            if XCTWaiter.wait(for: [playing], timeout: 6) == .completed {
+                toggle.tap()
+                let paused = expectation(for: NSPredicate { _, _ in
+                    toggle.isHittable && toggle.label == "Воспроизвести"
+                }, evaluatedWith: nil)
+                wait(for: [paused], timeout: 6)
+                return
+            }
+        }
+        XCTFail("Не удалось поставить воспроизведение на паузу")
+    }
+
     func testSharedStreamPickerCommitsOnlyAfterOpeningPausedRendition() {
         let app = launch(theme: "dark")
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
@@ -248,10 +262,7 @@ final class UXScreenTests: XCTestCase {
         wait(for: [playable], timeout: 12)
         play.tap()
 
-        let pause = app.buttons["Пауза"]
-        XCTAssertTrue(pause.waitForExistence(timeout: 18))
-        if !pause.isHittable { revealPlayerControls(in: app) }
-        pause.tap()
+        pausePlayer(in: app)
         let source = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Источник:")).firstMatch
         XCTAssertTrue(source.waitForExistence(timeout: 8))
         source.tap()
@@ -267,7 +278,7 @@ final class UXScreenTests: XCTestCase {
             source.exists && source.label.contains("360p")
         }, evaluatedWith: nil)
         wait(for: [committed], timeout: 36)
-        XCTAssertTrue(app.buttons["Воспроизвести"].isHittable)
+        XCTAssertEqual(app.buttons["ux-player-toggle-playback"].label, "Воспроизвести")
     }
 
     func testManualLandscapeAndSpeed() {
@@ -289,9 +300,7 @@ final class UXScreenTests: XCTestCase {
             return seconds.reduce(0) { $0 * 60 + $1 } >= 2
         }, evaluatedWith: nil)
         wait(for: [playableFrame], timeout: 12)
-        let pause = app.buttons["Пауза"]
-        if !pause.isHittable { revealPlayerControls(in: app) }
-        pause.tap()
+        pausePlayer(in: app)
         capture("12-player-portrait")
         app.buttons["ux-speed-open"].tap()
         let speedReset = app.buttons["ux-speed-reset"]

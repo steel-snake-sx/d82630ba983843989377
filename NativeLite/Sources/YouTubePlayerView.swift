@@ -392,6 +392,7 @@ struct YouTubePlayerView: View {
                 .contentShape(Rectangle())
             }
             .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
+            .accessibilityIdentifier("ux-player-toggle-playback")
             icon("goforward.10", label: "Вперёд 10 секунд", size: 21) { skip(10) }
                 .disabled(!playback.canSeek)
         }
