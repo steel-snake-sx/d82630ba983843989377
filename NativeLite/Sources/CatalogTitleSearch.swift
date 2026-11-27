@@ -144,12 +144,19 @@ enum CatalogTitleSearch {
             if words == query { return 0 }
             let compact = words.joined()
             if compact == joined { return 10 }
-            if latin.count >= 4, transliterated(compact) == latin { return 30 }
+            let latinTitle = transliterated(compact)
+            if latin.count >= 4, latinTitle == latin { return 30 }
+            let romanizedWords = latin.count >= 4 && (latin != joined || latinTitle != compact)
+                ? words.map(transliterated) : nil
             if words.count >= query.count {
                 for offset in 0...(words.count - query.count) {
-                    let window = words[offset..<(offset + query.count)]
+                    let range = offset..<(offset + query.count)
+                    let window = words[range]
                     if window.elementsEqual(query) {
                         return (offset == 0 ? 100 : 200) + min(words.count - query.count, 99)
+                    }
+                    if let romanizedWords, romanizedWords[range].joined() == latin {
+                        return (offset == 0 ? 150 : 250) + min(words.count - query.count, 49)
                     }
                     if query.count == 1, joined.count >= 4, window.first?.hasPrefix(joined) == true {
                         return 300 + min((window.first?.count ?? joined.count) - joined.count, 99)

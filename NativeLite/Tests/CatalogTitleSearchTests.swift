@@ -22,6 +22,15 @@ final class CatalogTitleSearchTests: XCTestCase {
         let film = LibraryItem(id: "film", title: "Брат")
         XCTAssertEqual(CatalogTitleSearch.rank([film], query: "Brat").map(\.id), ["film"])
     }
+
+    func testRomanizedProviderFallbackStillMatchesAnOfficialLongerAnimeTitle() async throws {
+        let anime = LibraryItem(id: "mal:anime:30831", title: "Этот замечательный мир!", anime: true,
+                                originalTitle: "KonoSuba: God's Blessing on This Wonderful World!")
+        let rows = try await CatalogTitleSearch.load(query: "Коносуба", recovery: true) { term in
+            term == "konosuba" ? [anime] : []
+        }
+        XCTAssertEqual(CatalogTitleSearch.rank(rows, query: "Коносуба").map(\.id), [anime.id])
+    }
     func testHyphensAndAliasesWithAllQueryWordsRequired() {
         let movie = LibraryItem(id: "movie", title: "Человек-паук", originalTitle: "Spider-Man")
         let sequel = LibraryItem(id: "sequel", title: "Человек-паук: Новый день", originalTitle: "Spider-Man: Brand New Day")
