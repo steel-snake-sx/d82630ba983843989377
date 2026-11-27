@@ -7,16 +7,107 @@ import XCTest
 final class PlayerGeometryMediaTests: XCTestCase {
     @MainActor
     func testRealMP4PresentationKeepsPortraitStandardAndWideAspectRatios() async throws {
-        let bundle = Bundle(for: Self.self)
         // Pre-encoded H.264 Baseline frames keep simulator encoder timing out of the playback check.
         for size in [
             CGSize(width: 90, height: 160), CGSize(width: 160, height: 120),
             CGSize(width: 160, height: 90), CGSize(width: 192, height: 80)
         ] {
-            let name = "\(Int(size.width))x\(Int(size.height))"
-            let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "mp4", subdirectory: "GeometryFixtures"))
-            try await checkPlayer(url: url, size: size)
+            try await checkPlayer(url: Self.clip(size), size: size)
         }
+    }
+
+    @MainActor
+    func testLocalEpisodeAdvancesAfterVideoEndsAndPreservesSpeed() async throws {
+        let firstSize = CGSize(width: 160, height: 90)
+        let secondSize = CGSize(width: 160, height: 120)
+        let first = try Self.clip(firstSize)
+        let second = try Self.clip(secondSize)
+        let defaults = UserDefaults.standard
+        let previousAutoplay = defaults.object(forKey: "auto_next_episode")
+        let previousDuration = defaults.object(forKey: "auto_next_duration")
+        defaults.set(true, forKey: "auto_next_episode")
+        defaults.set(1, forKey: "auto_next_duration")
+        defer {
+            defaults.set(previousAutoplay, forKey: "auto_next_episode")
+            defaults.set(previousDuration, forKey: "auto_next_duration")
+        }
+
+        let fixture = LocalEpisodes()
+        let series = LibraryItem(id: "test:local-episode-transition", title: "Local playback", kind: .series)
+        var firstContext = WatchContext(item: series, episodeID: "1", episodeLabel: "Episode 1", startingSpeed: 125)
+        firstContext.nextEpisodeWithVariant = { [weak fixture] transition in
+            guard let fixture else { return }
+            fixture.transitions.append(transition)
+            transition.request?.finish()
+            let context = WatchContext(item: series, episodeID: "2", episodeLabel: "Episode 2",
+                                       startingSpeed: transition.speed)
+            fixture.item = PlayerLaunchItem(url: second, title: series.title, subtitle: "Episode 2", position: 0, context: context)
+        }
+        fixture.item = PlayerLaunchItem(url: first, title: series.title, subtitle: "Episode 1", position: 0, context: firstContext)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: LocalEpisodePresentation(fixture: fixture))
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKeyAndVisible()
+        }
+
+        try await requireAdvancingVideo(in: window, size: firstSize)
+        try await requireAdvancingVideo(in: window, size: secondSize)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while !fixture.finishedEpisodes.contains("2"), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(fixture.finishedEpisodes, ["1", "2"])
+        XCTAssertEqual(fixture.transitions.count, 1)
+        let transition = try XCTUnwrap(fixture.transitions.first)
+        XCTAssertTrue(transition.automaticAdvance)
+        XCTAssertEqual(transition.speed, 125)
+    }
+
+    private static func clip(_ size: CGSize) throws -> URL {
+        let name = "\(Int(size.width))x\(Int(size.height))"
+        return try XCTUnwrap(Bundle(for: Self.self).url(forResource: name, withExtension: "mp4", subdirectory: "GeometryFixtures"))
+    }
+
+    @MainActor
+    private func requireAdvancingVideo(in window: UIWindow, size: CGSize) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        var firstItem: AVPlayerItem?
+        var firstTime = 0.0
+        while ContinuousClock.now < deadline {
+            if let player = Self.displayedPlayer(in: window.layer, size: size),
+               let item = player.currentItem, player.rate > 0 {
+                let time = player.currentTime().seconds
+                if time.isFinite {
+                    if item !== firstItem {
+                        firstItem = item
+                        firstTime = time
+                    } else if time >= firstTime + 0.25 {
+                        XCTAssertEqual(player.rate, 1.25, accuracy: 0.025)
+                        return
+                    }
+                }
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        XCTFail("No advancing AVPlayer video of size \(size)")
+    }
+
+    @MainActor
+    private static func displayedPlayer(in layer: CALayer, size: CGSize) -> AVPlayer? {
+        if let video = layer as? AVPlayerLayer, video.isReadyForDisplay,
+           video.player?.currentItem?.presentationSize == size {
+            return video.player
+        }
+        for child in layer.sublayers ?? [] {
+            if let player = displayedPlayer(in: child, size: size) { return player }
+        }
+        return nil
     }
 
     @MainActor
@@ -56,5 +147,27 @@ final class PlayerGeometryMediaTests: XCTestCase {
         XCTAssertEqual(layer.videoGravity, .resizeAspectFill)
         play.setFill(false)
         XCTAssertEqual(layer.videoGravity, .resizeAspect)
+    }
+}
+
+@MainActor
+private final class LocalEpisodes: ObservableObject {
+    @Published var item: PlayerLaunchItem?
+    var transitions: [EpisodePlaybackTransition] = []
+    var finishedEpisodes: Set<String> = []
+}
+
+@MainActor
+private struct LocalEpisodePresentation: View {
+    @ObservedObject var fixture: LocalEpisodes
+
+    var body: some View {
+        ContinuousPlayerPresentation(item: $fixture.item, session: .shared, switchEpisode: { _ in
+            XCTFail("Playback left the continuous player to replace the episode")
+        }, reportProgress: { context, position, duration, _ in
+            if let id = context?.episodeID, duration > 0, position >= duration {
+                fixture.finishedEpisodes.insert(id)
+            }
+        })
     }
 }
