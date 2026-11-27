@@ -292,11 +292,16 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             try Task.checkCancellation()
             let status = await startupStatus(received: received, wait: wait)
             if status != last { last = status; await onProgress(status) }
-            switch await readChunk(offset: received, length: Int32(target - received), transfer: transfer) {
+            switch await readChunk(offset: received, length: Int32(target - received), transfer: transfer,
+                                   recordAvailability: false) {
             case .data(let bytes):
                 if received == 0 { startupTrace.mark(.firstUsefulBytes, count: bytes.count) }
                 received += Int64(bytes.count)
-                if received == target { startupTrace.mark(.torrentStartupData, count: Int(received)); return }
+                if received == target {
+                    if let metadataKey { TorrentAvailability.record(metadataKey, transferred: true) }
+                    startupTrace.mark(.torrentStartupData, count: Int(received))
+                    return
+                }
             case .pending:
                 try await Task.sleep(until: min(wait.deadline, .now.advanced(by: .milliseconds(100))), clock: .continuous)
             case .failed(-3): throw CancellationError()
@@ -304,6 +309,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             }
         }
         try Task.checkCancellation()
+        if let metadataKey { TorrentAvailability.record(metadataKey, transferred: false) }
         startupTrace.mark(.peerWaitExpired, count: Int(received))
         throw Failure.peerWaitExpired
     }
@@ -320,6 +326,10 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
     }
 
     func readChunk(offset: Int64, length: Int32, transfer: UUID) async -> TorrentChunk {
+        await readChunk(offset: offset, length: length, transfer: transfer, recordAvailability: true)
+    }
+
+    private func readChunk(offset: Int64, length: Int32, transfer: UUID, recordAvailability: Bool) async -> TorrentChunk {
         await withCheckedContinuation { continuation in
             queue.async {
                 guard let handle = self.activeHandle, let file = self.file else {
@@ -347,7 +357,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                 if self.activeHandle == nil {
                     continuation.resume(returning: .failed(-3))
                 } else if bytes > 0, bytes <= cap {
-                    if !self.recordedTransfer, let metadataKey = self.metadataKey {
+                    if recordAvailability, !self.recordedTransfer, let metadataKey = self.metadataKey {
                         self.recordedTransfer = true
                         TorrentAvailability.record(metadataKey, transferred: true)
                     }
