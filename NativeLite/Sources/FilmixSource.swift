@@ -76,7 +76,8 @@ struct FilmixSource {
 
     static func links(from post: PostResponse, season: Int?, episode: Int?) -> [MediaLink] {
         var result: [MediaLink] = []
-        if let season, let episode, let playlist = post.player_links?.playlist {
+        if let season, let episode {
+            guard let playlist = post.player_links?.playlist else { return [] }
             let sKey = String(season)
             let eKey = String(episode)
             if let translations = playlist[sKey] {

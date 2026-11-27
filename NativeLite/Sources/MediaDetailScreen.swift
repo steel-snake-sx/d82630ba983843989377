@@ -1629,12 +1629,20 @@ struct MediaDetailScreen: View {
                             guard excludingSource != provider.identity, onlySource == nil || onlySource == provider.identity else { continue }
                             continuation.yield(.init(source: provider, phase: .started))
                             group.addTask {
-                                defer { continuation.yield(.init(source: provider, phase: .finished)) }
-                                guard !Task.isCancelled else { return }
-                                let source = StremioSource(session: session, endpoint: endpoint)
                                 let trace = SourceDiscoveryLog(id: runID, provider: host, item: item,
                                                                season: seasonNum, episode: episodeNum)
-                                defer { _ = trace.finish() }
+                                defer {
+                                    let outcome = trace.finish()
+                                    let warning: String?
+                                    switch outcome {
+                                    case .timeout: warning = "\(host): истекло время поиска."
+                                    case .unavailable, .apiError: warning = "\(host): не удалось проверить источник."
+                                    default: warning = nil
+                                    }
+                                    continuation.yield(.init(source: provider, phase: .finished, warning: warning))
+                                }
+                                guard !Task.isCancelled else { return }
+                                let source = StremioSource(session: session, endpoint: endpoint)
                                 do {
                                     let manifest = try await source.manifest()
                                     var targets: [(ref: StremioReference, videoID: String?)] = []
@@ -1681,7 +1689,6 @@ struct MediaDetailScreen: View {
                                     if targets.isEmpty { trace.missingIdentity() }
                                 } catch {
                                     trace.failure(error)
-                                    continuation.yield(.init(source: provider, phase: .result, warning: "\(host): источник недоступен."))
                                 }
                             }
                         }

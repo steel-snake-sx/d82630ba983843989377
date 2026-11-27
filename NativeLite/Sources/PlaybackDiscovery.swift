@@ -29,7 +29,7 @@ struct PlaybackDiscoveryTarget: Sendable {
         self.titles = titles ?? OnlineResolver.titleCandidates(for: item)
         self.malID = malID ?? Self.malID(for: item)
         let prefix = "shiki:"
-        self.shikimoriID = shikimoriID ?? (item.id.hasPrefix(prefix) ? Int(item.id.dropFirst(prefix.count)) : nil)
+        self.shikimoriID = shikimoriID ?? (item.id.hasPrefix(prefix) ? Int(item.id.dropFirst(prefix.count)) : nil) ?? item.kodik?.shikimoriID
         self.local = local
         self.global = global
         self.releaseScoped = releaseScoped ?? Self.isReleaseCard(item)
@@ -43,6 +43,7 @@ struct PlaybackDiscoveryTarget: Sendable {
 
     static func isReleaseCard(_ item: LibraryItem) -> Bool {
         malID(for: item) != nil || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:")
+            || (item.kodik?.shikimoriID ?? 0) > 0
     }
 
     static func names(_ values: [String]) -> [String] {
@@ -162,7 +163,7 @@ struct PlaybackDiscoveryPlan: Sendable {
                      displayed: PlaybackDiscoveryTarget.Episode?, tmdbOrder: Bool, session: URLSession,
                      tmdbToken: String, runID: UUID,
                      onCanonicalRelease: @Sendable (PlaybackDiscoveryTarget?) -> Void) async -> Self {
-        let suppliedID = imdbID.flatMap { CatalogIdentity.imdbID($0) ? $0 : nil }
+        let suppliedID = [imdbID, item.kodik?.imdbID].compactMap { $0 }.first(where: CatalogIdentity.imdbID)
         let raw = PlaybackDiscoveryTarget(item: item, local: local, global: displayed)
         var plan = Self(target: raw, release: raw.releaseScoped ? raw : nil, imdbID: suppliedID)
         let metadataLog = SourceDiscoveryLog(id: runID, provider: "Метаданные", item: item,

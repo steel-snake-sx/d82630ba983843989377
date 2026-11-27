@@ -84,6 +84,8 @@ final class PlaybackDiscoveryTests: XCTestCase {
         XCTAssertEqual(kodik.imdbID, "tt1234567")
         XCTAssertEqual(row.year, 2013)
         XCTAssertEqual(row.originalTitle, "Caminandes")
+        let target = PlaybackDiscoveryTarget(item: row, local: .init(season: 3, number: 2), global: nil)
+        XCTAssertEqual(target.shikimoriID, 410)
         XCTAssertTrue(OnlineResolver.kodikLinks(in: kodik, fallbackSources: row.sources,
                                                selected: .init(season: 2, number: 2)).isEmpty)
         XCTAssertEqual(OnlineResolver.kodikLinks(in: kodik, fallbackSources: row.sources,
@@ -100,6 +102,13 @@ final class PlaybackDiscoveryTests: XCTestCase {
                                                    is_blocked_by_geo: nil, is_blocked_by_copyrights: nil,
                                                    mal: .init(id: 136, rating: nil))
         XCTAssertEqual(AniLibriaSource.rejection(remake, for: target), .year)
+    }
+
+    func testFilmixMovieCannotSatisfyEpisodeLookup() throws {
+        let data = Data(#"{"id":2,"player_links":{"movie":[{"link":"https://media.example/movie.mp4"}]}}"#.utf8)
+        let post = try JSONDecoder().decode(FilmixSource.PostResponse.self, from: data)
+        XCTAssertTrue(FilmixSource.links(from: post, season: 2, episode: 3).isEmpty)
+        XCTAssertEqual(FilmixSource.links(from: post, season: nil, episode: nil).count, 1)
     }
 
     func testCanonicalIdentityProducesSameSourceSetAcrossCatalogEntryPoints() async throws {
