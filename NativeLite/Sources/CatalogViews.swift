@@ -76,6 +76,7 @@ struct LiteCatalogScreen<Detail: View>: View {
     let onReload: () -> Void
     let onOpenSearch: () -> Void
     let detail: (LibraryItem, String?) -> Detail
+    @State private var filtersByCategory: [CatalogCategory: CatalogFilters] = [:]
 
     init(items: [LibraryItem], loading: Bool, messages: [String], category: Binding<CatalogCategory>,
          saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
@@ -94,6 +95,17 @@ struct LiteCatalogScreen<Detail: View>: View {
     }
 
     var body: some View {
+        let currentCategory = category
+        let filters = Binding(
+            get: { filtersByCategory[currentCategory] ?? CatalogFilters() },
+            set: { filtersByCategory[currentCategory] = $0.isEmpty ? nil : $0 }
+        )
+        let selection = filters.wrappedValue
+        let candidates = currentCategory == .favorites
+            ? saved.map { CatalogIdentity.enriched($0, from: items) }
+            : items.filter(currentCategory.includes)
+        let visible = selection.apply(to: candidates)
+
         UXLibraryPage {
             HStack(alignment: .center) {
                 UXHeading("Каталог", subtitle: "Фильмы, сериалы и аниме")
@@ -111,9 +123,9 @@ struct LiteCatalogScreen<Detail: View>: View {
             }
             CategoryChips(category: $category)
                 .padding(.top, 10)
-                .padding(.bottom, 12)
+                .padding(.bottom, 8)
 
-            if category == .all, let record = history.first(where: \.canResume) {
+            if category == .all, selection.isEmpty, let record = history.first(where: \.canResume) {
                 let item = CatalogIdentity.enriched(record.item, from: items)
                 NavigationLink {
                     detail(item, record.episodeID)
@@ -124,11 +136,18 @@ struct LiteCatalogScreen<Detail: View>: View {
                 .padding(.bottom, 28)
             }
 
-            UXSectionTitle(category.sectionTitle)
-                .padding(.bottom, 10)
-            catalogGrid
+            UXLibrarySectionHeader(title: category.sectionTitle) {
+                CatalogFiltersButton(filters: filters, items: candidates, identifier: "catalogFilters")
+            }
+            .padding(.bottom, 6)
+            if !selection.isEmpty {
+                CatalogFiltersSummary(filters: selection, count: visible.count, loading: loading && category != .favorites)
+            }
+            catalogGrid(visible, hasFilteredOutItems: visible.count < candidates.count) {
+                filters.wrappedValue = CatalogFilters()
+            }
 
-            if category == .all {
+            if category == .all, selection.isEmpty {
                 let anime = Array(items.lazy.filter(CatalogCategory.anime.includes).prefix(3))
                 if !anime.isEmpty {
                     UXLibrarySectionHeader(title: "Аниме") {
@@ -161,10 +180,8 @@ struct LiteCatalogScreen<Detail: View>: View {
         .toolbar(.hidden, for: .navigationBar)
     }
 
-    @ViewBuilder private var catalogGrid: some View {
-        let visible = category == .favorites
-            ? saved.map { CatalogIdentity.enriched($0, from: items) }
-            : items.filter(category.includes)
+    @ViewBuilder private func catalogGrid(_ visible: [LibraryItem], hasFilteredOutItems: Bool,
+                                          reset: @escaping () -> Void) -> some View {
         if loading && visible.isEmpty && category != .favorites {
             UXSkeleton(label: "Загрузка каталога") {
                 CatalogPosterGrid {
@@ -177,6 +194,8 @@ struct LiteCatalogScreen<Detail: View>: View {
                     }
                 }
             }
+        } else if visible.isEmpty && hasFilteredOutItems {
+            CatalogFiltersEmpty(reset: reset)
         } else if visible.isEmpty {
             UXLibraryEmpty(
                 category == .favorites ? "В избранном пока ничего нет"
@@ -217,6 +236,7 @@ struct LiteSearchScreen<Detail: View>: View {
     @AppStorage(UXSearchHistory.queriesKey) private var queryHistoryData = Data()
     @AppStorage(UXSearchHistory.openedKey) private var openedHistoryData = Data()
     @FocusState private var isFocused: Bool
+    @State private var filters = CatalogFilters()
 
     init(query: Binding<String>, results: [LibraryItem], resultsQuery: String?, loading: Bool,
          artwork: @escaping (LibraryItem) -> PersonalArtwork?, onSubmitSearch: @escaping (String) -> Void,
@@ -382,15 +402,20 @@ struct LiteSearchScreen<Detail: View>: View {
     @ViewBuilder private var searchResults: some View {
         let current = resultsQuery == trimmedQuery
         let busy = loading || !current
+        let candidates = current ? results : []
+        let visible = filters.apply(to: candidates)
         UXLibrarySectionHeader(title: "Результаты") {
-            if !busy {
-                Text(results.count.formatted(.number)).foregroundStyle(UXColor.muted)
+            CatalogFiltersButton(filters: $filters, items: candidates, identifier: "searchFilters") {
+                isFocused = false
             }
         }
-        .padding(.top, 25)
-        .padding(.bottom, 10)
+        .padding(.top, 16)
+        .padding(.bottom, 6)
+        if !busy || !filters.isEmpty {
+            CatalogFiltersSummary(filters: filters, count: visible.count, loading: busy)
+        }
 
-        if busy && (!current || results.isEmpty) {
+        if busy && visible.isEmpty {
             UXSkeleton(label: "Ищем в каталоге") {
                 UXGroup {
                     ForEach(0..<5, id: \.self) { index in
@@ -402,13 +427,15 @@ struct LiteSearchScreen<Detail: View>: View {
                     }
                 }
             }
-        } else if results.isEmpty {
+        } else if candidates.isEmpty {
             UXLibraryEmpty("Ничего не найдено", subtitle: "Попробуйте другое название.", symbol: "magnifyingglass")
+        } else if visible.isEmpty {
+            CatalogFiltersEmpty { filters = CatalogFilters() }
         } else {
             UXGroup {
                 LazyVStack(spacing: 0) {
-                    ForEach(results) { item in
-                        if item.id != results.first?.id { UXRule() }
+                    ForEach(visible) { item in
+                        if item.id != visible.first?.id { UXRule() }
                         resultLink(item) {
                             UXLibraryRow(item.title, subtitle: mediaSubtitle(item, includeKind: true)) {
                                 LitePoster(address: item.poster, artwork: artwork(item))
@@ -627,7 +654,7 @@ struct PosterTile: View {
         VStack(alignment: .leading, spacing: 5) {
             LitePoster(address: item.poster, artwork: artwork)
                 .overlay(alignment: .topTrailing) {
-                    if let rating = validRating(item) {
+                    if let rating = CatalogFilters.validRating(item) {
                         Text(rating.formatted(.number.precision(.fractionLength(1))))
                             .font(.caption2.weight(.semibold))
                             .monospacedDigit()
@@ -744,12 +771,7 @@ func mediaSubtitle(_ item: LibraryItem, includeKind: Bool = false) -> String {
     return [year, kind].compactMap { $0 }.joined(separator: " · ")
 }
 
-private func validRating(_ item: LibraryItem) -> Double? {
-    guard let rating = item.rating, rating.isFinite, (0.01...10).contains(rating) else { return nil }
-    return rating
-}
-
 private func ratingAccessibilityValue(_ item: LibraryItem) -> Text {
-    guard let rating = validRating(item) else { return Text("") }
+    guard let rating = CatalogFilters.validRating(item) else { return Text("") }
     return Text("Оценка \(rating.formatted(.number.precision(.fractionLength(1)))) из 10")
 }
