@@ -2,6 +2,26 @@ import XCTest
 @testable import NativeLite
 
 final class CatalogTitleSearchTests: XCTestCase {
+    func testNetworkFallbackRecoversTypoAndRanksExactFirst() async throws {
+        let mentalist = LibraryItem(id: "5920", title: "Менталист", originalTitle: "The Mentalist", kind: .series)
+        let other = LibraryItem(id: "other", title: "Ментал")
+        let results = try await CatalogTitleSearch.load(query: "Минталист", recovery: true) { term in
+            term == "менталист" ? [other, mentalist] : []
+        }
+        XCTAssertEqual(CatalogTitleSearch.rank(results, query: "Минталист").map(\.id), ["5920"])
+        let exact = LibraryItem(id: "exact", title: "Минталист")
+        XCTAssertEqual(CatalogTitleSearch.rank([mentalist, exact], query: "Минталист").map(\.id), ["exact", "5920"])
+        XCTAssertEqual(CatalogTitleSearch.rank([mentalist], query: "Ментлаист").map(\.id), ["5920"])
+        XCTAssertEqual(CatalogTitleSearch.rank([mentalist], query: "Mentalist").map(\.id), ["5920"])
+    }
+
+    func testPunctuationSpacingAndTransliteration() {
+        let anime = LibraryItem(id: "anime", title: "Коносуба!", anime: true, alternateTitles: ["Kono Suba!"])
+        XCTAssertEqual(CatalogTitleSearch.rank([anime], query: "KonoSuba").map(\.id), ["anime"])
+        XCTAssertEqual(CatalogTitleSearch.rank([anime], query: "  коносуба  ").map(\.id), ["anime"])
+        let film = LibraryItem(id: "film", title: "Брат")
+        XCTAssertEqual(CatalogTitleSearch.rank([film], query: "Brat").map(\.id), ["film"])
+    }
     func testHyphensAndAliasesWithAllQueryWordsRequired() {
         let movie = LibraryItem(id: "movie", title: "Человек-паук", originalTitle: "Spider-Man")
         let sequel = LibraryItem(id: "sequel", title: "Человек-паук: Новый день", originalTitle: "Spider-Man: Brand New Day")

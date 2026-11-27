@@ -49,13 +49,19 @@ enum CatalogTitleSearch {
             .split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
 
-    /// Also ask for the base title: some catalogs rank other works mentioning
-    /// the year or season number ahead of the requested work.
-    static func load(query: String, fetch: @escaping (String) async throws -> [LibraryItem]) async throws -> [LibraryItem] {
+    /// Recover candidates at the provider before ranking. Limit fallback fan-out
+    /// and skip it entirely when the literal query already found a full title.
+    static func load(query: String, recovery: Bool = false,
+                     fetch: @escaping (String) async throws -> [LibraryItem]) async throws -> [LibraryItem] {
         let title = Query(query).title
-        guard title != query else { return try await fetch(query) }
+        guard title != query else {
+            let rows = try await fetch(query)
+            let words = tokens(query)
+            guard recovery, !rows.contains(where: { (score(for: $0, query: words) ?? Int.max) < 100 }) else { return rows }
+            return try await recover(title: query, rows: rows, fetch: fetch)
+        }
         async let literal = fetch(query)
-        let baseItems = try? await fetch(title)
+        let baseItems = try? await load(query: title, recovery: recovery, fetch: fetch)
         do {
             let literalItems = try await literal
             try Task.checkCancellation()
@@ -65,6 +71,46 @@ enum CatalogTitleSearch {
             if let baseItems { return baseItems }
             throw error
         }
+    }
+
+    private static func recover(title: String, rows: [LibraryItem],
+                                fetch: @escaping (String) async throws -> [LibraryItem]) async throws -> [LibraryItem] {
+        let words = tokens(title)
+        let normalized = words.joined(separator: " ")
+        let latin = transliterated(normalized)
+        let longest = words.max(by: { $0.count < $1.count }) ?? ""
+        var candidates = [normalized, latin]
+        if longest.count >= 7 {
+            // Try common unstressed Russian vowel spellings, without maintaining
+            // a title-specific correction dictionary.
+            let letters = Array(longest)
+            let vowels: [Character: Character] = ["и": "е", "е": "и", "а": "о", "о": "а"]
+            if let index = letters.indices.prefix(4).first(where: { vowels[letters[$0]] != nil }),
+               let replacement = vowels[letters[index]] {
+                var corrected = letters
+                corrected[index] = replacement
+                candidates.append(String(corrected))
+            }
+            candidates += [String(longest.dropLast(2)), String(longest.dropFirst(2))]
+        } else if words.count > 1, longest.count >= 4 {
+            candidates.append(longest)
+        }
+        var seen: Set<String> = [title.lowercased()]
+        let probes = candidates.filter { $0.count >= 3 && seen.insert($0.lowercased()).inserted }.prefix(3)
+        let batches = await withTaskGroup(of: (Int, [LibraryItem]).self) { group in
+            for (index, term) in probes.enumerated() {
+                group.addTask {
+                    guard !Task.isCancelled else { return (index, []) }
+                    return (index, (try? await fetch(term)) ?? [])
+                }
+            }
+            var batches: [(Int, [LibraryItem])] = []
+            for await batch in group { batches.append(batch) }
+            return batches.sorted { $0.0 < $1.0 }
+        }
+        try Task.checkCancellation()
+        var ids = Set(rows.map(\.id))
+        return rows + batches.flatMap(\.1).filter { ids.insert($0.id).inserted }
     }
 
     static func score(for item: LibraryItem, query: [String]) -> Int? {
@@ -82,17 +128,51 @@ enum CatalogTitleSearch {
 
     private static func score(titles: [String], query: [String]) -> Int? {
         guard !query.isEmpty else { return nil }
+        let joined = query.joined()
+        let latin = transliterated(joined)
         return titles.compactMap { title -> Int? in
             let words = tokens(title)
             if words == query { return 0 }
-            guard words.count >= query.count else { return nil }
-            for offset in 0...(words.count - query.count) {
-                if words[offset..<(offset + query.count)].elementsEqual(query) {
-                    return (offset == 0 ? 100 : 200) + min(words.count - query.count, 99)
+            let compact = words.joined()
+            if compact == joined { return 10 }
+            if latin.count >= 4, transliterated(compact) == latin { return 30 }
+            if words.count >= query.count {
+                for offset in 0...(words.count - query.count) {
+                    let window = words[offset..<(offset + query.count)]
+                    if window.elementsEqual(query) {
+                        return (offset == 0 ? 100 : 200) + min(words.count - query.count, 99)
+                    }
+                    if query.count == 1, joined.count >= 4, window.first?.hasPrefix(joined) == true {
+                        return 300 + min((window.first?.count ?? joined.count) - joined.count, 99)
+                    }
+                    if joined.count >= 5, zip(window, query).allSatisfy({ left, right in
+                        left == right || (right.count >= 5 && oneEditApart(left, right))
+                    }), zip(window, query).filter({ $0.0 != $0.1 }).count == 1 {
+                        return 400 + min(words.count - query.count, 99)
+                    }
                 }
             }
             return nil
         }.min()
+    }
+
+    private static func transliterated(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { (0x0400...0x052F).contains($0.value) }) else { return text }
+        return tokens(text.applyingTransform(.toLatin, reverse: false) ?? text).joined()
+    }
+
+    /// Damerau–Levenshtein with a one-edit budget; no matrix allocations.
+    private static func oneEditApart(_ left: String, _ right: String) -> Bool {
+        guard abs(left.count - right.count) <= 1 else { return false }
+        let a = Array(left), b = Array(right)
+        var index = 0
+        while index < min(a.count, b.count), a[index] == b[index] { index += 1 }
+        if a.count < b.count { return a.dropFirst(index).elementsEqual(b.dropFirst(index + 1)) }
+        if b.count < a.count { return a.dropFirst(index + 1).elementsEqual(b.dropFirst(index)) }
+        guard index < a.count else { return false }
+        if a.dropFirst(index + 1).elementsEqual(b.dropFirst(index + 1)) { return true }
+        return index + 1 < a.count && a[index] == b[index + 1] && a[index + 1] == b[index]
+            && a.dropFirst(index + 2).elementsEqual(b.dropFirst(index + 2))
     }
 
     static func rank(_ items: [LibraryItem], query: String) -> [LibraryItem] {
