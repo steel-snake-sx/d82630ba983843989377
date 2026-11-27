@@ -238,6 +238,38 @@ final class UXScreenTests: XCTestCase {
         app.coordinate(withNormalizedOffset: .init(dx: 0.76, dy: 0.34)).tap()
     }
 
+    func testSharedStreamPickerCommitsOnlyAfterOpeningPausedRendition() {
+        let app = launch(theme: "dark")
+        let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
+        XCTAssertTrue(series.waitForExistence(timeout: 20))
+        series.tap()
+        let play = app.buttons["ux-detail-play"]
+        let playable = expectation(for: NSPredicate { _, _ in play.isHittable && play.isEnabled }, evaluatedWith: nil)
+        wait(for: [playable], timeout: 12)
+        play.tap()
+
+        let pause = app.buttons["Пауза"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 18))
+        if !pause.isHittable { revealPlayerControls(in: app) }
+        pause.tap()
+        let source = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Источник:")).firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 8))
+        source.tap()
+        XCTAssertTrue(app.staticTexts["Озвучка"].waitForExistence(timeout: 6))
+        let draft = app.buttons["360p"]
+        XCTAssertTrue(draft.exists)
+        draft.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Сейчас:"))
+            .firstMatch.label.contains("1080p"))
+        capture("27-shared-stream-picker")
+        app.buttons["Переключить"].tap()
+        let committed = expectation(for: NSPredicate { _, _ in
+            source.exists && source.label.contains("360p")
+        }, evaluatedWith: nil)
+        wait(for: [committed], timeout: 36)
+        XCTAssertTrue(app.buttons["Воспроизвести"].isHittable)
+    }
+
     func testManualLandscapeAndSpeed() {
         let app = launch(theme: "dark")
         tab("Настройки", in: app)
@@ -284,6 +316,17 @@ final class UXScreenTests: XCTestCase {
         XCTAssertTrue(rail.label.contains("30") || rail.label.contains(",3") || rail.label.contains(".3"))
         rail.tap()
         XCTAssertTrue(rail.label.contains("1×"))
+        app.buttons["Параметры плеера"].tap()
+        let fill = app.buttons["Заполнить кадр"]
+        XCTAssertTrue(fill.waitForExistence(timeout: 6))
+        fill.tap()
+        capture("28-player-fill")
+        app.pinch(withScale: 1.4, velocity: 1)
+        capture("29-player-zoom")
+        app.buttons["Параметры плеера"].tap()
+        let fit = app.buttons["Вписать видео"]
+        XCTAssertTrue(fit.waitForExistence(timeout: 6))
+        fit.tap()
         rotate.tap()
         XCUIDevice.shared.orientation = .landscapeRight
         rotate.tap()
