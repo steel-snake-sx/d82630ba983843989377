@@ -57,7 +57,7 @@ enum CatalogTitleSearch {
         guard title != query else {
             let rows = try await fetch(query)
             let words = tokens(query)
-            guard recovery, !rows.contains(where: { (score(for: $0, query: words) ?? Int.max) < 100 }) else { return rows }
+            guard recovery, !hasFullMatch(rows, words: words) else { return rows }
             return try await recover(title: query, rows: rows, fetch: fetch)
         }
         async let literal = fetch(query)
@@ -79,7 +79,7 @@ enum CatalogTitleSearch {
         let normalized = words.joined(separator: " ")
         let latin = transliterated(normalized)
         let longest = words.max(by: { $0.count < $1.count }) ?? ""
-        var candidates = [normalized, latin]
+        var candidates = [normalized]
         if longest.count >= 7 {
             // Try common unstressed Russian vowel spellings, without maintaining
             // a title-specific correction dictionary.
@@ -91,9 +91,18 @@ enum CatalogTitleSearch {
                 corrected[index] = replacement
                 candidates.append(String(corrected))
             }
-            candidates += [String(longest.dropLast(2)), String(longest.dropFirst(2))]
+            candidates.append(String(longest.prefix(max(4, longest.count / 2))))
+            if letters.count >= 8 {
+                var swapped = letters
+                swapped.swapAt(1, 2)
+                candidates.append(String(swapped))
+            }
         } else if words.count > 1, longest.count >= 4 {
             candidates.append(longest)
+        }
+        if latin != normalized.replacingOccurrences(of: " ", with: "") {
+            let latinPhrase = words.map(transliterated).joined(separator: " ")
+            candidates.insert(latinPhrase, at: min(2, candidates.count))
         }
         var seen: Set<String> = [title.lowercased()]
         let probes = candidates.filter { $0.count >= 3 && seen.insert($0.lowercased()).inserted }.prefix(3)
@@ -154,6 +163,10 @@ enum CatalogTitleSearch {
             }
             return nil
         }.min()
+    }
+
+    static func hasFullMatch(_ items: [LibraryItem], words: [String]) -> Bool {
+        items.contains { (score(for: $0, query: words) ?? Int.max) < 100 }
     }
 
     private static func transliterated(_ text: String) -> String {

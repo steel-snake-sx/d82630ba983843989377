@@ -18,7 +18,7 @@ struct MediaDetailRoute: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(target) }
 }
 
-enum CatalogCategory: String, CaseIterable, Identifiable {
+enum CatalogCategory: String, CaseIterable, Codable, Identifiable {
     case all = "В тренде"
     case movies = "Фильмы"
     case series = "Сериалы"
@@ -95,6 +95,7 @@ struct LiteCatalogScreen: View {
     @State private var filtersByCategory: [CatalogCategory: CatalogFilters] = [:]
     @Binding var catalogFilters: CatalogFilters
     var remoteScopes: [CatalogScope] = []
+    var fixedScope: CatalogScope?
     var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
     var agePolicy = CatalogAgePolicy(showAdult: false, unknown: .include)
 
@@ -102,6 +103,7 @@ struct LiteCatalogScreen: View {
          saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
          onReload: @escaping () -> Void, onOpenSearch: @escaping () -> Void,
          catalogFilters: Binding<CatalogFilters> = .constant(.init()), remoteScopes: [CatalogScope] = [],
+         fixedScope: CatalogScope? = nil,
          taxonomies: [CatalogScope: CatalogTaxonomy] = [:],
          agePolicy: CatalogAgePolicy = .init(showAdult: false, unknown: .include)) {
         self.items = items
@@ -115,13 +117,14 @@ struct LiteCatalogScreen: View {
         self.onOpenSearch = onOpenSearch
         _catalogFilters = catalogFilters
         self.remoteScopes = remoteScopes
+        self.fixedScope = fixedScope
         self.taxonomies = taxonomies
         self.agePolicy = agePolicy
     }
 
     var body: some View {
         let currentCategory = category
-        let remote = currentCategory != .favorites && currentCategory != .archive
+        let remote = !remoteScopes.isEmpty && currentCategory != .favorites && currentCategory != .archive
         let filters = remote ? $catalogFilters : Binding(
             get: { filtersByCategory[currentCategory] ?? CatalogFilters() },
             set: { filtersByCategory[currentCategory] = $0.isEmpty ? nil : $0 }
@@ -163,14 +166,14 @@ struct LiteCatalogScreen: View {
 
             UXLibrarySectionHeader(title: category.sectionTitle) {
                 CatalogFiltersButton(filters: filters, items: candidates, identifier: "catalogFilters",
-                                     remoteScopes: remote ? remoteScopes : nil, taxonomies: taxonomies,
+                                     remoteScopes: remote ? remoteScopes : nil, fixedScope: fixedScope, taxonomies: taxonomies,
                                      allowsAgeRating: agePolicy.unknown != .only)
             }
             .padding(.bottom, 6)
             if !selection.isEmpty {
                 CatalogFiltersSummary(filters: selection, count: visible.count, loading: loading && category != .favorites)
             }
-            catalogGrid(visible, hasFilteredOutItems: visible.count < candidates.count) {
+            catalogGrid(visible, hasFilteredOutItems: !loading && selection.hasFilters || visible.count < candidates.count) {
                 filters.wrappedValue = CatalogFilters(sortOrder: selection.sortOrder)
             }
 
@@ -455,7 +458,7 @@ struct LiteSearchScreen<Detail: View>: View {
         let showRatings = filters.sortOrder == .rating || filters.rating != nil
         UXLibrarySectionHeader(title: "Результаты") {
             CatalogFiltersButton(filters: $filters, items: candidates, identifier: "searchFilters",
-                                 remoteScopes: remoteScopes, taxonomies: taxonomies,
+                                 remoteScopes: remoteScopes.isEmpty ? nil : remoteScopes, taxonomies: taxonomies,
                                  allowsAgeRating: agePolicy.unknown != .only) {
                 isFocused = false
             }

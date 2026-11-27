@@ -359,14 +359,18 @@ struct TMDBCatalog {
         self.token = token
     }
 
-    func load(query: String, includeAdult: Bool = false) async throws -> [LibraryItem] {
+    func load(query: String, includeAdult: Bool = false, expandNames: Bool = true) async throws -> [LibraryItem] {
         let trending = query.isEmpty
-        async let data = get(trending ? "trending/all/week" : "search/multi",
-                             query: trending ? [] : [.init(name: "query", value: query),
-                                                     .init(name: "include_adult", value: String(includeAdult))])
+        let path = trending ? "trending/all/week" : "search/multi"
+        let params: [URLQueryItem] = trending ? [] : [.init(name: "query", value: query),
+                                                     .init(name: "include_adult", value: String(includeAdult))]
+        async let data = get(path, query: params)
         async let movies = taxonomy(.movie)
         async let tv = taxonomy(.tv)
-        return try await Self.decode(data, directories: [.movie: movies ?? [], .tv: tv ?? []])
+        let directories: [CatalogScope: [CatalogFacet]] = await [.movie: movies ?? [], .tv: tv ?? []]
+        let rows = try await Self.decode(data, directories: directories)
+        guard expandNames, !trending else { return rows }
+        return try await expandSearchNames(rows, query: query, path: path, params: params, directories: directories)
     }
 
     func homeShelves() async throws -> [CatalogIdentityShelf] {
@@ -421,7 +425,8 @@ struct TMDBCatalog {
     }
 
     func filtered(query: String, scope: CatalogScope, facets: Set<CatalogFacet.ID>,
-                  rating: CatalogClassification.AgeRating?, policy: CatalogAgePolicy) async throws -> [LibraryItem] {
+                  rating: CatalogClassification.AgeRating?, policy: CatalogAgePolicy,
+                  expandNames: Bool = true) async throws -> [LibraryItem] {
         let path = "\(query.isEmpty ? "discover" : "search")/\(scope.rawValue)"
         var params = [URLQueryItem(name: "include_adult", value: String(policy.showAdult))]
         if query.isEmpty {
@@ -438,9 +443,57 @@ struct TMDBCatalog {
         }
         async let data = get(path, query: params)
         async let directory = taxonomy(scope)
-        return try await Self.decode(data, defaultMediaType: scope.rawValue, directories: [scope: directory ?? []]).filter {
+        let directories = await [scope: directory ?? []]
+        let rows = try await Self.decode(data, defaultMediaType: scope.rawValue, directories: directories).filter {
             facets.isSubset(of: $0.catalogClassification?.facets ?? [])
         }
+        guard expandNames, !query.isEmpty else { return rows }
+        return try await expandSearchNames(rows, query: query, path: path, params: params, directories: directories,
+                                           scope: scope, facets: facets)
+    }
+
+    private func expandSearchNames(_ rows: [LibraryItem], query: String, path: String, params: [URLQueryItem],
+                                   directories: [CatalogScope: [CatalogFacet]], scope: CatalogScope? = nil,
+                                   facets: Set<CatalogFacet.ID> = []) async throws -> [LibraryItem] {
+        let words = CatalogTitleSearch.tokens(query)
+        guard !rows.isEmpty, !CatalogTitleSearch.hasFullMatch(rows, words: words) else { return rows }
+        var candidates = rows
+        if query.utf8.contains(where: { (65...90).contains($0) || (97...122).contains($0) }),
+           let english = try? await get(path, query: params, language: "en-US"),
+           let localized = try? Self.decode(english, defaultMediaType: scope?.rawValue, directories: directories) {
+            candidates = LibraryItem.merged(rows + localized.filter {
+                facets.isSubset(of: $0.catalogClassification?.facets ?? [])
+            })
+        }
+        try Task.checkCancellation()
+        guard CatalogTitleSearch.rank(candidates, query: query).isEmpty else { return candidates }
+        // Search can match localized aliases that aren’t included in the
+        // response. Resolve them only for the first few provider candidates.
+        let aliases = await withTaskGroup(of: (Int, [String]).self) { group in
+            for (index, item) in candidates.prefix(3).enumerated() {
+                group.addTask { (index, await alternativeTitles(for: item)) }
+            }
+            var values: [(Int, [String])] = []
+            for await row in group { values.append(row) }
+            return values
+        }
+        try Task.checkCancellation()
+        for (index, names) in aliases where !names.isEmpty {
+            candidates[index].alternateTitles = (candidates[index].alternateTitles ?? []) + names
+        }
+        return candidates
+    }
+
+    private func alternativeTitles(for item: LibraryItem) async -> [String] {
+        struct Titles: Decodable {
+            struct Entry: Decodable { let title: String }
+            let titles: [Entry]?
+            let results: [Entry]?
+        }
+        guard let id = item.catalogTMDBID, let kind = item.kind,
+              let data = try? await get("\(kind == .movie ? "movie" : "tv")/\(id)/alternative_titles"),
+              let titles = try? JSONDecoder().decode(Titles.self, from: data) else { return [] }
+        return (titles.titles ?? titles.results ?? []).prefix(64).compactMap { CatalogIdentity.nonblank($0.title) }
     }
 
     /// Search and TV Discover do not accept regional rating filters. Resolve
@@ -504,9 +557,9 @@ struct TMDBCatalog {
         return try? await cache.refresh(scope) { try await fetchTaxonomy(scope) }.facets
     }
 
-    private func get(_ path: String, query: [URLQueryItem] = []) async throws -> Data {
+    private func get(_ path: String, query: [URLQueryItem] = [], language: String = "ru-RU") async throws -> Data {
         var parts = URLComponents(string: "https://api.themoviedb.org/3/\(path)")!
-        parts.queryItems = [.init(name: "language", value: "ru-RU")] + query
+        parts.queryItems = [.init(name: "language", value: language)] + query
         parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return try await boundedHTTPSData(session: session, request: authorizedRequest(for: parts), delegate: NoRedirects())
     }

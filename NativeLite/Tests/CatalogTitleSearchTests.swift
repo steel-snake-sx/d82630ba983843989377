@@ -3,7 +3,7 @@ import XCTest
 
 final class CatalogTitleSearchTests: XCTestCase {
     func testNetworkFallbackRecoversTypoAndRanksExactFirst() async throws {
-        let mentalist = LibraryItem(id: "5920", title: "Менталист", originalTitle: "The Mentalist", kind: .series)
+        let mentalist = LibraryItem(id: "5920", title: "Менталист", kind: .series, originalTitle: "The Mentalist")
         let other = LibraryItem(id: "other", title: "Ментал")
         let results = try await CatalogTitleSearch.load(query: "Минталист", recovery: true) { term in
             term == "менталист" ? [other, mentalist] : []

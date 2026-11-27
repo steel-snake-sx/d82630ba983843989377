@@ -45,9 +45,9 @@ struct ShikimoriCatalog {
         }
     }
 
-    func load(query: String) async throws -> [LibraryItem] {
+    func load(query: String, includeAdult: Bool = false) async throws -> [LibraryItem] {
         try await CatalogTitleSearch.load(query: query, recovery: !query.isEmpty) { term in
-            try await fetch(Self.request(query: term))
+            try await fetch(Self.request(query: term, censored: !includeAdult))
         }
     }
 
@@ -470,8 +470,8 @@ struct AniLibriaSource {
             let aliases = [alternative].compactMap { $0 } + row.name.aliases.filter { $0 != alternative }
             let classification = CatalogClassification(
                 ageRatings: [CatalogClassification.AgeRating.aniLibria(row.age_rating?.value?.label)].compactMap { $0 },
-                adult: row.age_rating?.value?.is_adult,
-                aniLibriaOngoing: row.is_ongoing?.value
+                aniLibriaOngoing: row.is_ongoing?.value,
+                adult: row.age_rating?.value?.is_adult
             )
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.mal?.id,
                                                        fallback: "anilibria:\(row.id)"), title: name,

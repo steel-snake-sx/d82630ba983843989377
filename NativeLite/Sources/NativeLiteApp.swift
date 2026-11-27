@@ -104,7 +104,7 @@ private struct LibraryScreen: View {
     @State private var searchResultsQuery: String?
     @State private var recentSearches: [SearchSnapshot] = []
     @State private var searchFilters = CatalogFilters()
-    @State private var browseFilters = CatalogFilters()
+    @State private var browseSelections: [CatalogCategory: CatalogFilters] = [:]
     @State private var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
     @State private var filteredHome = FilteredHome()
     @State private var searchFailure: String?
@@ -167,10 +167,10 @@ private struct LibraryScreen: View {
         filterRequest(scope: searchFilters.format?.scope, filters: searchFilters)
     }
 
-    private func filterRequest(scope: CatalogScope?, filters: CatalogFilters) -> FilterRequest? {
+    private func filterRequest(scope: CatalogScope?, filters: CatalogFilters, browsing: Bool = false) -> FilterRequest? {
         let scopes = scope.map { [$0].filter(metadataScopes.contains) } ?? metadataScopes
         let needsProvider = filters.format != nil || !filters.providerFacets.isEmpty || filters.ageRating != nil ||
-            agePolicy != CatalogAgePolicy(showAdult: false, unknown: .include)
+            unrated != .include || (browsing && showAdult)
         guard !scopes.isEmpty, needsProvider else { return nil }
         let facets = filters.facetIDs.filter { scopes.contains($0.scope) }
         let rating = agePolicy.unknown == .only ? nil : filters.ageRating.flatMap { rating in
@@ -180,15 +180,13 @@ private struct LibraryScreen: View {
     }
 
     private var catalogFilterBinding: Binding<CatalogFilters> {
-        Binding(get: {
-            guard let scope = browseScope else { return browseFilters }
-            var value = browseFilters
-            value.format = nil
-            value.providerFacets = value.providerFacets.filter { $0.id.scope == scope }
-            if value.ageRating?.scope != scope || unrated == .only { value.ageRating = nil }
+        let current = category
+        return Binding(get: {
+            var value = browseSelections[current] ?? .init()
+            if unrated == .only { value.ageRating = nil }
             return value
         }, set: { value in
-            browseFilters = value
+            browseSelections[current] = value.isEmpty ? nil : value
         })
     }
 
@@ -223,6 +221,7 @@ private struct LibraryScreen: View {
                     onOpenSearch: { selectedTab = 1 },
                     catalogFilters: catalogFilterBinding,
                     remoteScopes: browseScope.map { [$0].filter(metadataScopes.contains) } ?? metadataScopes,
+                    fixedScope: browseScope,
                     taxonomies: taxonomies,
                     agePolicy: agePolicy
                 )
@@ -302,12 +301,12 @@ private struct LibraryScreen: View {
             searchFilters = (try? JSONDecoder().decode(CatalogFilters.self, from: data)) ?? .init()
         }
         .onChange(of: storedCatalogFilters, initial: true) { _, data in
-            browseFilters = (try? JSONDecoder().decode(CatalogFilters.self, from: data)) ?? .init()
+            browseSelections = (try? JSONDecoder().decode([CatalogCategory: CatalogFilters].self, from: data)) ?? [:]
         }
         .onChange(of: searchFilters) { _, value in
             if let data = try? JSONEncoder().encode(value) { storedSearchFilters = data }
         }
-        .onChange(of: browseFilters) { _, value in
+        .onChange(of: browseSelections) { _, value in
             if let data = try? JSONEncoder().encode(value) { storedCatalogFilters = data }
         }
         .onChange(of: unrated, initial: true) { _, value in
@@ -1230,7 +1229,8 @@ private struct LibraryScreen: View {
                         if scope == .anime {
                             return try await shiki.filtered(query: term, facets: facets, rating: rating, policy: filter.policy)
                         }
-                        return try await tmdb.filtered(query: term, scope: scope, facets: facets, rating: rating, policy: filter.policy)
+                        return try await tmdb.filtered(query: term, scope: scope, facets: facets, rating: rating,
+                                                       policy: filter.policy, expandNames: term == query)
                     }
                     let rows = try await CatalogTitleSearch.load(query: query, recovery: !query.isEmpty, fetch: fetch)
                     let ranked = query.isEmpty ? rows : CatalogTitleSearch.rank(rows, query: query)
@@ -1263,7 +1263,8 @@ private struct LibraryScreen: View {
         let videoHub = videoHubBearer
         let connections = personalConnections
         let feeds = customFeeds
-        let base = wanted.openCinema ? OpenCinemaSource.catalog(query: search) : []
+        var base = wanted.openCinema ? OpenCinemaSource.catalog(query: search) : []
+        if !search.isEmpty { base += homeItems.prefix(120) }
         let catalogSession = Self.session
 
         return await withTaskGroup(of: CatalogBatch.self) { group in
@@ -1275,7 +1276,7 @@ private struct LibraryScreen: View {
                         return CatalogIdentityShelf.interleaved(shelves)
                     }
                     return try await CatalogTitleSearch.load(query: search, recovery: true) { term in
-                        try await catalog.load(query: term, includeAdult: wanted.agePolicy.showAdult)
+                        try await catalog.load(query: term, includeAdult: wanted.agePolicy.showAdult, expandNames: term == search)
                     }
                 } }
             }
@@ -1295,7 +1296,7 @@ private struct LibraryScreen: View {
                         let shelves = try await source.homeShelves()
                         return CatalogIdentityShelf.interleaved(shelves)
                     }
-                    return try await source.load(query: search)
+                    return try await source.load(query: search, includeAdult: wanted.agePolicy.showAdult)
                 } }
             }
             if wanted.anilibria {

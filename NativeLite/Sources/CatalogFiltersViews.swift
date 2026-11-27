@@ -5,6 +5,7 @@ struct CatalogFiltersButton: View {
     let items: [LibraryItem]
     let identifier: String
     var remoteScopes: [CatalogScope]? = nil
+    var fixedScope: CatalogScope? = nil
     var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
     var allowsAgeRating = true
     var onOpen: () -> Void = {}
@@ -30,7 +31,7 @@ struct CatalogFiltersButton: View {
             }
         }
         .sheet(isPresented: $presented) {
-            CatalogFiltersSheet(filters: $filters, items: items, remoteScopes: remoteScopes, taxonomies: taxonomies,
+            CatalogFiltersSheet(filters: $filters, items: items, remoteScopes: remoteScopes, fixedScope: fixedScope, taxonomies: taxonomies,
                                 allowsAgeRating: allowsAgeRating)
         }
     }
@@ -87,20 +88,22 @@ private struct CatalogFiltersSheet: View {
     @State private var draft: CatalogFilters
     let items: [LibraryItem]
     let remoteScopes: [CatalogScope]?
+    let fixedScope: CatalogScope?
     let taxonomies: [CatalogScope: CatalogTaxonomy]
     let allowsAgeRating: Bool
 
-    init(filters: Binding<CatalogFilters>, items: [LibraryItem], remoteScopes: [CatalogScope]?,
+    init(filters: Binding<CatalogFilters>, items: [LibraryItem], remoteScopes: [CatalogScope]?, fixedScope: CatalogScope?,
          taxonomies: [CatalogScope: CatalogTaxonomy], allowsAgeRating: Bool) {
         _filters = filters
         _draft = State(initialValue: filters.wrappedValue)
         self.items = items
         self.remoteScopes = remoteScopes
+        self.fixedScope = fixedScope
         self.taxonomies = taxonomies
         self.allowsAgeRating = allowsAgeRating
     }
 
-    private var scope: CatalogScope? { draft.format?.scope ?? (remoteScopes?.count == 1 ? remoteScopes?.first : nil) }
+    private var scope: CatalogScope? { fixedScope ?? draft.format?.scope }
 
     var body: some View {
         let options = CatalogFilters.Options(items: items, including: draft)
@@ -110,7 +113,7 @@ private struct CatalogFiltersSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    if !formats.isEmpty, remoteScopes?.count != 1 {
+                    if !formats.isEmpty, fixedScope == nil {
                         CatalogFilterPicker(title: "Тип", anyTitle: "Любой", identifier: "filterFormat",
                                             selection: $draft.format, options: formats, label: \.rawValue)
                     }
@@ -180,6 +183,7 @@ private struct CatalogFiltersSheet: View {
         }
         .tint(UXColor.accent)
         .onChange(of: scope) { _, _ in
+            guard remoteScopes != nil else { return }
             draft.providerFacets = []
             draft.ageRating = nil
             draft.genres = []
