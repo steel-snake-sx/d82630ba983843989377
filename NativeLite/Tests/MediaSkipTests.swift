@@ -2,6 +2,20 @@ import XCTest
 @testable import NativeLite
 
 final class MediaSkipTests: XCTestCase {
+    func testIndependentSkipSettingsAndLegacyAdvanceMigration() {
+        let settings = MediaSkipPreferences(openingMode: .countdown, endingMode: .automatic,
+                                            openingDelay: 5, endingDelay: 10)
+        XCTAssertEqual(settings.delay(for: .opening), 5)
+        XCTAssertEqual(settings.delay(for: .recap), 5)
+        XCTAssertEqual(settings.delay(for: .ending), 0)
+        XCTAssertEqual(settings.delay(for: .credits), 0)
+        XCTAssertEqual(MediaSkipMode.countdown.automaticDelay(0), 0)
+        XCTAssertNil(MediaSkipMode.manual.automaticDelay(10))
+        XCTAssertEqual(NextEpisodeSettings.mode("", fallback: true), .countdown)
+        XCTAssertEqual(NextEpisodeSettings.mode("", fallback: false), .off)
+        XCTAssertEqual(NextEpisodeSettings.mode("automatic", fallback: false), .automatic)
+    }
+
     private let stream = "https://media.example/episode-1/1080.m3u8?token=original"
     private let lowerQuality = "https://media.example/episode-1/720.m3u8"
 

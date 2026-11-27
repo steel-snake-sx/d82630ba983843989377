@@ -2,25 +2,65 @@ import Foundation
 
 enum MediaSkipMode: String, CaseIterable {
     static let key = "player-media-skip-v1"
-    case off, manual, automatic
+    static let endingKey = "player-ending-skip-v1"
+    static let openingDelayKey = "player-opening-skip-delay-v1"
+    static let endingDelayKey = "player-ending-skip-delay-v1"
+    static let delays = [0, 3, 5, 10]
+    case off, manual, automatic, countdown
+
+    func automaticDelay(_ seconds: Int) -> Int? {
+        switch self {
+        case .off, .manual: nil
+        case .automatic: 0
+        case .countdown: min(60, max(0, seconds))
+        }
+    }
 
     var label: String {
         switch self {
         case .off: "Выключен"
         case .manual: "Кнопка"
-        case .automatic: "Автоматически"
+        case .automatic: "Сразу"
+        case .countdown: "С обратным отсчётом"
         }
     }
 }
 
+enum NextEpisodeSettings {
+    static let modeKey = "player-episode-advance-v1"
+    static let legacyAutoplayKey = "auto_next_episode"
+    static let delayKey = "auto_next_duration"
+    static let delays = [0, 3, 5, 10, 15]
+
+    static func mode(_ stored: String, fallback: Bool) -> MediaSkipMode {
+        MediaSkipMode(rawValue: stored) ?? (fallback ? .countdown : .off)
+    }
+}
+
+struct MediaSkipPreferences: Equatable {
+    var openingMode = MediaSkipMode.manual
+    var endingMode = MediaSkipMode.manual
+    var openingDelay = 3
+    var endingDelay = 3
+
+    func mode(for kind: MediaSkipInterval.Kind) -> MediaSkipMode { kind.isEnding ? endingMode : openingMode }
+    func delay(for kind: MediaSkipInterval.Kind) -> Int? {
+        mode(for: kind).automaticDelay(kind.isEnding ? endingDelay : openingDelay)
+    }
+}
+
 struct MediaSkipInterval: Codable, Hashable, Sendable {
-    enum Kind: String, Codable, Sendable {
-        case opening, ending
+    enum Kind: String, CaseIterable, Codable, Sendable {
+        case opening, ending, recap, credits
+
+        var isEnding: Bool { self == .ending || self == .credits }
 
         var action: String {
             switch self {
             case .opening: "Пропустить заставку"
-            case .ending: "Пропустить титры"
+            case .ending: "Пропустить эндинг"
+            case .recap: "Пропустить повтор"
+            case .credits: "Пропустить титры"
             }
         }
     }
@@ -79,18 +119,16 @@ struct MediaSkipMetadata: Codable, Hashable, Sendable {
         guard !episodeID.isEmpty, episodeID == episodeID.trimmingCharacters(in: .whitespacesAndNewlines),
               httpsURL(streamURL)?.absoluteString == streamURL,
               referenceDuration.isFinite, referenceDuration > 0,
-              (1...2).contains(intervals.count),
+              !intervals.isEmpty, Set(intervals.map(\.kind)).count == intervals.count,
               intervals.allSatisfy({ $0.fits(within: referenceDuration) })
         else { return nil }
 
         let ordered = intervals.sorted { $0.start < $1.start }
-        if ordered.count == 2 {
-            let opening = ordered[0]
-            let ending = ordered[1]
-            guard opening.kind == .opening, ending.kind == .ending, opening.end <= ending.start,
-                  !(opening.start == 0 && opening.end == ending.start && ending.end == referenceDuration)
-            else { return nil }
-        }
+        guard zip(ordered, ordered.dropFirst()).allSatisfy({ $0.end <= $1.start }),
+              ordered.last?.kind != .opening || !ordered.contains(where: { $0.kind.isEnding }),
+              !(ordered.first?.start == 0 && ordered.last?.end == referenceDuration &&
+                zip(ordered, ordered.dropFirst()).allSatisfy({ $0.end == $1.start }))
+        else { return nil }
         self.provider = provider
         self.episodeID = episodeID
         self.streamURL = streamURL

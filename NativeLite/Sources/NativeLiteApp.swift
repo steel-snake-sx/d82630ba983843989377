@@ -36,13 +36,19 @@ private struct LibraryScreen: View {
     @AppStorage(UXAccent.key) private var accent = UXAccent.violet
     @AppStorage(UXSearchHistory.enabledKey) private var savesSearchHistory = true
     @AppStorage("ux-rotation-locked-v1") private var rotationLocked = true
-    @AppStorage("auto_next_episode") private var autoplay = true
+    @AppStorage(NextEpisodeSettings.legacyAutoplayKey) private var autoplay = true
+    @AppStorage(NextEpisodeSettings.modeKey) private var episodeMode = ""
+    @AppStorage(NextEpisodeSettings.delayKey) private var episodeDelay = 10
     @AppStorage("player-hide-controls-v1") private var autoHidePlayerControls = true
     @AppStorage("catalog-show-adult-v1") private var showAdult = false
     @AppStorage("catalog-unrated-v1") private var unrated = CatalogAgePolicy.Unknown.include
     @AppStorage("catalog-provider-filters-v1") private var storedCatalogFilters = Data()
     @AppStorage("search-provider-filters-v1") private var storedSearchFilters = Data()
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipMode.endingKey) private var endingSkipMode = ""
+    @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
+    @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
+    @AppStorage(ExternalSubtitleLanguage.key) private var subtitleLanguage = ExternalSubtitleLanguage.any
     #if NATIVE_TORRENT
     @AppStorage(TorrentPeerWait.key) private var torrentPeerWait = TorrentPeerWait.defaultSeconds
     @State private var customPeerWait = ""
@@ -160,7 +166,9 @@ private struct LibraryScreen: View {
 
     private var browseRequest: FilterRequest? {
         guard category != .favorites, category != .archive else { return nil }
-        return filterRequest(scope: browseScope ?? browseFilters.format?.scope, filters: catalogFilterBinding.wrappedValue)
+        let filters = catalogFilterBinding.wrappedValue
+        return filterRequest(scope: browseScope ?? filters.format?.scope, filters: filters,
+                             browsing: true)
     }
 
     private var searchRequest: FilterRequest? {
@@ -312,7 +320,6 @@ private struct LibraryScreen: View {
         .onChange(of: unrated, initial: true) { _, value in
             if value == .only {
                 searchFilters.ageRating = nil
-                browseFilters.ageRating = nil
             }
         }
         .task { await XrayCoreService.shared.autoStartIfNeeded() }
@@ -801,19 +808,34 @@ private struct LibraryScreen: View {
     private var playbackSettingsView: some View {
         UXSettingsPage("Воспроизведение") {
             UXSettingsSection("Плеер") {
-                Toggle("Автовоспроизведение следующей серии", isOn: $autoplay).uxSettingInsets()
-                UXRule()
                 Toggle("Автоматически скрывать кнопки плеера", isOn: $autoHidePlayerControls).uxSettingInsets()
-                UXRule()
-                Picker("Пропуск заставок и титров", selection: $mediaSkipMode) {
-                    ForEach(MediaSkipMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
-                }.uxSettingInsets()
                 UXRule()
                 UXRowLabel(title: "Перемотка двойным тапом", subtitle: "На 10 секунд назад или вперёд")
                 UXRule()
                 UXRowLabel(title: "Ориентация видео", subtitle: "По наклону при ручном развороте")
                 UXRule()
                 UXRowLabel(title: "Движок", subtitle: "Авто · AVPlayer / FFmpeg")
+            }
+            UXSettingsSection("Автоматизация") {
+                PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
+                                         delay: $openingSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
+                UXRule()
+                PlaybackAutomationPicker(title: "Эндинги и титры", mode: Binding(
+                    get: { MediaSkipMode(rawValue: endingSkipMode) ?? mediaSkipMode },
+                    set: { endingSkipMode = $0.rawValue }
+                ), delay: $endingSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
+                UXRule()
+                PlaybackAutomationPicker(title: "Следующая серия", mode: Binding(
+                    get: { NextEpisodeSettings.mode(episodeMode, fallback: autoplay) },
+                    set: { episodeMode = $0.rawValue }
+                ), delay: $episodeDelay, delays: NextEpisodeSettings.delays).uxSettingInsets()
+            }
+            UXSettingsSection("Субтитры") {
+                Picker("Язык внешних субтитров", selection: $subtitleLanguage) {
+                    ForEach(ExternalSubtitleLanguage.allCases, id: \.self) { language in
+                        Text(language.title).tag(language)
+                    }
+                }.uxSettingInsets()
             }
             UXSettingsSection("Прямое воспроизведение") {
                 address("HTTPS-видео или magnet", text: $streamInput).uxSettingInsets()
@@ -1527,8 +1549,8 @@ private struct LibraryScreen: View {
         streamLaunchTask = nil
         let record = context.flatMap { matchingHistory(for: $0.item, episodeID: $0.episodeID) }
         let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
-        let trace = PlaybackStartupTrace()
-        trace.mark(.selected)
+        let trace = episodeRequest?.trace ?? PlaybackStartupTrace()
+        trace.mark(episodeRequest == nil ? .selected : .sourceResolved)
         do {
             switch try PlaybackLocation(link.url) {
             case .stream(let url):
@@ -1550,7 +1572,7 @@ private struct LibraryScreen: View {
                         source: source,
                         preference: metadata?.preference,
                         headers: NetworkManager.playbackHeaders(for: altURL, hint: source),
-                        container: alt.playbackContainer, skipMetadata: alt.skipMetadata
+                         container: alt.playbackContainer, skipMetadata: alt.skipMetadata, subtitleFile: alt.subtitleFile
                     )
                 }
                 func launch(_ playbackURL: URL, stop: (() -> Void)? = nil) {
@@ -1565,14 +1587,14 @@ private struct LibraryScreen: View {
                         alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
                         headers: launchHeaders, stop: stop, originalURL: url,
                         currentSource: sourceHint, container: link.playbackContainer, skipMetadata: link.skipMetadata,
-                        startupTrace: trace
+                        startupTrace: trace, subtitleFile: link.subtitleFile
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
                     streamLaunchTask = Task { @MainActor in
                         do {
                             let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint,
-                                                                          container: link.playbackContainer)
+                                                                         container: link.playbackContainer, trace: trace)
                             guard !Task.isCancelled else { trace.mark(.cancelled); proxy.stop(); return }
                             launch(proxy.localMasterURL, stop: { proxy.stop() })
                         } catch {
@@ -1670,6 +1692,7 @@ private struct LibraryScreen: View {
 
     private func migratePrivateCatalogSettings() {
         UXSearchHistory.migrate()
+        if endingSkipMode.isEmpty { endingSkipMode = mediaSkipMode.rawValue }
         NetworkManager.shared.startAutoDNSLifecycle()
         if !hdRezkaCookies.isEmpty, hdRezkaCookieOrigin == nil {
             // Older builds stored the session without its mirror. Bind it

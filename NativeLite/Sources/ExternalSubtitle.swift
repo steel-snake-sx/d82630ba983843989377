@@ -5,6 +5,51 @@ struct ExternalSubtitle: Codable, Hashable, Sendable {
     let url: String
 }
 
+enum ExternalSubtitleLanguage: String, CaseIterable {
+    static let key = "player-external-subtitle-language-v1"
+    case any, russian, english
+
+    var title: String {
+        switch self {
+        case .any: "Русский и английский"
+        case .russian: "Русский"
+        case .english: "Английский"
+        }
+    }
+
+    init?(providerCode: String?) {
+        switch providerCode?.lowercased() {
+        case "ru", "rus": self = .russian
+        case "en", "eng": self = .english
+        default: return nil
+        }
+    }
+}
+
+struct StremioSubtitleFile: Codable, Hashable, Sendable {
+    let hash: String
+    let bytes: Int64?
+
+    init?(hash: String?, bytes: Int64?) {
+        guard let hash, hash.utf8.count == 16,
+              hash.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+              hash != "0000000000000000" else { return nil }
+        self.hash = hash.lowercased()
+        self.bytes = bytes.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey { case hash, bytes }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        guard let validated = try Self(hash: fields.decode(String.self, forKey: .hash),
+                                        bytes: fields.decodeIfPresent(Int64.self, forKey: .bytes)) else {
+            throw DecodingError.dataCorruptedError(forKey: .hash, in: fields, debugDescription: "Invalid OpenSubtitles hash")
+        }
+        self = validated
+    }
+}
+
 /// Text cues for independent WebVTT, SubRip and ASS subtitles.
 /// Display as text only: cue markup, positioning and styles are not executed.
 struct ExternalSubtitleTimeline {

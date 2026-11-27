@@ -266,7 +266,8 @@ struct OnlineResolver {
         season: Int?,
         episode: Int?,
         onlySource: String? = nil,
-        displayedSeason: Int? = nil
+        displayedSeason: Int? = nil,
+        excludingSource: String? = nil
     ) -> AsyncStream<SourceUpdate> {
         let titleCandidates = Self.titleCandidates(for: item)
         let isAnime = Self.isAnimeLike(item)
@@ -278,7 +279,7 @@ struct OnlineResolver {
                     var inFlight: [String: Int] = [:]
                     var jobs: [(name: String, work: @Sendable () async -> (String, [MediaLink], String?))] = []
                     func add(_ name: String, _ work: @escaping @Sendable () async -> (String, [MediaLink], String?)) {
-                        guard onlySource == nil || onlySource == name else { return }
+                        guard name != excludingSource, onlySource == nil || onlySource == name else { return }
                         jobs.append((name, work))
                     }
 

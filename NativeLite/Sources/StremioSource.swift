@@ -35,11 +35,13 @@ struct StremioEndpoint: Equatable {
         manifest = url
     }
 
-    func url(resource: String, type: String, id: String, search: String = "", genre: String? = nil) throws -> URL {
-        guard ["catalog", "meta", "stream"].contains(resource),
+    func url(resource: String, type: String, id: String, search: String = "", genre: String? = nil,
+             subtitleFile: StremioSubtitleFile? = nil) throws -> URL {
+        guard ["catalog", "meta", "stream", "subtitles"].contains(resource),
               ["movie", "series"].contains(type), !id.isEmpty, id.utf8.count <= 256,
               id != ".", id != "..", !id.contains("/"), !id.contains("\\"),
               genre == nil || (resource == "catalog" && search.isEmpty && genre?.isEmpty == false),
+              (resource == "subtitles") == (subtitleFile != nil),
               var parts = URLComponents(url: manifest, resolvingAgainstBaseURL: false) else {
             throw MediaLocationError.invalidCatalog
         }
@@ -53,7 +55,10 @@ struct StremioEndpoint: Equatable {
         }
         let prefix = String(parts.percentEncodedPath[...separator])
         let extra: String
-        if let genre {
+        if let subtitleFile {
+            let size = subtitleFile.bytes.map { "&videoSize=\($0)" } ?? ""
+            extra = "/videoHash=\(subtitleFile.hash)\(size)"
+        } else if let genre {
             guard genre.utf8.count <= 120, let value = genre.addingPercentEncoding(withAllowedCharacters: unreserved) else {
                 throw MediaLocationError.invalidCatalog
             }
@@ -252,7 +257,7 @@ struct StremioSource {
 
     private struct Stream: Decodable {
         enum Keys: CodingKey { case name, title, description, url, infoHash, fileIdx, sources, subtitles, behaviorHints }
-        enum HintKeys: CodingKey { case proxyHeaders, bingeGroup }
+        enum HintKeys: CodingKey { case proxyHeaders, bingeGroup, videoHash, videoSize }
         enum SubtitleKeys: CodingKey { case url, lang, label }
         let link: MediaLink?
 
@@ -276,14 +281,18 @@ struct StremioSource {
             let fileIndex = index.map(Int.init)
             let needsHeaders: Bool
             let continuityID: String?
+            let subtitleFile: StremioSubtitleFile?
             if let hints = try? row.nestedContainer(keyedBy: HintKeys.self, forKey: .behaviorHints) {
                 needsHeaders = hints.contains(.proxyHeaders) && (try? hints.decodeNil(forKey: .proxyHeaders)) != true
                 continuityID = (try? hints.decode(String.self, forKey: .bingeGroup)).flatMap {
                     $0.utf8.count <= 256 ? PlaybackVariantPreference.nonempty($0) : nil
                 }
+                subtitleFile = StremioSubtitleFile(hash: try? hints.decode(String.self, forKey: .videoHash),
+                                                    bytes: try? hints.decode(Int64.self, forKey: .videoSize))
             } else {
                 needsHeaders = row.contains(.behaviorHints) && (try? row.decodeNil(forKey: .behaviorHints)) != true
                 continuityID = nil
+                subtitleFile = nil
             }
             let subtitles = Self.subtitles(in: row)
 
@@ -291,7 +300,7 @@ struct StremioSource {
                 switch location {
                 case .stream(let direct) where !needsHeaders:
                     link = MediaLink(title: label, url: direct.absoluteString, quality: quality,
-                                     externalSubtitles: subtitles, continuityID: continuityID)
+                                      externalSubtitles: subtitles, continuityID: continuityID, subtitleFile: subtitleFile)
                     return
                 case .torrent(let torrent) where validIndex && (!needsHeaders || torrent.scheme?.lowercased() == "magnet"):
                     link = MediaLink(title: label, url: torrent.absoluteString, quality: quality,
@@ -358,6 +367,44 @@ struct StremioSource {
             }
             return result
         }
+    }
+
+    func matchingSubtitles(video: StremioReference, file: StremioSubtitleFile,
+                           language: ExternalSubtitleLanguage) async throws -> [ExternalSubtitle] {
+        let manifest = try await manifest()
+        guard manifest.provides("subtitles", item: video) else { return [] }
+        let url = try endpoint.url(resource: "subtitles", type: video.type, id: video.itemID, subtitleFile: file)
+        return Self.matchingSubtitles(try await decode(SubtitleResponse.self, at: url), file: file, language: language)
+    }
+
+    private struct SubtitleResponse: Decodable {
+        struct Entry: Decodable {
+            let url: String
+            let lang: String?
+            let lang_code: String?
+            let moviehash: String?
+        }
+        let subtitles: [CatalogClassification.Field<Entry>]
+    }
+
+    static func decodeMatchingSubtitles(_ data: Data, file: StremioSubtitleFile,
+                                       language: ExternalSubtitleLanguage) throws -> [ExternalSubtitle] {
+        matchingSubtitles(try JSONDecoder().decode(SubtitleResponse.self, from: data), file: file, language: language)
+    }
+
+    private static func matchingSubtitles(_ response: SubtitleResponse, file: StremioSubtitleFile,
+                                          language: ExternalSubtitleLanguage) -> [ExternalSubtitle] {
+        // OpenSubtitles v3+ can fall back to the IMDb/Kitsu ID. Reject those
+        // rows: the request having a hash is not proof that the result matched it.
+        var seen = Set<String>()
+        return Array(response.subtitles.prefix(400).compactMap { row -> ExternalSubtitle? in
+            guard let entry = row.value, entry.moviehash?.lowercased() == file.hash,
+                  let lang = ExternalSubtitleLanguage(providerCode: entry.lang_code ?? entry.lang),
+                  language == .any || language == lang,
+                  entry.url.utf8.count <= 8192, let url = httpsURL(entry.url)?.absoluteString,
+                  seen.insert(url).inserted else { return nil }
+            return ExternalSubtitle(label: "\(lang.title) · OpenSubtitles", url: url)
+        }.prefix(12))
     }
 
     private func decode<T: Decodable>(_ type: T.Type, at url: URL) async throws -> T {

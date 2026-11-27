@@ -1,6 +1,26 @@
 import KSPlayer
 import SwiftUI
 
+struct PlaybackAutomationPicker: View {
+    let title: String
+    @Binding var mode: MediaSkipMode
+    @Binding var delay: Int
+    let delays: [Int]
+
+    var body: some View {
+        Picker(title, selection: $mode) {
+            ForEach(MediaSkipMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
+        }
+        if mode == .countdown {
+            Picker("Задержка · \(title)", selection: $delay) {
+                ForEach(delays.contains(delay) ? delays : (delays + [delay]).sorted(), id: \.self) { seconds in
+                    Text("\(seconds) с").tag(seconds)
+                }
+            }
+        }
+    }
+}
+
 func playerClock(_ seconds: Double) -> String {
     guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "0:00" }
     let seconds = Int(seconds)
@@ -170,7 +190,8 @@ struct PlayerSubtitlesRows: View {
     var done: () -> Void
 
     var body: some View {
-        if !playback.variant.subtitles.isEmpty || !model.subtitleInfos.isEmpty || !playback.nativeSubtitles.isEmpty {
+        let external = playback.variant.subtitles + playback.matchedSubtitles
+        if !external.isEmpty || !model.subtitleInfos.isEmpty || !playback.nativeSubtitles.isEmpty {
         Section("Субтитры") {
             Button {
                 playback.selectSubtitle()
@@ -179,7 +200,7 @@ struct PlayerSubtitlesRows: View {
                 playerSelectionRow("Выкл", selected: playback.externalSubtitle == nil
                                    && model.selectedSubtitleInfo == nil && playback.selectedNativeSubtitle == nil)
             }
-            ForEach(playback.variant.subtitles, id: \.self) { subtitle in
+            ForEach(external, id: \.self) { subtitle in
                 Button {
                     playback.selectSubtitle(external: subtitle)
                     done()
@@ -204,7 +225,7 @@ struct PlayerSubtitlesRows: View {
                 }
             }
         }
-        if !playback.variant.subtitles.isEmpty || !model.subtitleInfos.isEmpty {
+        if !external.isEmpty || !model.subtitleInfos.isEmpty {
             Section("Оформление субтитров") {
                 Stepper("Размер текста: \(size)", value: $size, in: 12...26, step: 2)
                 Toggle("Тёмный фон", isOn: $background)

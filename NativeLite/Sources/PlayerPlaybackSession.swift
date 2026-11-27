@@ -78,6 +78,7 @@ struct PlaybackAlternative: StreamPickerVariant {
     var headers: [String: String] = [:]
     var container: PlaybackContainer? = nil
     var skipMetadata: MediaSkipMetadata? = nil
+    var subtitleFile: StremioSubtitleFile? = nil
 
     var sourceName: String { source ?? title }
     var group: DetailSourceGroup {
@@ -110,7 +111,7 @@ extension PlaybackAlternative {
                   quality: StreamQuality.declaredLabel(for: link), subtitles: link.nativeSubtitles,
                   source: source, preference: metadata?.preference,
                    headers: NetworkManager.playbackHeaders(for: url, hint: source), container: link.playbackContainer,
-                   skipMetadata: link.skipMetadata)
+                   skipMetadata: link.skipMetadata, subtitleFile: link.subtitleFile)
     }
 }
 
@@ -132,6 +133,7 @@ struct PlayerLaunchItem: Identifiable {
     var container: PlaybackContainer? = nil
     var skipMetadata: MediaSkipMetadata? = nil
     var startupTrace: PlaybackStartupTrace? = nil
+    var subtitleFile: StremioSubtitleFile? = nil
 
     var isOffline: Bool { url.isFileURL }
 
@@ -143,7 +145,8 @@ struct PlayerLaunchItem: Identifiable {
             id: existing?.id ?? "launch", title: existing?.title ?? source ?? title,
             url: original, voice: currentVoice, quality: currentQuality ?? context?.declaredQuality,
             subtitles: subtitles, source: source, preference: context?.variant, headers: headers,
-            container: container ?? existing?.container, skipMetadata: skipMetadata ?? existing?.skipMetadata
+            container: container ?? existing?.container, skipMetadata: skipMetadata ?? existing?.skipMetadata,
+            subtitleFile: subtitleFile ?? existing?.subtitleFile
         )
     }
 }
@@ -187,12 +190,15 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     @Published private(set) var speed = 100
     @Published private(set) var failure: Failure?
     @Published private(set) var externalSubtitle: ExternalSubtitle?
+    @Published private(set) var matchedSubtitles: [ExternalSubtitle] = []
     @Published private(set) var externalCaption: String?
     @Published private(set) var nativeSubtitles: [PlayerNativeTrack] = []
     @Published private(set) var selectedNativeSubtitle: Int?
     @Published private(set) var nativeAudio: [PlayerNativeTrack] = []
     @Published private(set) var selectedNativeAudio: Int?
     @Published private(set) var skipInterval: MediaSkipInterval?
+    @Published private(set) var skipCountdown: Int?
+    @Published private(set) var isNearEnd = false
     @Published private(set) var audioTrackID: Int32?
 
     let subtitleModel = SubtitleModel()
@@ -260,7 +266,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         var positioning = false
         var seekableObservation: NSKeyValueObservation?
         var didEnd = false
-        var attemptedAutoSkips = Set<MediaSkipInterval.Kind>()
+        var attemptedAutoSkips = Set<MediaSkipInterval>()
         var skipMetadata: MediaSkipMetadata?
 
         @MainActor init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int,
@@ -293,7 +299,9 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var nativeAudioGroup: (item: AVPlayerItem, group: AVMediaSelectionGroup)?
     private var externalTimeline: ExternalSubtitleTimeline?
     private var subtitleDelay = 0.0
-    private var skipMode = MediaSkipMode.manual
+    private var skipPreferences = MediaSkipPreferences()
+    private var skipTask: Task<Void, Never>?
+    private var skipAutomationActive = true
     private var switchWasPlaying: Bool?
     private var switchID = UUID()
     private var seekID = UUID()
@@ -384,6 +392,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         isSwitching = false
         isPlaying = false
         isBuffering = false
+        isNearEnd = false
         canSeek = false
         openTask?.cancel()
         startupTimeout?.cancel()
@@ -401,6 +410,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         nativeAudio = []
         selectedNativeAudio = nil
         externalTimeline = nil
+        suspendSkipCountdown()
         skipInterval = nil
         retire(closingCandidate, staged: true)
         retire(closingActive)
@@ -439,6 +449,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         if wantsPlayback {
             if isReady { active.layer.play() }
         } else {
+            suspendSkipCountdown()
             active.layer.pause()
         }
     }
@@ -467,6 +478,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     func seek(to proposedTime: Double) {
         guard let active, canSeek, switchWasPlaying == nil else { return }
+        suspendSkipCountdown()
+        skipInterval = nil
         let target = PlayerUXRules.absoluteTime(proposedTime, duration: times.duration)
         times.current = target
         if isSeeking {
@@ -529,10 +542,13 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private func finishPlayback(in lane: Lane) {
         guard active === lane, isReady, !isSeeking, switchWasPlaying == nil, !lane.didEnd else { return }
         lane.didEnd = true
+        isNearEnd = false
         awaitingResumeTick = nil
         isPlaying = false
         isBuffering = false
         wantsPlayback = false
+        suspendSkipCountdown()
+        skipInterval = nil
         let duration = times.duration > 0 ? times.duration : lane.layer.player.duration
         if duration.isFinite, duration > 0 {
             times = Times(current: duration, duration: duration, buffered: duration)
@@ -598,6 +614,12 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         updateCaption()
     }
 
+    func installMatchingSubtitles(_ tracks: [ExternalSubtitle], for source: PlaybackAlternative) {
+        guard !didClose, !isSwitching, variant.sameVariant(as: source), variant.subtitleFile == source.subtitleFile,
+              variant.subtitles.isEmpty, nativeSubtitles.isEmpty, subtitleModel.subtitleInfos.isEmpty else { return }
+        matchedSubtitles = tracks
+    }
+
     func setSubtitleDelay(_ delay: Double) {
         subtitleDelay = delay.isFinite ? min(5, max(-5, delay)) : 0
         subtitleModel.subtitleDelay = subtitleDelay
@@ -610,31 +632,81 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         _ = subtitleModel.subtitle(currentTime: times.current)
     }
 
-    func setSkipMode(_ mode: MediaSkipMode) {
-        skipMode = mode
+    func setSkipPreferences(_ preferences: MediaSkipPreferences) {
+        guard preferences != skipPreferences else { return }
+        skipPreferences = preferences
+        suspendSkipCountdown()
         updateSkipInterval()
+    }
+
+    func setSkipAutomationActive(_ active: Bool) {
+        skipAutomationActive = active
+        if active { updateSkipInterval() } else { suspendSkipCountdown() }
     }
 
     func skipCurrentInterval() {
         guard let interval = skipInterval, canSeek, !isSeeking, !isSwitching else { return }
+        active?.attemptedAutoSkips.insert(interval)
         seek(to: interval.end)
     }
 
+    func cancelAutomaticSkip() {
+        guard let interval = skipInterval else { return }
+        active?.attemptedAutoSkips.insert(interval)
+        suspendSkipCountdown()
+    }
+
+    private func suspendSkipCountdown() {
+        skipTask?.cancel()
+        skipTask = nil
+        if skipCountdown != nil { skipCountdown = nil }
+    }
+
     private func updateSkipInterval() {
-        let interval = (skipMode == .off || !canSeek || isSwitching) ? nil
-            : active?.skipMetadata?.activeInterval(at: times.current, streamURL: variant.url.absoluteString,
-                                                  duration: times.duration)
-        if interval != skipInterval { skipInterval = interval }
-        if skipMode == .automatic, let interval, let active, wantsPlayback, !isSeeking,
-           active.attemptedAutoSkips.insert(interval.kind).inserted {
-            skipCurrentInterval()
+        let matched = (!canSeek || isSwitching || isSeeking) ? nil :
+            active?.skipMetadata?.activeInterval(at: times.current, streamURL: variant.url.absoluteString, duration: times.duration)
+        let interval = matched.flatMap { skipPreferences.mode(for: $0.kind) == .off ? nil : $0 }
+        if interval != skipInterval {
+            suspendSkipCountdown()
+            skipInterval = interval
         }
+        guard let interval, let lane = active, !lane.attemptedAutoSkips.contains(interval),
+              let delay = skipPreferences.delay(for: interval.kind), canAutoSkip(in: lane) else {
+            suspendSkipCountdown()
+            return
+        }
+        guard skipTask == nil else { return }
+        if delay == 0 {
+            skipCurrentInterval()
+            return
+        }
+        skipCountdown = delay
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(delay))
+        skipTask = Task { @MainActor [weak self, weak lane] in
+            for seconds in stride(from: delay - 1, through: 0, by: -1) {
+                do { try await clock.sleep(until: deadline.advanced(by: .seconds(-seconds))) } catch { return }
+                guard let self, let lane, !Task.isCancelled else { return }
+                guard skipInterval == interval, interval.contains(lane.layer.player.currentPlaybackTime), canAutoSkip(in: lane) else {
+                    suspendSkipCountdown()
+                    return
+                }
+                if seconds == 0 { skipCurrentInterval() } else { skipCountdown = seconds }
+            }
+        }
+    }
+
+    private func canAutoSkip(in lane: Lane) -> Bool {
+        skipAutomationActive && active === lane && isReady && wantsPlayback && isPlaying &&
+            !isBuffering && !isSeeking && !isSwitching && !lane.didEnd
     }
 
     func beginSwitch(to alternative: PlaybackAlternative) {
         guard isReady, !isSwitching, !isUsingOrStartingPiP, !item.isOffline,
               !alternative.sameVariant(as: variant) else { return }
         failure = nil
+        suspendSkipCountdown()
+        skipInterval = nil
         isSwitching = true
         switchID = UUID()
         let id = switchID
@@ -702,9 +774,15 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         switchWasPlaying = nil
         switchTimeout?.cancel()
         detachPiP()
+        if let active, let before = active.skipMetadata, let after = lane.skipMetadata,
+           before.provider == after.provider, before.episodeID == after.episodeID,
+           before.referenceDuration == after.referenceDuration, before.intervals == after.intervals {
+            lane.attemptedAutoSkips = active.attemptedAutoSkips
+        }
         retire(active)
         active = lane
         candidate = nil
+        matchedSubtitles = []
         variant = lane.variant
         failure = nil
         isSwitching = false
@@ -719,6 +797,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private func install(route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int = 0,
                          at position: Double, selection: TrackSelection) {
         detachPiP()
+        suspendSkipCountdown()
+        skipInterval = nil
         startupTimeout?.cancel()
         retire(active, keepRoute: active?.route === route)
         isReady = false
@@ -1052,6 +1132,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         canSeek = false
         isPlaying = false
         isBuffering = false
+        suspendSkipCountdown()
         skipInterval = nil
         self.failure = failure
         startupTimeout?.cancel()
@@ -1109,7 +1190,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         if StreamProxyServer.shouldProxy(url: url, sourceHint: hint) {
             do {
                 let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: hint,
-                                                              container: alternative.container)
+                                                              container: alternative.container, trace: trace)
                 trace.mark(.routeReady)
                 return Route(url: proxy.localMasterURL, headers: headers, stop: { proxy.stop() }, trace: trace)
             } catch {
@@ -1263,6 +1344,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 if !isPlaying { isPlaying = true }
                 let buffering = state == .buffering
                 if isBuffering != buffering { isBuffering = buffering }
+                if buffering { suspendSkipCountdown() }
                 let uptime = ProcessInfo.processInfo.systemUptime
                 if buffering {
                     if active.bufferingSince == nil { active.bufferingSince = uptime }
@@ -1278,6 +1360,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 if isPlaying { isPlaying = false }
                 if isBuffering { isBuffering = false }
                 active.bufferingSince = nil
+                suspendSkipCountdown()
                 if isReady, switchWasPlaying == nil, !isSeeking { wantsPlayback = false }
             case .playedToTheEnd:
                 if seekID == currentSeek { finishPlayback(in: active) }
@@ -1295,6 +1378,9 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
         let newTimes = makeTimes(for: active, current: currentTime, duration: totalTime)
         if times != newTimes { times = newTimes }
         samplePlayback(active, times: newTimes)
+        let remaining = (newTimes.duration - newTimes.current) * 100 / Double(speed)
+        let nearEnd = active.reportedStable && remaining > 3 && remaining <= 35
+        if nearEnd != isNearEnd { isNearEnd = nearEnd }
         let player = layer.player
         let actualRate = player.playbackRate
         if actualRate.isFinite, actualRate >= 0.5, actualRate <= 2 {

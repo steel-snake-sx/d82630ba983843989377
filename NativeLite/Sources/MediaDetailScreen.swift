@@ -100,7 +100,6 @@ struct MediaDetailScreen: View {
     private struct Continuation {
         let target: Episode.ID
         let transition: EpisodePlaybackTransition
-        let attemptsLeft: Int
     }
 
     private struct Lookup: Equatable {
@@ -1053,11 +1052,13 @@ struct MediaDetailScreen: View {
                                   preference: PlaybackVariantPreference?,
                                   variants: [Variant], transition: EpisodePlaybackTransition?) -> WatchContext {
         let metadata = playbackMetadata(in: variants)
+        let subtitleVideo = subtitleReference(for: episode)
         guard let episode else {
             return WatchContext(item: item, episodeID: nil, episodeLabel: nil,
                                 variant: preference, declaredQuality: variant.quality,
                                 playerVariantMetadata: metadata,
-                                liveAlternatives: liveAlternatives)
+                                liveAlternatives: liveAlternatives,
+                                subtitleVideo: subtitleVideo, subtitleEndpoints: endpoints)
         }
         let neighbors = navigation.neighbors(of: episode.id)
         let choices: [PlayerEpisodeChoice] = {
@@ -1090,7 +1091,23 @@ struct MediaDetailScreen: View {
                               startingSpeed: transition?.speed, episodeRequest: transition?.request,
                               startingSubtitles: transition?.subtitles, startingAudio: transition?.audio,
                               fillsVideo: transition?.fillsVideo ?? false,
-                              prefetchNext: prefetch)
+                               prefetchNext: prefetch, subtitleVideo: subtitleVideo, subtitleEndpoints: endpoints)
+    }
+
+    private func subtitleReference(for episode: Episode?) -> StremioReference? {
+        let request = lookup(for: episode?.id)
+        if let id = request.stremioID, let reference = item.stremio {
+            let pattern = reference.type == "series" ? #"\A(?:tt[0-9]+:[0-9]+:[0-9]+|kitsu:[0-9]+:[0-9]+)\z"#
+                : #"\A(?:tt[0-9]+|kitsu:[0-9]+)\z"#
+            if id.range(of: pattern, options: .regularExpression) != nil {
+                return .init(type: reference.type, itemID: id)
+            }
+        }
+        guard let imdb = request.imdbID, CatalogIdentity.imdbID(imdb) else { return nil }
+        if !requiresEpisode { return .init(type: "movie", itemID: imdb) }
+        guard let episode, let season = episode.season.flatMap(Int.init), season > 0,
+              let number = episode.number.flatMap(Int.init), number > 0 else { return nil }
+        return .init(type: "series", itemID: "\(imdb):\(season):\(number)")
     }
 
     private func prefetchEpisode(_ id: Episode.ID, after current: Episode.ID, preference: PlaybackVariantPreference) async {
@@ -1100,7 +1117,8 @@ struct MediaDetailScreen: View {
         if let cached = prefetchedEpisode, cached.request == request, cached.source == preference.source,
            Date().timeIntervalSince(cached.fetchedAt) < 45 { return }
         let matches = await variants(for: episode, source: preference.source)
-        guard !Task.isCancelled, selection.episode == current, request == lookup(for: id), !matches.isEmpty else { return }
+        guard !Task.isCancelled, selection.episode == current, request == lookup(for: id),
+              matches.contains(where: \.isDirect) else { return }
         prefetchedEpisode = PrefetchedEpisode(request: request, source: preference.source, variants: matches)
     }
 
@@ -1162,22 +1180,23 @@ struct MediaDetailScreen: View {
                     }
                 }
             }
-            beginContinuation(to: target, transition: transition, attempts: transition.automaticAdvance ? 3 : 1)
+            beginContinuation(to: target, transition: transition)
         }
     }
 
-    private func beginContinuation(to target: Episode.ID, transition: EpisodePlaybackTransition, attempts: Int) {
+    private func beginContinuation(to target: Episode.ID, transition: EpisodePlaybackTransition) {
         selectEpisode(target)
         guard selection.episode == target else { return }
-        continuation = Continuation(target: target, transition: transition, attemptsLeft: attempts - 1)
+        continuation = Continuation(target: target, transition: transition)
+        transition.request?.trace.mark(.sourceLookup)
         let request = lookup
         let warmed = prefetchedEpisode.flatMap { entry in
             entry.request == request && entry.source == transition.preference?.source &&
-                Date().timeIntervalSince(entry.fetchedAt) < 45 ? entry.variants : nil
-        } ?? []
+                Date().timeIntervalSince(entry.fetchedAt) < 45 ? entry : nil
+        }
         prefetchedEpisode = nil
-        continuePlayback(for: request, resolved: warmed, exactOnly: true)
-        if request.needsResolution { startResolution(request) }
+        continuePlayback(for: request, resolved: warmed?.variants ?? [], exactOnly: true)
+        if request.needsResolution { startResolution(request, warmed: warmed) }
         else { continuePlayback(for: request, resolved: []) }
     }
 
@@ -1209,11 +1228,8 @@ struct MediaDetailScreen: View {
                 playSelected(choice, for: episode, among: variants, transition: pending.transition)
             }
         } else {
-            if pending.attemptsLeft > 0, let next = navigation.neighbors(of: pending.target).next {
-                beginContinuation(to: next, transition: pending.transition, attempts: pending.attemptsLeft)
-                return
-            }
             if let episodeRequest = pending.transition.request {
+                episodeRequest.trace.mark(.routeFailed)
                 episodeRequest.onFailure?("Для этой серии нет доступного потока.")
                 episodeRequest.cancel()
             } else {
@@ -1406,14 +1422,14 @@ struct MediaDetailScreen: View {
         return id
     }
 
-    private func startResolution(_ request: Lookup) {
+    private func startResolution(_ request: Lookup, warmed: PrefetchedEpisode? = nil) {
         guard taskedRequest != request else { return }
         cancelResolution()
         guard request.loaded, request.needsResolution else { return }
         let id = UUID()
         resolutionTaskID = id
         taskedRequest = request
-        resolutionTask = Task { await refresh(request, id: id) }
+        resolutionTask = Task { await refresh(request, id: id, warmed: warmed) }
     }
 
     private func cancelResolution() {
@@ -1424,7 +1440,7 @@ struct MediaDetailScreen: View {
         resolvingRequest = nil
     }
 
-    private func refresh(_ request: Lookup, id: UUID) async {
+    private func refresh(_ request: Lookup, id: UUID, warmed: PrefetchedEpisode?) async {
         guard request == lookup, resolutionTaskID == id, !Task.isCancelled else { return }
         if let cached = cachedResolutions.first(where: {
             $0.request == request && Date().timeIntervalSince($0.updatedAt) < 120
@@ -1438,7 +1454,7 @@ struct MediaDetailScreen: View {
             prior.request.episodeID == request.episodeID && prior.request.onlineConfig == request.onlineConfig &&
                 prior.request.imdbID == nil && request.imdbID != nil ? prior : nil
         }
-        var results: [Variant] = previous?.variants ?? []
+        var results = unique((warmed?.variants ?? []) + (previous?.variants ?? []))
         var entries = unique(localVariants(for: request) + results)
         var seenResults = Set(results)
         var seenEntries = Set(entries)
@@ -1448,7 +1464,7 @@ struct MediaDetailScreen: View {
             if resolutionTaskID == id { resolvingRequest = nil }
         }
 
-        let updates = resolutionUpdates(for: request)
+        let updates = resolutionUpdates(for: request, excludingSource: warmed?.source)
         let (batches, output) = AsyncStream<[ResolutionUpdate]>.makeStream()
         let batcher = ResolutionBatches(output: output)
         let producer = Task {
@@ -1515,8 +1531,8 @@ struct MediaDetailScreen: View {
         return unique(variants)
     }
 
-    private func resolutionUpdates(for request: Lookup,
-                                   onlySource: PlaybackVariantPreference.Source? = nil) -> AsyncStream<ResolutionUpdate> {
+    private func resolutionUpdates(for request: Lookup, onlySource: PlaybackVariantPreference.Source? = nil,
+                                   excludingSource: PlaybackVariantPreference.Source? = nil) -> AsyncStream<ResolutionUpdate> {
         let stremioTarget: (ref: StremioReference, videoID: String?)? = {
             if let reference = item.stremio, let stremioID = request.stremioID {
                 return (reference,
@@ -1542,13 +1558,15 @@ struct MediaDetailScreen: View {
         let providerSeason = selectedEpisode?.providerSeason.flatMap(Int.init) ?? seasonNum
         let episodeNum = selectedEpisode.flatMap { $0.number.flatMap(Int.init) }
         let onlineSource: String? = if case .online(let name) = onlySource { name } else { nil }
+        let excludedOnline: String? = if case .online(let name) = excludingSource { name } else { nil }
         let runOnline = (onlySource == nil || onlineSource != nil) && (!requiresEpisode || episodeNum != nil)
         let torrentOnly = !runOnline && onlySource == nil && request.onlineConfig.jacRedEnabled
 
         return AsyncStream { continuation in
             let worker = Task {
                 await withTaskGroup(of: Void.self) { group in
-                    if request.catalog, let resolveCatalogLinks, onlySource == nil || onlySource == .catalog {
+                    if request.catalog, let resolveCatalogLinks, excludingSource != .catalog,
+                       onlySource == nil || onlySource == .catalog {
                         continuation.yield(.init(source: .catalog, phase: .started))
                         group.addTask {
                             defer { continuation.yield(.init(source: .catalog, phase: .finished)) }
@@ -1565,7 +1583,7 @@ struct MediaDetailScreen: View {
                     if let personalItemID = request.personalID, let personalConnection = matchingPersonalConnection {
                         let track = Track.personal(provider: personalConnection.provider, connection: personalConnection.id)
                         let provider = VariantSource.track(track)
-                        if onlySource == nil || onlySource == provider.identity {
+                        if excludingSource != provider.identity, onlySource == nil || onlySource == provider.identity {
                             continuation.yield(.init(source: provider, phase: .started))
                             group.addTask {
                                 defer { continuation.yield(.init(source: provider, phase: .finished)) }
@@ -1588,7 +1606,7 @@ struct MediaDetailScreen: View {
                         for endpoint in target.ref.allowedEndpoints(endpoints) {
                             let host = endpoint.manifest.host ?? "Stremio"
                             let provider = VariantSource.addon(manifestDigest: endpoint.identity, name: host)
-                            guard onlySource == nil || onlySource == provider.identity else { continue }
+                            guard excludingSource != provider.identity, onlySource == nil || onlySource == provider.identity else { continue }
                             continuation.yield(.init(source: provider, phase: .started))
                             group.addTask {
                                 defer { continuation.yield(.init(source: provider, phase: .finished)) }
@@ -1611,7 +1629,7 @@ struct MediaDetailScreen: View {
                         }
                     }
 
-                    if request.publicMedia, onlySource == nil || onlySource == .publicMedia {
+                    if request.publicMedia, excludingSource != .publicMedia, onlySource == nil || onlySource == .publicMedia {
                         continuation.yield(.init(source: .publicMedia, phase: .started))
                         group.addTask {
                             defer { continuation.yield(.init(source: .publicMedia, phase: .finished)) }
@@ -1634,7 +1652,7 @@ struct MediaDetailScreen: View {
                             for await entry in resolver.streamResolve(for: currentItem, imdbID: imdbID, season: providerSeason,
                                                                       episode: episodeNum,
                                                                       onlySource: torrentOnly ? "JacRed (Торренты)" : onlineSource,
-                                                                      displayedSeason: seasonNum) {
+                                                                       displayedSeason: seasonNum, excludingSource: excludedOnline) {
                                 if Task.isCancelled { break }
                                 let source = VariantSource.online(name: entry.sourceName)
                                 continuation.yield(.init(source: source, phase: entry.phase,

@@ -169,6 +169,7 @@ struct MediaLink: Codable, Hashable, Sendable {
     var sourceName: String?
     var playbackContainer: PlaybackContainer?
     var skipMetadata: MediaSkipMetadata?
+    var subtitleFile: StremioSubtitleFile?
 
     var nativeSubtitles: [ExternalSubtitle] {
         var seen = Set<String>()

@@ -3,6 +3,26 @@ import XCTest
 @testable import NativeLite
 
 final class ExternalSubtitleTests: XCTestCase {
+    func testStremioSubtitleLookupsRejectIDOnlyAndWrongReleaseResults() throws {
+        let media = Data(#"{"streams":[{"url":"https://test.example/file.mp4","behaviorHints":{"videoHash":"ABCDEF1234567890","videoSize":123456}}]}"#.utf8)
+        let file = try XCTUnwrap(StremioSource.decodeStreams(media).first?.subtitleFile)
+        let endpoint = try StremioEndpoint("https://subtitles.example/settings/manifest.json")
+        let url = try endpoint.url(resource: "subtitles", type: "series", id: "kitsu:123:2", subtitleFile: file)
+        XCTAssertEqual(url.absoluteString, "https://subtitles.example/settings/subtitles/series/kitsu%3A123%3A2/videoHash=abcdef1234567890&videoSize=123456.json")
+        let data = Data("""
+        {"subtitles":[
+          {"lang":"rus","url":"https://subtitles.example/one","moviehash":"ABCDEF1234567890"},
+          {"lang":"rus","url":"https://subtitles.example/one","moviehash":"abcdef1234567890"},
+          {"lang":"eng","url":"https://subtitles.example/english","moviehash":"abcdef1234567890"},
+          {"lang":"rus","url":"https://subtitles.example/unknown","moviehash":null},
+          {"lang":"rus","url":"https://subtitles.example/wrong","moviehash":"0000000000000001"},
+          {"lang":"rus","url":"http://subtitles.example/insecure","moviehash":"abcdef1234567890"},{}]}
+        """.utf8)
+        XCTAssertEqual(try StremioSource.decodeMatchingSubtitles(data, file: file, language: .russian).map(\.url),
+                       ["https://subtitles.example/one"])
+        XCTAssertEqual(try StremioSource.decodeMatchingSubtitles(data, file: file, language: .any).count, 2)
+    }
+
     func testVTTParsesCueIdentifiersSettingsAndOverlapsAsPlainText() throws {
         let vtt = """
         WEBVTT

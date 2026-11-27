@@ -18,6 +18,16 @@ final class PlayerGeometryMediaTests: XCTestCase {
 
     @MainActor
     func testLocalEpisodeAdvancesAfterVideoEndsAndPreservesSpeed() async throws {
+        try await checkLocalEpisodeAdvance(immediate: false)
+    }
+
+    @MainActor
+    func testZeroSecondCountdownAdvancesAtNaturalEndWithoutWaiting() async throws {
+        try await checkLocalEpisodeAdvance(immediate: true)
+    }
+
+    @MainActor
+    private func checkLocalEpisodeAdvance(immediate: Bool) async throws {
         let firstSize = CGSize(width: 160, height: 90)
         let secondSize = CGSize(width: 160, height: 120)
         let first = try Self.clip(firstSize)
@@ -25,7 +35,7 @@ final class PlayerGeometryMediaTests: XCTestCase {
         let suite = "NativeLiteTests.local-episode-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: "auto_next_episode")
-        defaults.set(1, forKey: "auto_next_duration")
+        defaults.set(immediate ? 0 : 1, forKey: "auto_next_duration")
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let fixture = LocalEpisodes()
@@ -34,6 +44,7 @@ final class PlayerGeometryMediaTests: XCTestCase {
         firstContext.nextEpisodeWithVariant = { [weak fixture] transition in
             guard let fixture else { return }
             fixture.transitions.append(transition)
+            fixture.transitionStarted = .now
             transition.request?.finish()
             let context = WatchContext(item: series, episodeID: "2", episodeLabel: "Episode 2",
                                        startingSpeed: transition.speed)
@@ -59,7 +70,10 @@ final class PlayerGeometryMediaTests: XCTestCase {
         while fixture.transitions.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
         }
-        XCTAssertTrue(fixture.firstEpisodeEnded, "First episode did not reach the end")
+        let end = try XCTUnwrap(fixture.firstEpisodeEnded, "First episode did not reach the end")
+        let change = try XCTUnwrap(fixture.transitionStarted)
+        if immediate { XCTAssertLessThan(end.duration(to: change), .milliseconds(500)) }
+        else { XCTAssertGreaterThanOrEqual(end.duration(to: change), .seconds(1)) }
         let transition = try XCTUnwrap(fixture.transitions.first, "First episode did not request the next episode")
         XCTAssertTrue(transition.automaticAdvance)
         XCTAssertEqual(transition.speed, 125)
@@ -246,7 +260,8 @@ private actor RangeFixture: TorrentChunkSource {
 private final class LocalEpisodes: ObservableObject {
     @Published var item: PlayerLaunchItem?
     var transitions: [EpisodePlaybackTransition] = []
-    var firstEpisodeEnded = false
+    var firstEpisodeEnded: ContinuousClock.Instant?
+    var transitionStarted: ContinuousClock.Instant?
 }
 
 @MainActor
@@ -257,8 +272,8 @@ private struct LocalEpisodePresentation: View {
         ContinuousPlayerPresentation(item: $fixture.item, session: .shared, switchEpisode: { _ in
             XCTFail("Playback left the continuous player to replace the episode")
         }, reportProgress: { context, position, duration, _ in
-            if context?.episodeID == "1", duration > 0, position >= duration {
-                fixture.firstEpisodeEnded = true
+            if context?.episodeID == "1", duration > 0, position >= duration, fixture.firstEpisodeEnded == nil {
+                fixture.firstEpisodeEnded = .now
             }
         })
     }

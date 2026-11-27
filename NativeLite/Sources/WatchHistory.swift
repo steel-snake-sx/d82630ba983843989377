@@ -19,6 +19,7 @@ struct PlayerEpisodeChoice: Identifiable {
 
 @MainActor
 final class PlayerEpisodeRequest {
+    let trace = PlaybackStartupTrace()
     var isCancelled = false
     var onUnavailable: (([DetailVariant], @escaping (DetailVariant) -> Void) -> Void)?
     var onFailure: ((String) -> Void)?
@@ -91,6 +92,8 @@ struct WatchContext {
     var startingAudio: PlayerAudioPreference? = nil
     var fillsVideo = false
     var prefetchNext: ((PlaybackVariantPreference) async -> Void)? = nil
+    var subtitleVideo: StremioReference? = nil
+    var subtitleEndpoints: [StremioEndpoint] = []
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 

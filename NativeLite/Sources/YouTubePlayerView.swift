@@ -35,11 +35,16 @@ struct YouTubePlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @AppStorage("auto_next_episode") private var autoNext = true
-    @AppStorage("auto_next_duration") private var autoNextDuration = 10
+    @AppStorage(NextEpisodeSettings.legacyAutoplayKey) private var legacyAutoNext = true
+    @AppStorage(NextEpisodeSettings.modeKey) private var nextModeValue = ""
+    @AppStorage(NextEpisodeSettings.delayKey) private var autoNextDuration = 10
     @AppStorage("player-hide-controls-v1") private var autoHideControls = true
     @AppStorage("player-subtitle-delay-v1") private var subtitleDelay = 0.0
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipMode.endingKey) private var endingModeValue = ""
+    @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
+    @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
+    @AppStorage(ExternalSubtitleLanguage.key) private var subtitleLanguage = ExternalSubtitleLanguage.any
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
     @State private var qualitySettings = DisplayQualitySettings.load()
     @State private var showsHiddenQuality = false
@@ -76,6 +81,8 @@ struct YouTubePlayerView: View {
     @State private var episodeRequest: PlayerEpisodeRequest?
     @State private var episodeFallback: EpisodeFallback?
     @State private var episodeError: String?
+    @State private var subtitleLookup: Task<Void, Never>?
+    @State private var subtitleLookupEmpty = false
     @State private var videoZoom: PlayerZoom?
     @GestureState private var pinch: MagnifyGesture.Value?
 
@@ -107,7 +114,24 @@ struct YouTubePlayerView: View {
     }
 
     var body: some View {
-        playerEvents
+        playerSheets
+            .onChange(of: subtitleDelay, initial: true) { _, delay in playback.setSubtitleDelay(delay) }
+            .onChange(of: skipPreferences, initial: true) { _, value in playback.setSkipPreferences(value) }
+            .onChange(of: canAutomateSkip, initial: true) { _, active in playback.setSkipAutomationActive(active) }
+            .alert("Не удалось открыть выбранный поток", isPresented: switchFailed) {
+                Button("Вернуться к прежнему", role: .cancel) { playback.continueCurrent() }
+            } message: {
+                Text("Исходный поток остался доступен.")
+            }
+            .alert("Не удалось открыть серию", isPresented: Binding(
+                get: { episodeError != nil }, set: { if !$0 { episodeError = nil } }
+            )) {
+                Button("OK", role: .cancel) { episodeError = nil }
+            } message: { Text(episodeError ?? "") }
+    }
+
+    private var playerTasks: some View {
+        episodeEvents
             .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
             .task(id: activeItemID) {
                 presentedVideoSize = .zero
@@ -122,14 +146,21 @@ struct YouTubePlayerView: View {
                 hlsLimit = nil
                 inspectedHLS = false
             }
-            .task(id: playback.isReady ? playback.continuityPreference : nil, priority: .utility) {
-                guard playback.isReady, let preference = playback.continuityPreference,
+            .onChange(of: playback.isSwitching) { _, switching in
+                if switching { cancelSubtitleLookup() }
+            }
+            .onChange(of: sheet) { _, value in
+                if value != .subtitles { cancelSubtitleLookup() }
+            }
+            .task(id: prefetchPreference, priority: .utility) {
+                guard let preference = prefetchPreference,
                       let prefetch = item.context?.prefetchNext else { return }
-                do { try await Task.sleep(for: .seconds(6)) } catch { return }
                 await prefetch(preference)
             }
-            .onChange(of: subtitleDelay, initial: true) { _, delay in playback.setSubtitleDelay(delay) }
-            .onChange(of: mediaSkipMode, initial: true) { _, mode in playback.setSkipMode(mode) }
+    }
+
+    private var playerSheets: some View {
+        playerTasks
             .onChange(of: qualityFilterData) { _, _ in
                 qualitySettings = DisplayQualitySettings.load()
                 showsHiddenQuality = false
@@ -151,16 +182,20 @@ struct YouTubePlayerView: View {
                 panelView(panel).presentationCompactAdaptation(.none)
                     .onAppear { showsPlayerSheet = true }
             }
-            .alert("Не удалось открыть выбранный поток", isPresented: switchFailed) {
-                Button("Вернуться к прежнему", role: .cancel) { playback.continueCurrent() }
-            } message: {
-                Text("Исходный поток остался доступен.")
-            }
-            .alert("Не удалось открыть серию", isPresented: Binding(
-                get: { episodeError != nil }, set: { if !$0 { episodeError = nil } }
-            )) {
-                Button("OK", role: .cancel) { episodeError = nil }
-            } message: { Text(episodeError ?? "") }
+    }
+
+    private var skipPreferences: MediaSkipPreferences {
+        .init(openingMode: mediaSkipMode, endingMode: MediaSkipMode(rawValue: endingModeValue) ?? mediaSkipMode,
+              openingDelay: openingSkipDelay, endingDelay: endingSkipDelay)
+    }
+
+    private var nextMode: MediaSkipMode { NextEpisodeSettings.mode(nextModeValue, fallback: legacyAutoNext) }
+    private var autoNext: Bool { nextMode.automaticDelay(autoNextDuration) != nil }
+    private var canAutomateSkip: Bool { scenePhase == .active && scrubTime == nil && !screenLocked && sheet == nil }
+    private var prefetchPreference: PlaybackVariantPreference? {
+        guard autoNext, scenePhase == .active, playback.isNearEnd, playback.isReady,
+              playback.isPlaying, !playback.isBuffering, !playback.isSwitching, !switchingEpisode else { return nil }
+        return playback.continuityPreference
     }
 
     private var switchFailed: Binding<Bool> {
@@ -227,13 +262,25 @@ struct YouTubePlayerView: View {
                 if enabled { scheduleHide() } else { showControls() }
             }
             .onChange(of: playback.isSwitching) { _, switching in
-                if switching { suspendCountdown(); showControls() }
+                if switching { cancelCountdown(); showControls() }
                 else { scheduleHide(); startCountdown() }
             }
-            .onChange(of: autoNext) { _, enabled in
-                if enabled { startCountdown() } else { cancelCountdown() }
-            }
             .onChange(of: playerRotation.direction.isLandscape) { videoZoom = nil }
+    }
+
+    private var episodeEvents: some View {
+        playerEvents
+            .onChange(of: nextMode) {
+                suspendCountdown()
+                startCountdown()
+            }
+            .onChange(of: autoNextDuration) {
+                suspendCountdown()
+                startCountdown()
+            }
+            .onChange(of: playback.isPiPActive) { _, active in
+                if active { suspendCountdown() } else { startCountdown() }
+            }
             .onChange(of: sheet) { _, value in
                 if value == nil { scheduleHide(); startCountdown() }
                 else { hideTask?.cancel(); suspendCountdown() }
@@ -269,6 +316,7 @@ struct YouTubePlayerView: View {
         feedbackTask?.cancel()
         nextTask?.cancel()
         episodeRequest?.cancel()
+        cancelSubtitleLookup()
         if !sharesRotation { playerRotation.stop() }
         playback.close()
     }
@@ -315,11 +363,21 @@ struct YouTubePlayerView: View {
                 ProgressView().tint(.white).allowsHitTesting(false)
                     .accessibilityLabel("Буферизация")
             }
-            if let nextCountdown {
+            if !switchingEpisode && (nextCountdown != nil || !screenLocked && reachedEnd && hasNextEpisode && nextMode == .manual) {
                 nextPrompt(nextCountdown)
             } else if let interval = playback.skipInterval, !screenLocked, !playback.isSwitching {
-                Button(interval.kind.action, systemImage: "forward.end") {
-                    playback.skipCurrentInterval()
+                HStack(spacing: 8) {
+                    Button {
+                        playback.skipCurrentInterval()
+                    } label: {
+                        Label(playback.skipCountdown.map { "\(interval.kind.action) · \($0) с" } ?? interval.kind.action,
+                              systemImage: "forward.end")
+                    }
+                    if playback.skipCountdown != nil {
+                        Button("Отмена", systemImage: "xmark") { playback.cancelAutomaticSkip() }
+                            .labelStyle(.iconOnly)
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
                 }
                 .font(.caption.weight(.semibold))
                 .padding(.horizontal, 12)
@@ -452,11 +510,15 @@ struct YouTubePlayerView: View {
 
             if hasNextEpisode && (landscape || width >= 390) {
                 icon(autoNext ? "play.rectangle.fill" : "play.rectangle",
-                     label: autoNext ? "Выключить автопереход" : "Включить автопереход") { autoNext.toggle() }
+                     label: autoNext ? "Выключить автопереход" : "Включить автопереход") {
+                    if autoNext { cancelCountdown(); nextModeValue = MediaSkipMode.off.rawValue }
+                    else { nextModeValue = MediaSkipMode.countdown.rawValue }
+                }
             }
             if landscape || width >= 350 {
                 PlayerSubtitleButton(model: playback.subtitleModel,
-                                     hasOtherTracks: !playback.nativeSubtitles.isEmpty || !playback.variant.subtitles.isEmpty) {
+                                     hasOtherTracks: !playback.nativeSubtitles.isEmpty || !playback.variant.subtitles.isEmpty ||
+                                     !playback.matchedSubtitles.isEmpty || canFindSubtitles) {
                     sheet = .subtitles
                 }
             }
@@ -663,9 +725,10 @@ struct YouTubePlayerView: View {
         .padding(10)
     }
 
-    private func nextPrompt(_ seconds: Int) -> some View {
+    private func nextPrompt(_ seconds: Int?) -> some View {
         VStack(spacing: 5) {
-            Text("Следующая серия через \(seconds) с").font(.subheadline.weight(.semibold))
+            Text(seconds.map { "Следующая серия через \($0) с" } ?? "Следующая серия")
+                .font(.subheadline.weight(.semibold))
             HStack {
                 Button("Отмена") { cancelCountdown() }
                 Button("Смотреть") { stepEpisode(next: true) }
@@ -870,6 +933,14 @@ struct YouTubePlayerView: View {
         case .subtitles:
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
+                if canFindSubtitles && playback.matchedSubtitles.isEmpty {
+                    Section("Внешние субтитры") {
+                        if subtitleLookup != nil { ProgressView("Ищем по версии видео…") }
+                        else if subtitleLookupEmpty { Text("Не найдено субтитров для этой версии.").foregroundStyle(.secondary) }
+                        Button("Найти субтитры для этой версии") { findSubtitles() }
+                            .disabled(subtitleLookup != nil)
+                    }
+                }
             }
         case .episodeSources:
             if let fallback = episodeFallback {
@@ -903,17 +974,24 @@ struct YouTubePlayerView: View {
                     if !playback.isSwitching {
                         Button("Качество", systemImage: "waveform") { openPanelAfterSettings(.quality) }
                     }
+                    if canFindSubtitles {
+                        Button("Внешние субтитры", systemImage: "captions.bubble") { openPanelAfterSettings(.subtitles) }
+                    }
                     if hasNextEpisode {
-                        Toggle("Автопереход к следующей серии", isOn: $autoNext)
+                        PlaybackAutomationPicker(title: "Переход к следующей серии", mode: Binding(
+                            get: { nextMode }, set: { nextModeValue = $0.rawValue }
+                        ), delay: $autoNextDuration, delays: NextEpisodeSettings.delays)
                         Button("Следующая серия") { stepEpisode(next: true) }
                     }
                     if hasPreviousEpisode {
                         Button("Предыдущая серия") { stepEpisode(next: false) }
                     }
                     if playback.variant.skipMetadata != nil {
-                        Picker("Пропуск заставок и титров", selection: $mediaSkipMode) {
-                            ForEach(MediaSkipMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
-                        }
+                        PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
+                                                 delay: $openingSkipDelay, delays: MediaSkipMode.delays)
+                        PlaybackAutomationPicker(title: "Эндинги и титры", mode: Binding(
+                            get: { skipPreferences.endingMode }, set: { endingModeValue = $0.rawValue }
+                        ), delay: $endingSkipDelay, delays: MediaSkipMode.delays)
                     }
                 }
                 if !playback.nativeAudio.isEmpty {
@@ -1031,16 +1109,23 @@ struct YouTubePlayerView: View {
     }
 
     private func startCountdown() {
-        guard reachedEnd, autoNext, scenePhase == .active, sheet == nil, !showFineSpeed, !showQualityPicker,
+        guard reachedEnd, let duration = nextMode.automaticDelay(autoNextDuration),
+              scenePhase == .active, sheet == nil, !showFineSpeed, !showQualityPicker,
               scrubTime == nil, !playback.isSwitching,
-               hasNextEpisode, nextTask == nil, !switchingEpisode else { return }
-        let duration = min(60, max(1, autoNextDuration))
+              !playback.isUsingOrStartingPiP, hasNextEpisode, nextTask == nil, !switchingEpisode else { return }
+        if duration == 0 { stepEpisode(next: true, automatically: true); return }
         nextCountdown = duration
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(duration))
         nextTask = Task {
-            for seconds in stride(from: duration, through: 1, by: -1) {
-                nextCountdown = seconds
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, scenePhase == .active, sheet == nil else { return }
+            for seconds in stride(from: duration - 1, through: 0, by: -1) {
+                do { try await clock.sleep(until: deadline.advanced(by: .seconds(-seconds))) } catch { return }
+                guard !Task.isCancelled, reachedEnd else { return }
+                guard scenePhase == .active, sheet == nil, !playback.isUsingOrStartingPiP else {
+                    suspendCountdown()
+                    return
+                }
+                if seconds > 0 { nextCountdown = seconds }
             }
             nextCountdown = nil
             nextTask = nil
@@ -1087,6 +1172,7 @@ struct YouTubePlayerView: View {
         }
         episodeRequest?.cancel()
         let request = PlayerEpisodeRequest()
+        request.trace.mark(.selected)
         episodeRequest = request
         transition.request = request
         transition.subtitles = playback.preferredSubtitles
@@ -1127,6 +1213,47 @@ struct YouTubePlayerView: View {
         } catch {
             if !Task.isCancelled { DebugDiagnosticsStore.log("Плеер", "subtitle error code=\((error as NSError).code)") }
         }
+    }
+
+    private var canFindSubtitles: Bool {
+        guard let context = item.context, context.subtitleVideo != nil, !context.subtitleEndpoints.isEmpty else { return false }
+        return playback.isReady && !playback.isSwitching && playback.variant.subtitleFile != nil &&
+            playback.variant.container != .hls && playback.variant.url.pathExtension.lowercased() != "m3u8" &&
+            playback.variant.subtitles.isEmpty && playback.nativeSubtitles.isEmpty && playback.subtitleModel.subtitleInfos.isEmpty
+    }
+
+    private func findSubtitles() {
+        guard subtitleLookup == nil, canFindSubtitles, let context = item.context, let video = context.subtitleVideo,
+              let file = playback.variant.subtitleFile else { return }
+        let source = playback.variant
+        let endpoints = context.subtitleEndpoints
+        let language = subtitleLanguage
+        let session = session
+        subtitleLookupEmpty = false
+        subtitleLookup = Task {
+            let tracks = await withTaskGroup(of: [ExternalSubtitle].self) { group in
+                for endpoint in endpoints {
+                    group.addTask {
+                        let addon = StremioSource(session: session, endpoint: endpoint)
+                        return (try? await addon.matchingSubtitles(video: video, file: file, language: language)) ?? []
+                    }
+                }
+                var seen = Set<String>()
+                var tracks: [ExternalSubtitle] = []
+                for await batch in group { tracks += batch.filter { seen.insert($0.url).inserted } }
+                return Array(tracks.prefix(12))
+            }
+            guard !Task.isCancelled else { return }
+            playback.installMatchingSubtitles(tracks, for: source)
+            subtitleLookupEmpty = tracks.isEmpty
+            subtitleLookup = nil
+        }
+    }
+
+    private func cancelSubtitleLookup() {
+        subtitleLookup?.cancel()
+        subtitleLookup = nil
+        subtitleLookupEmpty = false
     }
 }
 
