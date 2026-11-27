@@ -1078,7 +1078,8 @@ struct MediaDetailScreen: View {
                             playerVariantMetadata: metadata, previousEpisodeWithVariant: previous,
                               nextEpisodeWithVariant: next, liveAlternatives: liveAlternatives,
                               startingSpeed: transition?.speed, episodeRequest: transition?.request,
-                              startingSubtitles: transition?.subtitles, fillsVideo: transition?.fillsVideo ?? false,
+                              startingSubtitles: transition?.subtitles, startingAudio: transition?.audio,
+                              fillsVideo: transition?.fillsVideo ?? false,
                               prefetchNext: prefetch)
     }
 

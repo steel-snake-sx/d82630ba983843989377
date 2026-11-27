@@ -221,6 +221,12 @@ final class UXScreenTests: XCTestCase {
         let faster = app.buttons["ux-speed-rail-plus"]
         XCTAssertTrue(faster.isHittable)
         faster.tap()
+        let rotate = app.buttons["ux-player-rotate"]
+        rotate.tap()
+        let landscape = expectation(for: NSPredicate { _, _ in
+            rotate.exists && rotate.label == "Вернуть портретный режим"
+        }, evaluatedWith: nil)
+        wait(for: [landscape], timeout: 6)
         scrubber.coordinate(withNormalizedOffset: .init(dx: 0.995, dy: 0.5)).tap()
 
         let second = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
@@ -229,6 +235,8 @@ final class UXScreenTests: XCTestCase {
         if !rate.isHittable { revealPlayerControls(in: app) }
         XCTAssertTrue(rate.waitForExistence(timeout: 6))
         XCTAssertTrue(rate.label.contains("25"))
+        XCTAssertEqual(rotate.label, "Вернуть портретный режим")
+        XCTAssertFalse(play.isHittable)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch.exists)
         capture("25-player-auto-next")
     }

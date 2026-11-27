@@ -11,17 +11,59 @@ struct PlayerVariantMetadata {
     let preference: PlaybackVariantPreference?
 }
 
-enum PlayerSubtitlePreference: Equatable {
+enum PlayerSubtitlePreference: Equatable, Codable {
     case off
     case external(ExternalSubtitle)
+    case externalLabel(String)
     case embedded(name: String, language: String?)
+
+    fileprivate var externalName: String? {
+        switch self {
+        case .external(let subtitle): subtitle.label
+        case .externalLabel(let label): label
+        default: nil
+        }
+    }
 }
 
-struct PlayerNativeSubtitle: Identifiable {
+@MainActor
+enum PlayerSubtitlePreferences {
+    private static let key = "player-title-subtitles-v1"
+    private struct Entry: Codable {
+        let id: String
+        let preference: PlayerSubtitlePreference
+    }
+
+    private static func entries(_ defaults: UserDefaults) -> [Entry] {
+        guard let data = defaults.data(forKey: key), data.count <= 64 * 1024 else { return [] }
+        return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+    }
+
+    static func load(for id: String?, from defaults: UserDefaults = .standard) -> PlayerSubtitlePreference? {
+        guard let id else { return nil }
+        return entries(defaults).first(where: { $0.id == id })?.preference
+    }
+
+    static func save(_ preference: PlayerSubtitlePreference, for id: String?, to defaults: UserDefaults = .standard) {
+        guard let id else { return }
+        // Remote subtitle URLs can be short-lived and signed. Persist only
+        // the label and require an unambiguous match at the next launch.
+        let saved = preference.externalName.map(PlayerSubtitlePreference.externalLabel) ?? preference
+        let updated = [Entry(id: id, preference: saved)] + entries(defaults).filter { $0.id != id }
+        if let data = try? JSONEncoder().encode(Array(updated.prefix(80))) { defaults.set(data, forKey: key) }
+    }
+}
+
+struct PlayerNativeTrack: Identifiable {
     let id: Int
     let name: String
     let language: String?
     fileprivate let option: AVMediaSelectionOption
+}
+
+struct PlayerAudioPreference {
+    let name: String
+    let language: String?
 }
 
 struct PlaybackAlternative: StreamPickerVariant {
@@ -145,8 +187,10 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     @Published private(set) var failure: Failure?
     @Published private(set) var externalSubtitle: ExternalSubtitle?
     @Published private(set) var externalCaption: String?
-    @Published private(set) var nativeSubtitles: [PlayerNativeSubtitle] = []
+    @Published private(set) var nativeSubtitles: [PlayerNativeTrack] = []
     @Published private(set) var selectedNativeSubtitle: Int?
+    @Published private(set) var nativeAudio: [PlayerNativeTrack] = []
+    @Published private(set) var selectedNativeAudio: Int?
     @Published private(set) var skipInterval: MediaSkipInterval?
     @Published private(set) var audioTrackID: Int32?
 
@@ -199,6 +243,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     private let item: PlayerLaunchItem
+    private let startingSubtitles: PlayerSubtitlePreference?
     private var active: Lane?
     private var candidate: Lane?
     private var openTask: Task<Void, Never>?
@@ -207,8 +252,10 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var candidateReadyTask: Task<Void, Never>?
     private var switchTimeout: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
+    private var audioTask: Task<Void, Never>?
     private var seekTimeout: Task<Void, Never>?
     private var nativeSubtitleGroup: (item: AVPlayerItem, group: AVMediaSelectionGroup)?
+    private var nativeAudioGroup: (item: AVPlayerItem, group: AVMediaSelectionGroup)?
     private var externalTimeline: ExternalSubtitleTimeline?
     private var subtitleDelay = 0.0
     private var skipMode = MediaSkipMode.manual
@@ -229,6 +276,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     init(item: PlayerLaunchItem) {
         self.item = item
+        startingSubtitles = item.context?.startingSubtitles ?? PlayerSubtitlePreferences.load(for: item.context?.item.id)
         variant = item.initialVariant
         super.init()
         times.current = PlayerUXRules.absoluteTime(item.position, duration: 0)
@@ -237,6 +285,13 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     var audioTracks: [any MediaPlayerTrack] { active?.layer.player.tracks(mediaType: .audio) ?? [] }
+    var preferredAudio: PlayerAudioPreference? {
+        if let native = nativeAudio.first(where: { $0.id == selectedNativeAudio }) {
+            return PlayerAudioPreference(name: native.name, language: native.language)
+        }
+        return audioTracks.first { $0.trackID == audioTrackID || (audioTrackID == nil && $0.isEnabled) }
+            .map { PlayerAudioPreference(name: $0.name, language: $0.languageCode) } ?? item.context?.startingAudio
+    }
     var preferredSubtitles: PlayerSubtitlePreference? {
         if let externalSubtitle { return .external(externalSubtitle) }
         if let option = nativeSubtitles.first(where: { $0.id == selectedNativeSubtitle }) {
@@ -245,7 +300,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         if let info = subtitleModel.selectedSubtitleInfo {
             return .embedded(name: info.name, language: (info as? any MediaPlayerTrack)?.languageCode)
         }
-        return preserveSubtitles ? .off : item.context?.startingSubtitles
+        return preserveSubtitles ? .off : startingSubtitles
     }
     var continuityPreference: PlaybackVariantPreference? {
         if let updated = item.context?.liveAlternatives?.playerOptions.first(where: { $0.sameVariant(as: variant) }) {
@@ -292,6 +347,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         candidateReadyTask?.cancel()
         switchTimeout?.cancel()
         subtitleTask?.cancel()
+        audioTask?.cancel()
         seekTimeout?.cancel()
         detachPiP()
         subtitleModel.selectedSubtitleInfo = nil
@@ -299,6 +355,9 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         nativeSubtitleGroup = nil
         nativeSubtitles = []
         selectedNativeSubtitle = nil
+        nativeAudioGroup = nil
+        nativeAudio = []
+        selectedNativeAudio = nil
         externalTimeline = nil
         skipInterval = nil
         retire(closingCandidate, staged: true)
@@ -427,35 +486,41 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func selectAudio(_ track: any MediaPlayerTrack) {
-        guard let active, switchOrigin == nil else { return }
-        let position = times.current
+        guard let active, switchOrigin == nil, !isSeeking, audioTrackID != track.trackID else { return }
+        // FFmpeg already seeks when changing an audio track. Another seek
+        // would replace the engine's single pending completion handler.
         active.layer.player.select(track: track)
         audioTrackID = track.trackID
-        if canSeek { seek(to: position) }
+    }
+
+    func selectNativeAudio(_ track: PlayerNativeTrack) {
+        guard switchOrigin == nil, let nativeAudioGroup, nativeAudio.contains(where: { $0.option == track.option }) else { return }
+        nativeAudioGroup.item.select(track.option, in: nativeAudioGroup.group)
+        selectedNativeAudio = track.id
     }
 
     func selectSubtitle(_ info: (any SubtitleInfo)? = nil, external: ExternalSubtitle? = nil) {
         preserveSubtitles = true
         applyNativeSubtitle(nil)
         setExternalSubtitle(external)
-        subtitleModel.selectedSubtitleInfo = info
-        if let track = info as? any MediaPlayerTrack, let active {
-            let position = times.current
+        if let track = info as? any MediaPlayerTrack, let active, !isSeeking {
             active.layer.player.select(track: track)
-            if canSeek { seek(to: position) }
         }
+        subtitleModel.selectedSubtitleInfo = info
         updateCaption()
+        if let preference = preferredSubtitles { PlayerSubtitlePreferences.save(preference, for: item.context?.item.id) }
     }
 
-    func selectNativeSubtitle(_ option: PlayerNativeSubtitle) {
+    func selectNativeSubtitle(_ option: PlayerNativeTrack) {
         preserveSubtitles = true
         setExternalSubtitle(nil)
         subtitleModel.selectedSubtitleInfo = nil
         applyNativeSubtitle(option)
         updateCaption()
+        if let preference = preferredSubtitles { PlayerSubtitlePreferences.save(preference, for: item.context?.item.id) }
     }
 
-    private func applyNativeSubtitle(_ option: PlayerNativeSubtitle?) {
+    private func applyNativeSubtitle(_ option: PlayerNativeTrack?) {
         if let nativeSubtitleGroup {
             nativeSubtitleGroup.item.select(option?.option, in: nativeSubtitleGroup.group)
         }
@@ -589,7 +654,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     private func completeHandoff(to lane: Lane, at time: Double) {
         Self.playbackTrace.emitEvent("Switch committed", id: lane.signpostID, "position=\(time)")
-        let desiredAudio = audioTracks.first { $0.trackID == audioTrackID || (audioTrackID == nil && $0.isEnabled) }
+        let desiredAudio = preferredAudio
         let desiredSubtitles = preferredSubtitles
         preserveSubtitles = desiredSubtitles != nil
         wantsPlayback = switchOrigin?.wasPlaying ?? wantsPlayback
@@ -674,23 +739,51 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         return lane
     }
 
-    private func adoptReadyLane(_ lane: Lane, subtitles: PlayerSubtitlePreference?, audio: (any MediaPlayerTrack)?) {
+    private func adoptReadyLane(_ lane: Lane, subtitles: PlayerSubtitlePreference?, audio: PlayerAudioPreference?) {
         isReady = true
         canSeek = lane.layer.player.seekable
         lane.layer.player.contentMode = isFilling ? .scaleAspectFill : .scaleAspectFit
         lane.layer.player.playbackRate = Float(speed) / 100
         if let audio {
-            let matches = lane.layer.player.tracks(mediaType: .audio).filter { $0.name == audio.name && $0.language == audio.language }
+            let matches = lane.layer.player.tracks(mediaType: .audio).filter { $0.name == audio.name && $0.languageCode == audio.language }
             if matches.count == 1, let match = matches.first {
                 lane.layer.player.select(track: match)
             }
         }
         audioTrackID = lane.layer.player.tracks(mediaType: .audio).first { $0.isEnabled }?.trackID
+        setupNativeAudio(in: lane, preference: audio)
         setupSubtitles(in: lane, preference: subtitles)
         attachPiP(to: lane)
         if wantsPlayback { lane.layer.play() } else { lane.layer.pause() }
         isPlaying = wantsPlayback
         isBuffering = wantsPlayback && lane.layer.player.loadState != .playable
+    }
+
+    private func setupNativeAudio(in lane: Lane, preference: PlayerAudioPreference?) {
+        audioTask?.cancel()
+        nativeAudioGroup = nil
+        nativeAudio = []
+        selectedNativeAudio = nil
+        guard let item = (lane.layer.player as? KSAVPlayer)?.player.currentItem else { return }
+        audioTask = Task { @MainActor [weak self, weak lane] in
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .audible),
+                  let self, let lane, !Task.isCancelled, active === lane else { return }
+            nativeAudioGroup = (item, group)
+            nativeAudio = Self.nativeTracks(group)
+            let match = nativeAudio.filter { $0.name == preference?.name && $0.language == preference?.language }
+            if match.count == 1, let track = match.first {
+                selectNativeAudio(track)
+            } else {
+                let selected = item.currentMediaSelection.selectedMediaOption(in: group)
+                selectedNativeAudio = nativeAudio.first { $0.option == selected }?.id
+            }
+        }
+    }
+
+    private static func nativeTracks(_ group: AVMediaSelectionGroup) -> [PlayerNativeTrack] {
+        group.options.enumerated().map { index, option in
+            PlayerNativeTrack(id: index, name: option.displayName, language: option.extendedLanguageTag, option: option)
+        }
     }
 
     private func setupSubtitles(in lane: Lane, preference: PlayerSubtitlePreference?) {
@@ -701,7 +794,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         nativeSubtitles = []
         selectedNativeSubtitle = nil
         let external: ExternalSubtitle? = if case .external(let subtitle) = preference { subtitle } else { nil }
-        let replacements = lane.variant.subtitles.filter { $0.label == external?.label }
+        let replacements = lane.variant.subtitles.filter { $0.label == preference?.externalName }
         setExternalSubtitle(lane.variant.subtitles.first { $0 == external }
             ?? (replacements.count == 1 ? replacements.first : nil))
         subtitleTask = Task { @MainActor [weak self, weak lane] in
@@ -709,9 +802,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                 guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
                       let self, let lane, !Task.isCancelled, active === lane else { return }
                 nativeSubtitleGroup = (item, group)
-                nativeSubtitles = group.options.enumerated().map { index, option in
-                    PlayerNativeSubtitle(id: index, name: option.displayName, language: option.extendedLanguageTag, option: option)
-                }
+                nativeSubtitles = Self.nativeTracks(group)
                 if case .embedded(let name, let language) = preference, externalSubtitle == nil {
                     let match = nativeSubtitles.filter { $0.name == name && $0.language == language }
                     applyNativeSubtitle(match.count == 1 ? match.first : nil)
@@ -734,8 +825,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                         $0.name == name && ($0 as? any MediaPlayerTrack)?.languageCode == language
                     }
                     if matching.count == 1, let track = matching.first {
-                        subtitleModel.selectedSubtitleInfo = track
                         if let track = track as? any MediaPlayerTrack { lane.layer.player.select(track: track) }
+                        subtitleModel.selectedSubtitleInfo = track
                     }
                 } else if !preserveSubtitles && lane.layer.options.autoSelectEmbedSubtitle {
                     subtitleModel.selectedSubtitleInfo = source.infos.first { $0.isEnabled }
@@ -780,7 +871,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         awaitingResumeTick = resumeTarget
         let selection = preferredSubtitles
         preserveSubtitles = selection != nil
-        adoptReadyLane(lane, subtitles: selection, audio: nil)
+        adoptReadyLane(lane, subtitles: selection, audio: item.context?.startingAudio)
         restoreRemoteState()
     }
 

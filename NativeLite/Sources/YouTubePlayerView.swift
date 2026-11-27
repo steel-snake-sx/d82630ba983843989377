@@ -455,7 +455,7 @@ struct YouTubePlayerView: View {
     }
 
     private func speedCapsule(landscape: Bool) -> some View {
-        let height: CGFloat = landscape ? 44 : 28
+        let height: CGFloat = 44
         return VStack(spacing: 0) {
             speedStep("plus", label: "Ускорить на 0,25", amount: 25, height: height)
             Button {
@@ -703,7 +703,18 @@ struct YouTubePlayerView: View {
                         }
                     }
                 }
-                if !playback.audioTracks.isEmpty {
+                if !playback.nativeAudio.isEmpty {
+                    Section("Аудиодорожка") {
+                        ForEach(playback.nativeAudio) { track in
+                            Button {
+                                playback.selectNativeAudio(track)
+                                sheet = nil
+                            } label: {
+                                playerSelectionRow(track.name, selected: playback.selectedNativeAudio == track.id)
+                            }
+                        }
+                    }
+                } else if !playback.audioTracks.isEmpty {
                     Section("Аудиодорожка") {
                         ForEach(playback.audioTracks, id: \.trackID) { track in
                             Button {
@@ -860,6 +871,7 @@ struct YouTubePlayerView: View {
         episodeRequest = request
         transition.request = request
         transition.subtitles = playback.preferredSubtitles
+        transition.audio = playback.preferredAudio
         transition.fillsVideo = playback.isFilling
         request.onFailure = { message in
             switchingEpisode = false

@@ -716,7 +716,8 @@ struct DetailEpisodeBrowser: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                TextField("Номер или название серии", text: $query)
+                TextField("Номер или название серии", text: $query,
+                          prompt: Text("Номер или название серии").foregroundColor(UXColor.muted))
                     .foregroundStyle(UXColor.text)
                     .autocorrectionDisabled()
                     .frame(minHeight: 44)

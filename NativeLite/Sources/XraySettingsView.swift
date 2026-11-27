@@ -9,12 +9,18 @@ struct XrayNetworkSettingsView: View {
     var body: some View {
         UXSettingsPage("Сеть") {
             UXSettingsSection("DNS и маршрутизация") {
-                Picker("Режим DNS", selection: $network.settings.dnsMode) {
-                    ForEach(NetworkDNSMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Режим DNS").font(.subheadline.weight(.semibold))
+                    Picker("Выбрать режим DNS", selection: $network.settings.dnsMode) {
+                        ForEach(NetworkDNSMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("ux-network-dns-mode")
                 }
-                .pickerStyle(.menu)
                 .uxSettingInsets()
                 UXRule()
                 LabeledContent("Активный резолвер", value: network.activeDoHStatus).uxSettingInsets()

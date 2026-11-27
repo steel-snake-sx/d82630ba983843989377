@@ -429,11 +429,25 @@ private enum QualitySettingsBinding {
 }
 
 private func menuRow<Content: View>(_ title: String, subtitle: String? = nil, @ViewBuilder control: () -> Content) -> some View {
-    HStack {
-        UXRowLabel(title: title, subtitle: subtitle)
-        control().padding(.trailing, 13)
+    QualityMenuRow(title: title, subtitle: subtitle, control: control())
+}
+
+private struct QualityMenuRow<Control: View>: View {
+    let title: String
+    let subtitle: String?
+    let control: Control
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        let layout = textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout())
+        layout {
+            UXRowLabel(title: title, subtitle: subtitle)
+            control.padding(.horizontal, 13)
+        }
+        .accessibilityElement(children: .contain)
     }
-    .accessibilityElement(children: .contain)
 }
 
 private struct QualityHeightPicker: View {

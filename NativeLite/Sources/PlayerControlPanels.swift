@@ -335,7 +335,8 @@ struct PlayerEpisodesPanel: View {
         DetailSheet(title: "Эпизоды") {
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                TextField("Номер или название серии", text: $query)
+                TextField("Номер или название серии", text: $query,
+                          prompt: Text("Номер или название серии").foregroundColor(UXColor.muted))
                     .autocorrectionDisabled()
                     .submitLabel(.search)
                 if !query.isEmpty {

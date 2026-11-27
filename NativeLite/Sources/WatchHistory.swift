@@ -50,6 +50,7 @@ struct EpisodePlaybackTransition {
     var automaticAdvance = false
     var request: PlayerEpisodeRequest?
     var subtitles: PlayerSubtitlePreference?
+    var audio: PlayerAudioPreference?
     var fillsVideo = false
 
     init(preference: PlaybackVariantPreference?, source: String? = nil, voice: String? = nil,
@@ -87,6 +88,7 @@ struct WatchContext {
     var startingSpeed: Int? = nil
     var episodeRequest: PlayerEpisodeRequest? = nil
     var startingSubtitles: PlayerSubtitlePreference? = nil
+    var startingAudio: PlayerAudioPreference? = nil
     var fillsVideo = false
     var prefetchNext: ((PlaybackVariantPreference) async -> Void)? = nil
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }

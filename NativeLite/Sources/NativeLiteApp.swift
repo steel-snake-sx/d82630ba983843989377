@@ -1259,6 +1259,7 @@ private struct LibraryScreen: View {
             nextEpisodeWithVariant: nextPeer.map { peer in { playOfflineDownload(peer, transition: $0) } },
             startingSpeed: transition?.speed,
             startingSubtitles: transition?.subtitles,
+            startingAudio: transition?.audio,
             fillsVideo: transition?.fillsVideo ?? false
         )
         let record = UXOfflineHistory.record(for: download, in: history)

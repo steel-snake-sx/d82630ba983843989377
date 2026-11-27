@@ -31,6 +31,21 @@ final class PlayerUXTests: XCTestCase {
         XCTAssertFalse(player.isReady)
     }
 
+    @MainActor
+    func testSubtitlePreferenceSurvivesRelaunchWithoutSavingSignedURL() throws {
+        let suite = "subtitle-preference-tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        PlayerSubtitlePreferences.save(.external(.init(label: "Русский", url: "https://example.com/private?token=secret")),
+                                       for: "title-a", to: defaults)
+        PlayerSubtitlePreferences.save(.off, for: "title-b", to: defaults)
+        let reloaded = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertEqual(PlayerSubtitlePreferences.load(for: "title-a", from: reloaded), .externalLabel("Русский"))
+        XCTAssertEqual(PlayerSubtitlePreferences.load(for: "title-b", from: reloaded), .off)
+        XCTAssertFalse(reloaded.dictionaryRepresentation().values.compactMap { $0 as? Data }
+            .contains { String(decoding: $0, as: UTF8.self).contains("secret") })
+    }
+
     func testLandscapeViewportUsesFullWindowAndRotatesControlInsets() {
         let screen = CGSize(width: 414, height: 896)
         let safe = EdgeInsets(top: 44, leading: 0, bottom: 34, trailing: 0)
