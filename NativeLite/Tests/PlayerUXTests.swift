@@ -61,12 +61,17 @@ final class PlayerUXTests: XCTestCase {
         let geometry = PlayerZoom.Geometry(viewport: CGSize(width: 896, height: 414),
                                            video: CGSize(width: 1920, height: 1080), landscape: true)
         let center = CGPoint(x: 0.5, y: 0.5)
-        let outward = geometry.magnify(PlayerZoom(), by: 1.15, at: center)
-        XCTAssertEqual(geometry.settled(outward, by: 1.15, wasFit: true, wasFill: false), .fill)
+        let magnifications: [CGFloat] = [1.04, 1.15, 1.8]
+        for amount in magnifications {
+            let outward = geometry.magnify(PlayerZoom(), by: amount, at: center)
+            XCTAssertEqual(geometry.settled(outward, by: amount, wasFit: true, wasFill: false), .fill)
+        }
         XCTAssertEqual(geometry.fitted.width * geometry.fillScale, 896, accuracy: 0.01)
         XCTAssertEqual(geometry.fitted.height * geometry.fillScale, 504, accuracy: 0.01)
 
         let filled = PlayerZoom(scale: geometry.fillScale)
+        let detail = geometry.magnify(filled, by: 1.4, at: center)
+        XCTAssertEqual(geometry.settled(detail, by: 1.4, wasFit: false, wasFill: true), .detail(detail))
         let inward = geometry.magnify(filled, by: 0.90, at: center)
         XCTAssertEqual(geometry.settled(inward, by: 0.90, wasFit: false, wasFill: true), .fit)
     }

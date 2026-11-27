@@ -345,7 +345,9 @@ struct YouTubePlayerView: View {
     private func videoTransform(in geometry: PlayerZoom.Geometry, pinch: MagnifyGesture.Value?) -> PlayerZoom {
         let initial = geometry.clamped(videoZoom ?? PlayerZoom(scale: playback.isFilling ? geometry.fillScale : 1))
         guard let pinch else { return initial }
-        return geometry.magnify(initial, by: pinch.magnification, at: CGPoint(x: pinch.startAnchor.x, y: pinch.startAnchor.y))
+        let firstFill = videoZoom == nil && !playback.isFilling && geometry.fillScale > 1.02
+        let amount = firstFill ? min(pinch.magnification, geometry.fillScale) : pinch.magnification
+        return geometry.magnify(initial, by: amount, at: CGPoint(x: pinch.startAnchor.x, y: pinch.startAnchor.y))
     }
 
     private func finishPinch(_ pinch: MagnifyGesture.Value, in geometry: PlayerZoom.Geometry) {
