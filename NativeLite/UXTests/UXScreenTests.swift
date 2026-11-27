@@ -258,11 +258,19 @@ final class UXScreenTests: XCTestCase {
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 20))
         series.tap()
+        let episodes = app.buttons["ux-detail-episodes"]
+        XCTAssertTrue(episodes.waitForExistence(timeout: 12))
+        if !episodes.isHittable { app.swipeUp() }
+        episodes.tap()
+        let firstChoice = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Llama Drama")).firstMatch
+        XCTAssertTrue(firstChoice.waitForExistence(timeout: 5))
+        firstChoice.tap()
         let play = app.buttons["ux-detail-play"]
         wait(for: [expectation(for: NSPredicate { _, _ in play.isHittable && play.isEnabled }, evaluatedWith: nil)], timeout: 12)
         play.tap()
-        let first = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch
+        let first = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llama Drama")).firstMatch
         let second = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
+        let last = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 12))
         let previous = app.buttons["ux-player-side-previous"]
         let next = app.buttons["ux-player-side-next"]
@@ -274,9 +282,11 @@ final class UXScreenTests: XCTestCase {
         XCTAssertTrue(second.waitForExistence(timeout: 14))
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Следующая серия через")).firstMatch.exists)
         XCTAssertTrue(previous.isEnabled)
+        next.tap()
+        XCTAssertTrue(last.waitForExistence(timeout: 14))
+        XCTAssertFalse(next.isEnabled)
         previous.tap()
-        XCTAssertTrue(first.waitForExistence(timeout: 14))
-        XCTAssertFalse(previous.isEnabled)
+        XCTAssertTrue(second.waitForExistence(timeout: 14))
     }
 
     private func revealPlayerControls(in app: XCUIApplication) {
