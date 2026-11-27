@@ -43,10 +43,9 @@ actor CatalogArtworkLoader {
             pending.waiters.insert(waiter)
             flight = pending
         } else {
-            let cached = disk.cachedResponse(for: cacheKey)
-            let saved = cached?.userInfo?["storedAt"] as? Date
-            let bytes = saved.map { now.timeIntervalSince($0) < 7 * 86_400 } == true ? cached?.data : nil
-            flight = Flight(task: Task { await Self.load(url: url, cached: bytes, pixels: pixels) }, waiters: [waiter])
+            let disk = self.disk
+            flight = Flight(task: Task { await Self.load(url: url, disk: disk, cacheKey: cacheKey, pixels: pixels) },
+                            waiters: [waiter])
         }
         inFlight[requestKey] = flight
         let result = await withTaskCancellationHandler {
@@ -103,15 +102,17 @@ actor CatalogArtworkLoader {
         var cacheableData: Data? = nil
     }
 
-    private static func load(url: URL, cached: Data?, pixels: Int) async -> Loaded? {
+    private static func load(url: URL, disk: URLCache, cacheKey: URLRequest, pixels: Int) async -> Loaded? {
         guard await admissions.acquire() else { return nil }
-        let result = Task.isCancelled ? nil : await fetchArtwork(url: url, cached: cached, pixels: pixels)
+        let result = Task.isCancelled ? nil : await fetchArtwork(url: url, disk: disk, cacheKey: cacheKey, pixels: pixels)
         await admissions.release()
         return result
     }
 
-    private static func fetchArtwork(url: URL, cached: Data?, pixels: Int) async -> Loaded? {
-        if let cached, let image = thumbnail(from: cached, pixels: pixels) { return Loaded(image: image) }
+    private static func fetchArtwork(url: URL, disk: URLCache, cacheKey: URLRequest, pixels: Int) async -> Loaded? {
+        if let cached = disk.cachedResponse(for: cacheKey), let storedAt = cached.userInfo?["storedAt"] as? Date,
+           Date().timeIntervalSince(storedAt) < 7 * 86_400,
+           let image = thumbnail(from: cached.data, pixels: pixels) { return Loaded(image: image) }
         var request = URLRequest(url: url, timeoutInterval: 7)
         request.httpShouldHandleCookies = false
         request.setValue("image/webp,image/png,image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")

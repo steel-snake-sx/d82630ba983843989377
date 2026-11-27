@@ -44,6 +44,8 @@ struct MediaDetailScreen: View {
     @State private var metadata: StremioMetadata?
     @State private var tmdbCredits: (title: CatalogCredits.TMDBTitle, details: CatalogCredits.TMDBDetails)?
     @State private var shikimoriCredits: (title: CatalogCredits.ShikimoriTitle, characters: [CatalogCredit])?
+    @State private var pendingTMDBCredits: CatalogCredits.TMDBTitle?
+    @State private var pendingCharacters: CatalogCredits.ShikimoriTitle?
     @State private var loadedSummary: String?
     @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
@@ -253,10 +255,14 @@ struct MediaDetailScreen: View {
                         streams
                         if let cast = tmdbDetails?.cast, !cast.isEmpty {
                             CatalogCreditsSection(title: "В ролях", credits: cast)
+                        } else if let pendingTMDBCredits, pendingTMDBCredits == tmdbTitle {
+                            CatalogCreditsSection(title: "В ролях", credits: [], loading: true)
                         }
                         if let shikimoriCredits, shikimoriCredits.title == shikimoriTitle,
                            !shikimoriCredits.characters.isEmpty {
                             CatalogCreditsSection(title: "Персонажи", credits: shikimoriCredits.characters)
+                        } else if let pendingCharacters, pendingCharacters == shikimoriTitle {
+                            CatalogCreditsSection(title: "Персонажи", credits: [], loading: true)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -309,14 +315,18 @@ struct MediaDetailScreen: View {
             if sourcePresentation != prepared { sourcePresentation = prepared }
         }
         .task(id: tmdbTitle, priority: .utility) {
-            guard let title = tmdbTitle, tmdbCredits?.title != title,
-                  let details = try? await CatalogCredits(session: session).tmdbDetails(for: title, token: tmdbToken),
+            guard let title = tmdbTitle, tmdbCredits?.title != title else { return }
+            pendingTMDBCredits = title
+            defer { if pendingTMDBCredits == title { pendingTMDBCredits = nil } }
+            guard let details = try? await CatalogCredits(session: session).tmdbDetails(for: title, token: tmdbToken),
                   !Task.isCancelled else { return }
             tmdbCredits = (title, details)
         }
         .task(id: shikimoriTitle, priority: .utility) {
-            guard let title = shikimoriTitle, shikimoriCredits?.title != title,
-                  let characters = try? await CatalogCredits(session: session).shikimoriCharacters(for: title),
+            guard let title = shikimoriTitle, shikimoriCredits?.title != title else { return }
+            pendingCharacters = title
+            defer { if pendingCharacters == title { pendingCharacters = nil } }
+            guard let characters = try? await CatalogCredits(session: session).shikimoriCharacters(for: title),
                   !Task.isCancelled else { return }
             shikimoriCredits = (title, characters)
         }
@@ -1256,6 +1266,9 @@ struct MediaDetailScreen: View {
                 }
             }
         }
+        if let description = metadata?.description, !description.isEmpty {
+            loadedSummary = MetadataTextCleaner.clean(description)
+        }
         let stremioVideos = item.stremio?.type == "series" ? metadata?.videos ?? [] : []
         var episodes = stremioVideos.prefix(1500).map { video in
             Episode(id: .init(track: .stremio, value: video.id),
@@ -1478,9 +1491,6 @@ struct MediaDetailScreen: View {
                let match = preference.uniqueMatch(in: entries, identifiedBy: { $0.preference }),
                !pendingSources.contains(match.group) {
                 continuePlayback(for: request, resolved: results)
-            }
-            if let description = metadata?.description {
-                loadedSummary = MetadataTextCleaner.clean(description)
             }
         }
 
