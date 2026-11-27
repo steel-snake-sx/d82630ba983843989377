@@ -19,6 +19,36 @@ func speedText(_ value: Int) -> String {
 }
 
 @MainActor
+struct PlayerTimelineControls<OrientationButton: View>: View {
+    @ObservedObject var timeline: PlayerPlaybackSession.Timeline
+    let landscape: Bool
+    let canSeek: Bool
+    let scrubTime: Double?
+    let change: (Double) -> Void
+    let finish: (Double) -> Void
+    @ViewBuilder let orientation: OrientationButton
+
+    var body: some View {
+        let times = timeline.times
+        let position = scrubTime ?? times.current
+        VStack(spacing: 0) {
+            HStack {
+                Text("\(playerClock(position)) / \(playerClock(times.duration))")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .accessibilityIdentifier("ux-player-clock")
+                Spacer()
+                orientation
+            }
+            .padding(.leading, 5)
+            .frame(height: landscape ? 40 : 34)
+            PlayerScrubber(times: times, time: position, canSeek: canSeek, scrubbing: scrubTime != nil,
+                           hitHeight: landscape ? 44 : 34, change: change, finish: finish)
+                .padding(.horizontal, 5)
+        }
+    }
+}
+
+@MainActor
 struct PlayerScrubber: View {
     let times: PlayerPlaybackSession.Times
     let time: Double
@@ -162,145 +192,43 @@ struct PlayerSubtitlesRows: View {
 }
 
 @MainActor
-struct PlayerSpeedPanel: View {
-    @ObservedObject var playback: PlayerPlaybackSession
-    @Binding var preferred: PlayerSpeedMode
-    @State private var mode: PlayerSpeedMode
-
-    init(playback: PlayerPlaybackSession, preferred: Binding<PlayerSpeedMode>) {
-        self.playback = playback
-        _preferred = preferred
-        _mode = State(initialValue: preferred.wrappedValue)
-    }
-
-    var body: some View {
-        Section {
-            Picker("Режим регулировки", selection: $mode) {
-                Text("Быстрый").tag(PlayerSpeedMode.quick)
-                Text("Точный").tag(PlayerSpeedMode.fine)
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: mode) { _, value in preferred = value }
-        }
-        if mode == .quick {
-            Section("Скорость воспроизведения") {
-                ForEach(PlayerUXRules.quickSpeeds, id: \.self) { value in
-                    Button {
-                        playback.setSpeed(value)
-                    } label: {
-                        playerSelectionRow(speedText(value), selected: playback.speed == value)
-                    }
-                }
-            }
-        } else {
-            Section("Шаг 0,05×") {
-                HStack(spacing: 12) {
-                    PlayerFineSpeedStep(playback: playback, step: -5)
-                    Spacer()
-                    Text(speedText(playback.speed))
-                        .font(.title2.weight(.semibold).monospacedDigit())
-                        .accessibilityLabel("Текущая скорость: \(speedText(playback.speed))")
-                    Spacer()
-                    PlayerFineSpeedStep(playback: playback, step: 5)
-                }
-                .buttonStyle(.borderless)
-                PlayerFineSpeedSlider(playback: playback)
-            }
-        }
-    }
-}
-
-@MainActor
 struct PlayerSpeedCard: View {
     @ObservedObject var playback: PlayerPlaybackSession
-    @Binding var preferred: PlayerSpeedMode
-    let landscape: Bool
-    var done: () -> Void
-    @State private var mode = PlayerSpeedMode.fine
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack(alignment: landscape ? .center : .bottom) {
-            Color.black.opacity(0.54).ignoresSafeArea()
-                .onTapGesture(perform: done)
-                .accessibilityHidden(true)
-            ViewThatFits(in: .vertical) {
-                cardContent.fixedSize(horizontal: false, vertical: true)
-                ScrollView { cardContent }
+        VStack(spacing: 4) {
+            Button {
+                playback.setSpeed(100)
+            } label: {
+                Text(speedText(playback.speed))
+                    .font(.title2.weight(.semibold).monospacedDigit())
+                    .frame(minWidth: 68, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .padding(16)
-            .frame(maxWidth: 450)
-            .background(UXColor.surface, in: RoundedRectangle(cornerRadius: 20))
-            .padding(landscape ? 12 : 8)
+            .accessibilityLabel("Сбросить скорость: \(speedText(playback.speed))")
+            .accessibilityIdentifier("ux-speed-reset")
+            HStack(spacing: 10) {
+                PlayerFineSpeedStep(playback: playback, step: -5)
+                PlayerFineSpeedSlider(playback: playback)
+                PlayerFineSpeedStep(playback: playback, step: 5)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var cardContent: some View {
-        VStack(spacing: 11) {
-            HStack(spacing: 4) {
-                Text("Скорость воспроизведения")
-                    .font(.title3.weight(.bold)).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 4)
-                Button(action: done) {
-                    Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Закрыть")
-            }
-            Picker("Режим регулировки", selection: $mode) {
-                Text("Быстро · 0,25×").tag(PlayerSpeedMode.quick)
-                Text("Точно · 0,05×").tag(PlayerSpeedMode.fine)
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: mode) { _, value in preferred = value }
-            Text(speedText(playback.speed))
-                .font(.largeTitle.weight(.bold).monospacedDigit())
-                .accessibilityLabel("Текущая скорость: \(speedText(playback.speed))")
-            if mode == .fine {
-                HStack(alignment: .top, spacing: 8) {
-                    PlayerFineSpeedStep(playback: playback, step: -5)
-                    VStack(spacing: 0) {
-                        PlayerFineSpeedSlider(playback: playback)
-                        HStack {
-                            Text("0,5×")
-                            Spacer()
-                            Text("1×")
-                            Spacer()
-                            Text("2×")
-                        }
-                        .font(.caption2).foregroundStyle(UXColor.muted)
-                        .accessibilityHidden(true)
-                    }
-                    PlayerFineSpeedStep(playback: playback, step: 5)
-                }
-                .buttonStyle(.plain)
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 58), spacing: 5)], spacing: 5) {
-                    ForEach(PlayerUXRules.quickSpeeds, id: \.self) { value in
-                        Button {
-                            playback.setSpeed(value)
-                        } label: {
-                            Text(speedText(value)).font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
-                                .background(playback.speed == value ? UXColor.fill.opacity(0.35) : UXColor.background,
-                                            in: RoundedRectangle(cornerRadius: 8))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(playback.speed == value ? .isSelected : [])
-                    }
-                }
-            }
-            Text("Скорость применяется сразу. Таймкод сохраняется.")
-                .font(.caption).foregroundStyle(UXColor.muted).frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: done) {
-                Text("Готово").fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 35)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(UXColor.fill)
-        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(idealWidth: 280, maxWidth: 360)
+        .background(UXColor.surface)
         .foregroundStyle(UXColor.text)
+        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            Button { dismiss() } label: {
+                Image(systemName: "xmark").font(.caption.weight(.semibold))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Закрыть")
+            .accessibilityIdentifier("ux-speed-close")
+        }
     }
 }
 
@@ -449,140 +377,5 @@ struct PlayerEpisodesPanel: View {
     private func seasonLabel(_ key: String?) -> String {
         guard let key else { return "Без номера сезона" }
         return Int(key) != nil ? "Сезон \(key)" : key
-    }
-}
-
-struct PlayerSourcesPanel: View {
-    let variants: [PlaybackAlternative]
-    let current: PlaybackAlternative
-    let startWithCurrentSource: Bool
-    var select: (PlaybackAlternative) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            PlayerSourceRows(variants: variants, current: current, startWithCurrentSource: startWithCurrentSource, select: select)
-                .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Готово") { dismiss() } } }
-        }
-        .presentationDetents([.large])
-        .presentationCornerRadius(24)
-    }
-}
-
-struct PlayerSourceRows: View {
-    let variants: [PlaybackAlternative]
-    let current: PlaybackAlternative
-    let startWithCurrentSource: Bool
-    var select: (PlaybackAlternative) -> Void
-
-    private struct SourceGroup: Identifiable {
-        let name: String
-        let variants: [PlaybackAlternative]
-        var id: String { name }
-    }
-
-    private var groups: [SourceGroup] {
-        let groups = Dictionary(grouping: variants, by: \.sourceName)
-        var seen = Set<String>()
-        return variants.map(\.sourceName).filter { seen.insert($0).inserted }.map { SourceGroup(name: $0, variants: groups[$0] ?? []) }
-    }
-
-    var body: some View {
-        if startWithCurrentSource, let group = groups.first(where: { $0.name == current.sourceName }) {
-            PlayerSourceVariants(name: group.name, variants: group.variants, current: current, select: select)
-        } else {
-            List(groups) { group in
-                NavigationLink {
-                    PlayerSourceVariants(name: group.name, variants: group.variants, current: current, select: select)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        playerSelectionRow(group.name, selected: group.name == current.sourceName)
-                        let voices = Set(group.variants.map(\.voiceName)).count
-                        let qualities = Array(Set(group.variants.compactMap(\.quality))).sorted().joined(separator: " · ")
-                        Text([voices > 1 ? "Озвучек: \(voices)" : "", qualities].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .navigationTitle("Источники")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
-
-private struct PlayerSourceVariants: View {
-    let name: String
-    let variants: [PlaybackAlternative]
-    let current: PlaybackAlternative
-    var select: (PlaybackAlternative) -> Void
-    @State private var voice: String
-    @State private var selectedID: PlaybackAlternative.ID?
-
-    init(name: String, variants: [PlaybackAlternative], current: PlaybackAlternative, select: @escaping (PlaybackAlternative) -> Void) {
-        self.name = name
-        self.variants = variants
-        self.current = current
-        self.select = select
-        let voice = variants.first { $0.voiceName == current.voiceName }?.voiceName ?? variants.first?.voiceName ?? ""
-        let byVoice = variants.filter { $0.voiceName == voice }
-        _voice = State(initialValue: voice)
-        _selectedID = State(initialValue: byVoice.first { $0.sameVariant(as: current) }?.id
-                            ?? byVoice.first { $0.quality == current.quality }?.id ?? byVoice.first?.id)
-    }
-
-    var body: some View {
-        List {
-            Section("Озвучка и качество") {
-                ForEach(voices, id: \.self) { name in
-                    Button {
-                        let oldQuality = selected?.quality
-                        voice = name
-                        selectedID = qualities.first { $0.quality == oldQuality }?.id ?? qualities.first?.id
-                    } label: {
-                        playerSelectionRow(name, selected: voice == name)
-                    }
-                    if voice == name {
-                        ForEach(qualities) { option in
-                            Button {
-                                selectedID = option.id
-                            } label: {
-                                playerSelectionRow(qualityTitle(option), selected: selectedID == option.id)
-                                    .padding(.leading, 14)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .navigationTitle(name)
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
-            Button {
-                if let selected { select(selected) }
-            } label: {
-                Text("Переключить").fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 40)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(selected == nil || selected?.sameVariant(as: current) == true)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(.regularMaterial)
-        }
-    }
-
-    private var voices: [String] {
-        var seen = Set<String>()
-        return variants.map(\.voiceName).filter { seen.insert($0).inserted }
-    }
-
-    private var qualities: [PlaybackAlternative] { variants.filter { $0.voiceName == voice } }
-    private var selected: PlaybackAlternative? { qualities.first { $0.id == selectedID } }
-
-    private func qualityTitle(_ item: PlaybackAlternative) -> String {
-        let base = item.quality ?? "Качество не указано"
-        let matching = qualities.filter { $0.quality == item.quality }
-        guard matching.count > 1, let index = matching.firstIndex(of: item) else { return base }
-        return "\(base) · \(index + 1)"
     }
 }

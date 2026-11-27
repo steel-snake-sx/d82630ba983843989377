@@ -30,6 +30,7 @@ struct MediaDetailScreen: View {
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
     @State private var offlineDownloads: [OfflineEpisode] = []
     @State private var metadata: StremioMetadata?
+    @State private var loadedSummary: String?
     @State private var resolvedIMDbID: String?
     @State private var navigation = EpisodeNavigation()
     @State private var selection = EpisodeNavigation.Selection()
@@ -214,9 +215,9 @@ struct MediaDetailScreen: View {
                                              settings: qualitySettings, unfiltered: showUnfiltered)
         ScrollViewReader { scroll in
             ScrollView {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     header
-                    VStack(alignment: .leading, spacing: 28) {
+                    LazyVStack(alignment: .leading, spacing: 28) {
                         actions
                         episodeSelector
                         synopsis
@@ -226,6 +227,7 @@ struct MediaDetailScreen: View {
                     .padding(.bottom, 24)
                 }
             }
+            .defaultScrollAnchor(.top, for: .sizeChanges)
             .onChange(of: unavailableContinuation) { _, target in
                 if target != nil { scroll.scrollTo("episode-continuation-options", anchor: .top) }
             }
@@ -359,6 +361,27 @@ struct MediaDetailScreen: View {
                     .accessibilityIdentifier("ux-detail-episodes")
                 }
             }
+        } else if requiresEpisode && !detailsLoaded {
+            UXSkeleton(label: "Загрузка эпизодов") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        UXSectionTitle("Эпизоды")
+                        Spacer()
+                        UXSkeletonBlock(radius: 10).frame(width: 80, height: 44)
+                    }
+                    HStack(spacing: 7) {
+                        ForEach(0..<5, id: \.self) { _ in
+                            UXSkeletonBlock(radius: 10).frame(height: 44)
+                        }
+                    }
+                    HStack {
+                        UXSkeletonBlock().frame(width: 70, height: 12)
+                        Spacer()
+                        UXSkeletonBlock().frame(width: 94, height: 12)
+                    }
+                    .frame(minHeight: 44)
+                }
+            }
         }
     }
 
@@ -402,6 +425,7 @@ struct MediaDetailScreen: View {
         }
         .accessibilityLabel("Сезоны и списки эпизодов")
         .accessibilityValue(selectedSeason?.label ?? "")
+        .sensoryFeedback(.selection, trigger: selection.season)
     }
 
     private var episodesSheet: some View {
@@ -483,7 +507,7 @@ struct MediaDetailScreen: View {
         return DetailHero(title: item.title, identity: identity, rating: item.rating ?? metadata?.imdbRating?.value.flatMap(Double.init),
                           episodeCount: selectedSeason?.episodes.count ?? item.episodeCount,
                           genres: unique((item.genres ?? []).compactMap(PlaybackVariantPreference.nonempty)),
-                          poster: metadata?.poster ?? item.poster, backdrop: backdrop, personal: poster)
+                           poster: item.poster ?? metadata?.poster, backdrop: backdrop, personal: poster)
             .equatable()
     }
 
@@ -546,7 +570,7 @@ struct MediaDetailScreen: View {
                     .foregroundStyle(UXColor.text)
                     .accessibilityAddTraits(.isHeader)
                     .fixedSize(horizontal: false, vertical: true)
-                if !identity.isEmpty { Text(identity) }
+                if !identity.isEmpty { Text(identity).lineLimit(dynamicType.isAccessibilitySize ? nil : 1) }
                 HStack(spacing: 5) {
                     if let rating, rating.isFinite, (0.01...10).contains(rating) {
                         Label(rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
@@ -585,6 +609,14 @@ struct MediaDetailScreen: View {
                         .frame(minWidth: 44, minHeight: 44)
                 }
                 .font(.caption)
+            } else if isResolving || !detailsLoaded {
+                UXSkeleton(label: "Подбор варианта просмотра") {
+                    HStack(spacing: 8) {
+                        UXSkeletonBlock().frame(width: 116, height: 12)
+                        UXSkeletonBlock().frame(width: 48, height: 12)
+                    }
+                    .frame(height: 44, alignment: .leading)
+                }
             } else {
                 Color.clear.frame(height: 44).accessibilityHidden(true)
             }
@@ -637,7 +669,7 @@ struct MediaDetailScreen: View {
     }
 
     @ViewBuilder private var synopsis: some View {
-        let summary = MetadataTextCleaner.clean(metadata?.description ?? item.overview)
+        let summary = loadedSummary ?? MetadataTextCleaner.clean(item.overview)
         let trailer = (metadata?.trailerURL ?? item.trailer).flatMap(httpsURL)
         if !summary.isEmpty || trailer != nil {
             VStack(alignment: .leading, spacing: 7) {
@@ -672,6 +704,16 @@ struct MediaDetailScreen: View {
                 .buttonStyle(.plain)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(UXColor.accent)
+            }
+        } else if !detailsLoaded, item.stremio != nil {
+            UXSkeleton(label: "Загрузка описания") {
+                VStack(alignment: .leading, spacing: 7) {
+                    UXSectionTitle(item.kind == .series || requiresEpisode ? "О сериале" : "О фильме")
+                    Text("Описание произведения и его сюжета. Подробности о фильме или сериале появятся после загрузки карточки.")
+                        .font(.body).lineSpacing(3).lineLimit(3).redacted(reason: .placeholder)
+                    Text("Подробнее").font(.subheadline.weight(.medium)).redacted(reason: .placeholder)
+                        .frame(minHeight: 44)
+                }
             }
         }
     }
@@ -751,7 +793,7 @@ struct MediaDetailScreen: View {
                     .font(.footnote).foregroundStyle(UXColor.muted)
                     .id("episode-continuation-options")
             }
-            if allVariants.isEmpty && !isResolving {
+            if allVariants.isEmpty && !isResolving && detailsLoaded {
                 Text(requiresEpisode && selectedEpisode == nil
                      ? "Источники не предоставили список серий." : "Нет доступных вариантов просмотра.")
                      .font(.subheadline).foregroundStyle(UXColor.muted)
@@ -767,9 +809,26 @@ struct MediaDetailScreen: View {
                 Button("Применить фильтр качества") { showUnfiltered = false }
                     .font(.subheadline.weight(.medium)).frame(minHeight: 44)
             }
-            if isResolving && currentResolution?.pending.isEmpty != false {
-                ProgressView("Поиск вариантов просмотра…")
-                    .font(.caption).foregroundStyle(UXColor.muted)
+            if (isResolving || !detailsLoaded) && (sourcePresentation?.hasVisibleGroups != true
+                && sourcePresentation?.hasFilteredGroups != true && sourcePresentation?.waiting.isEmpty != false) {
+                UXSkeleton(label: "Поиск вариантов просмотра") {
+                    UXGroup {
+                        ForEach(0..<3, id: \.self) { index in
+                            if index > 0 { UXRule() }
+                            HStack(spacing: 11) {
+                                UXSkeletonBlock(radius: 10).frame(width: 34, height: 34)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    UXSkeletonBlock().frame(width: 108, height: 12)
+                                    UXSkeletonBlock().frame(width: 74, height: 9)
+                                }
+                                Spacer()
+                                UXSkeletonBlock().frame(width: 8, height: 12)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                            .frame(minHeight: 54)
+                        }
+                    }
+                }
             }
             ForEach(unique(detailWarnings + (currentResolution?.warnings ?? [])), id: \.self) { warning in
                 Text(warning).font(.footnote).foregroundStyle(UXColor.muted)
@@ -852,13 +911,15 @@ struct MediaDetailScreen: View {
         let initial = selected ?? bestVariant(in: filteredVariants.filter { $0.group == group }) ?? bestVariant(in: candidates)
         return DetailSourceSheet(title: group.label,
                                  subtitle: [item.title, selectedEpisode?.label].compactMap { $0 }.joined(separator: " · "),
-                                 candidates: candidates,
+                                 candidates: DetailVariant.uniqueDisplayedStreams([initial].compactMap { $0 } + candidates),
                                  initial: initial,
                                  best: { bestVariant(in: $0) },
                                  onPlay: { variant in
                                      choseManually = true
                                      closeSheet { playSelected(variant, for: selectedEpisode, among: allVariants) }
                                  },
+                                 playTitle: { $0.link.opensExternally == true ? "Открыть ссылку" : "Смотреть · \($0.qualityLabel)" },
+                                 playSymbol: { $0.link.opensExternally == true ? "arrow.up.right" : "play.fill" },
                                  onSelect: { variant in
                                      chosenVariant = variant
                                      choseManually = true
@@ -1019,8 +1080,17 @@ struct MediaDetailScreen: View {
         playSelected(match, for: episode, among: variants, speed: pending.transition.speed)
     }
 
+    private struct MetadataCacheKey: Hashable {
+        let endpoint: String
+        let type: String
+        let id: String
+    }
+
+    @MainActor private static var metadataCache: [MetadataCacheKey: (value: StremioMetadata, fetchedAt: Date)] = [:]
+
     @MainActor private func loadDetails() async {
         guard !detailsLoaded else { return }
+        loadedSummary = MetadataTextCleaner.clean(item.overview)
         if initialMovieVariants == nil {
             let initial = await Self.catalogVariants(for: item)
             guard !Task.isCancelled else { return }
@@ -1032,10 +1102,22 @@ struct MediaDetailScreen: View {
             let imdb = reference.itemID.range(of: #"^tt[0-9]+$"#, options: .regularExpression) != nil
             for endpoint in reference.allowedEndpoints(endpoints) + (imdb && reference.isGlobal ? fallbackMetadata : []) {
                 guard !Task.isCancelled else { return }
+                let key = MetadataCacheKey(endpoint: endpoint.identity, type: reference.type, id: reference.itemID)
+                if let entry = Self.metadataCache[key], Date().timeIntervalSince(entry.fetchedAt) < 600 {
+                    metadata = entry.value
+                    break
+                }
                 let source = StremioSource(session: session, endpoint: endpoint)
                 do {
                     guard try await source.manifest().provides("meta", item: reference) else { continue }
-                    metadata = try await source.metadata(reference)
+                    let fetched = try await source.metadata(reference)
+                    guard !Task.isCancelled else { return }
+                    if Self.metadataCache.count >= 48,
+                       let oldest = Self.metadataCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+                        Self.metadataCache.removeValue(forKey: oldest)
+                    }
+                    Self.metadataCache[key] = (fetched, Date())
+                    metadata = fetched
                     break
                 } catch {
                     warnings.append("\(endpoint.manifest.host ?? "Stremio"): карточка недоступна.")
@@ -1260,6 +1342,9 @@ struct MediaDetailScreen: View {
                let match = preference.uniqueMatch(in: entries, identifiedBy: { $0.preference }),
                !pendingSources.contains(match.group) {
                 continuePlayback(for: request, resolved: results)
+            }
+            if let description = metadata?.description {
+                loadedSummary = MetadataTextCleaner.clean(description)
             }
         }
 

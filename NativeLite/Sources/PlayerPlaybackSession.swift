@@ -10,7 +10,7 @@ struct PlayerVariantMetadata {
     let preference: PlaybackVariantPreference?
 }
 
-struct PlaybackAlternative: Identifiable, Hashable {
+struct PlaybackAlternative: StreamPickerVariant {
     let id: String
     let title: String
     let url: URL
@@ -22,27 +22,36 @@ struct PlaybackAlternative: Identifiable, Hashable {
     var headers: [String: String] = [:]
 
     var sourceName: String { source ?? title }
-    var voiceName: String { voice ?? "Без указания озвучки" }
+    var group: DetailSourceGroup {
+        let key: String
+        if case .addon(let digest)? = preference?.source { key = "addon:\(digest)" }
+        else { key = DisplayQualitySettings.sourceKey(sourceName) }
+        return DetailSourceGroup(key: key, label: sourceName)
+    }
+    var pickerSource: PlaybackVariantPreference.Source? { preference?.source }
+    var voiceKey: String { PlaybackVariantPreference.nonempty(voice)?.lowercased() ?? "" }
+    var voiceLabel: String { PlaybackVariantPreference.nonempty(voice) ?? "Не указана" }
+    var qualityKey: String { DisplayQualityFilter.renditionKey(quality ?? "") }
+    var qualityLabel: String { quality ?? "Не указано" }
+    var height: Int? { DisplayQualityFilter.height(from: quality) }
+    var renditionLabel: String { title }
+    var subtitleCount: Int { subtitles.count }
+    var isDirect: Bool { true }
 
     func sameVariant(as other: Self) -> Bool {
         url == other.url && sourceName == other.sourceName && voice == other.voice && quality == other.quality
     }
 }
 
-extension PlaybackAlternatives {
-    var playerOptions: [PlaybackAlternative] {
-        links.compactMap { link in
-            guard link.opensExternally != true,
-                  case .stream(let url)? = try? PlaybackLocation(link.url) else { return nil }
-            let known = metadata[link]
-            let source = known?.source ?? link.sourceName ?? link.title
-            return PlaybackAlternative(
-                id: "late-\(link.hashValue)", title: link.title, url: url, voice: link.voice,
-                quality: StreamQuality.declaredLabel(for: link), subtitles: link.nativeSubtitles,
-                source: source, preference: known?.preference,
-                headers: NetworkManager.playbackHeaders(for: url, hint: source)
-            )
-        }
+extension PlaybackAlternative {
+    init?(link: MediaLink, metadata: PlayerVariantMetadata?) {
+        guard link.opensExternally != true,
+              case .stream(let url)? = try? PlaybackLocation(link.url) else { return nil }
+        let source = metadata?.source ?? link.sourceName ?? link.title
+        self.init(id: "late-\(link.hashValue)", title: link.title, url: url, voice: link.voice,
+                  quality: StreamQuality.declaredLabel(for: link), subtitles: link.nativeSubtitles,
+                  source: source, preference: metadata?.preference,
+                  headers: NetworkManager.playbackHeaders(for: url, hint: source))
     }
 }
 
@@ -92,14 +101,22 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         case playback, resume, selection
     }
 
-    @Published private(set) var times = Times()
+    @MainActor final class Timeline: ObservableObject {
+        @Published fileprivate(set) var times = Times()
+    }
+
+    let timeline = Timeline()
+    private(set) var times: Times {
+        get { timeline.times }
+        set { if timeline.times != newValue { timeline.times = newValue } }
+    }
     @Published private(set) var variant: PlaybackAlternative
     @Published private(set) var videoView: UIView?
     @Published private(set) var isPlaying = false
     @Published private(set) var isBuffering = true
     @Published private(set) var isReady = false
     @Published private(set) var isSwitching = false
-    @Published private(set) var isFilling = true
+    @Published private(set) var isFilling = false
     @Published private(set) var canSeek = false
     @Published private(set) var canUsePiP = false
     @Published private(set) var isPiPActive = false
@@ -261,8 +278,10 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func setFill(_ fill: Bool) {
+        guard isFilling != fill else { return }
         isFilling = fill
         active?.layer.player.contentMode = fill ? .scaleAspectFill : .scaleAspectFit
+        candidate?.layer.player.contentMode = fill ? .scaleAspectFill : .scaleAspectFit
     }
 
     func seek(to proposedTime: Double) {

@@ -5,15 +5,11 @@ import os
 /// responses for that exact episode. It must not read the next episode's links.
 @MainActor
 final class PlaybackAlternatives: ObservableObject {
-    @Published private(set) var links: [MediaLink] = []
-    private(set) var metadata: [MediaLink: PlayerVariantMetadata] = [:]
+    @Published private(set) var playerOptions: [PlaybackAlternative] = []
 
     func update(_ links: [MediaLink], metadata: [MediaLink: PlayerVariantMetadata]) {
-        let changedMetadata = self.metadata.count != metadata.count || metadata.contains { link, entry in
-            self.metadata[link]?.source != entry.source || self.metadata[link]?.preference != entry.preference
-        }
-        self.metadata = metadata
-        if self.links != links || changedMetadata { self.links = links }
+        let options = links.compactMap { link in PlaybackAlternative(link: link, metadata: metadata[link]) }
+        if playerOptions != options { playerOptions = options }
     }
 }
 
@@ -374,26 +370,70 @@ struct DetailSourceRow: View {
     }
 }
 
-struct DetailSourceSheet: View {
+protocol StreamPickerVariant: Identifiable, Hashable {
+    var group: DetailSourceGroup { get }
+    var voiceKey: String { get }
+    var voiceLabel: String { get }
+    var qualityKey: String { get }
+    var qualityLabel: String { get }
+    var height: Int? { get }
+    var isDirect: Bool { get }
+    var pickerSource: PlaybackVariantPreference.Source? { get }
+    var renditionLabel: String { get }
+    var subtitleCount: Int { get }
+}
+
+extension DetailVariant: StreamPickerVariant {
+    var pickerSource: PlaybackVariantPreference.Source? { source.identity }
+    var renditionLabel: String { link.title }
+    var subtitleCount: Int { link.nativeSubtitles.count }
+}
+
+struct DetailSourceSheet<Variant: StreamPickerVariant>: View {
     let title: String
     let subtitle: String
-    let candidates: [DetailVariant]
-    let initial: DetailVariant?
-    let best: ([DetailVariant]) -> DetailVariant?
-    let onPlay: (DetailVariant) -> Void
-    let onSelect: (DetailVariant) -> Void
-    let onDownload: (DetailVariant) -> Void
-    @State private var choice: DetailVariant?
+    let candidates: [Variant]
+    let initial: Variant?
+    let best: ([Variant]) -> Variant?
+    var active: Variant? = nil
+    let onPlay: (Variant) -> Void
+    var playTitle: (Variant) -> String
+    var playSymbol: (Variant) -> String
+    var onSelect: ((Variant) -> Void)? = nil
+    var onDownload: ((Variant) -> Void)? = nil
+    @State private var choice: Variant?
 
-    private var all: [DetailVariant] {
-        DetailVariant.uniqueDisplayedStreams([initial].compactMap { $0 } + candidates)
-    }
-    private var selected: DetailVariant? { choice ?? initial ?? best(all) }
-    private var voices: [String] { all.map(\.voiceKey).uniqued() }
+    private var selected: Variant? { choice ?? initial ?? best(candidates) }
 
     var body: some View {
+        let sources = candidates.map(\.group).uniqued()
+        let source = selected?.group
+        let variants = sources.count == 1 ? candidates : candidates.filter { $0.group == source }
+        let voices = variants.map(\.voiceKey).uniqued()
+        let byVoice = Dictionary(grouping: variants, by: \.voiceKey)
         DetailSheet(title: title) {
-            Text(subtitle).font(.caption).foregroundStyle(UXColor.muted)
+            if !subtitle.isEmpty { Text(subtitle).font(.caption).foregroundStyle(UXColor.muted) }
+            if sources.count > 1 {
+                Menu {
+                    ForEach(sources) { group in
+                        Button {
+                            guard group != source else { return }
+                            let options = candidates.filter { $0.group == group }
+                            let sameVoice = options.filter { $0.voiceKey == selected?.voiceKey }
+                            choice = best(sameVoice.filter { $0.qualityKey == selected?.qualityKey })
+                                ?? best(sameVoice) ?? best(options)
+                        } label: {
+                            if group == source { Label(group.label, systemImage: "checkmark") }
+                            else { Text(group.label) }
+                        }
+                    }
+                } label: {
+                    UXRowLabel(title: source?.label ?? "Источник", icon: "point.3.connected.trianglepath.dotted", chevron: true)
+                        .background(UXColor.surface, in: .rect(cornerRadius: 12))
+                }
+                .accessibilityLabel("Источник")
+                .accessibilityValue(source?.label ?? "")
+            }
             HStack {
                 UXSectionTitle("Озвучка")
                 Spacer()
@@ -402,23 +442,27 @@ struct DetailSourceSheet: View {
             UXGroup {
                 ForEach(Array(voices.enumerated()), id: \.element) { index, key in
                     if index > 0 { UXRule() }
-                    let group = all.filter { $0.voiceKey == key }
-                    let current = selected?.voiceKey == key
-                    voiceRow(group, current: current)
+                    if let group = byVoice[key] {
+                        voiceRow(group, selected: selected)
+                    }
                 }
             }
-            Text("Можно выбрать качество вне фильтра просмотра.")
-                .font(.footnote).foregroundStyle(UXColor.muted)
+            if onSelect != nil {
+                Text("Можно выбрать качество вне фильтра просмотра.")
+                    .font(.footnote).foregroundStyle(UXColor.muted)
+            }
         } footer: {
             if let selected {
                 VStack(spacing: 4) {
-                    DetailPrimaryButton(title: selected.link.opensExternally == true ? "Открыть ссылку" : "Смотреть · \(selected.qualityLabel)",
-                                        symbol: selected.link.opensExternally == true ? "arrow.up.right" : "play.fill") {
+                    DetailPrimaryButton(title: playTitle(selected), symbol: playSymbol(selected)) {
                         onPlay(selected)
                     }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) { secondaryActions(selected) }
-                        VStack(spacing: 4) { secondaryActions(selected) }
+                    .disabled(selected == active)
+                    if onSelect != nil || onDownload != nil {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) { secondaryActions(selected) }
+                            VStack(spacing: 4) { secondaryActions(selected) }
+                        }
                     }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 8)
@@ -426,21 +470,26 @@ struct DetailSourceSheet: View {
             }
         }
         .onAppear { if choice == nil { choice = selected } }
+        .sensoryFeedback(.selection, trigger: choice)
     }
 
-    @ViewBuilder private func secondaryActions(_ selected: DetailVariant) -> some View {
-        Button("Выбрать без запуска") { onSelect(selected) }
-            .buttonStyle(.plain).frame(minHeight: 44)
-        if selected.isDirect {
+    @ViewBuilder private func secondaryActions(_ selected: Variant) -> some View {
+        if let onSelect {
+            Button("Выбрать без запуска") { onSelect(selected) }
+                .buttonStyle(.plain).frame(minHeight: 44)
+        }
+        if let onDownload, selected.isDirect {
             Button("Скачать", systemImage: "arrow.down.to.line") { onDownload(selected) }
                 .buttonStyle(.plain).frame(minHeight: 44)
         }
     }
 
-    private func voiceRow(_ group: [DetailVariant], current: Bool) -> some View {
-        let qualities = group.map(\.qualityKey).uniqued().sorted { a, b in
-            let aHeight = group.first { $0.qualityKey == a }?.height ?? 0
-            let bHeight = group.first { $0.qualityKey == b }?.height ?? 0
+    private func voiceRow(_ group: [Variant], selected: Variant?) -> some View {
+        let current = selected?.voiceKey == group.first?.voiceKey
+        let byQuality = Dictionary(grouping: group, by: \.qualityKey)
+        let qualities = byQuality.keys.sorted { a, b in
+            let aHeight = byQuality[a]?.first?.height ?? 0
+            let bHeight = byQuality[b]?.first?.height ?? 0
             return aHeight == bHeight ? a < b : aHeight > bHeight
         }
         return VStack(alignment: .leading, spacing: 0) {
@@ -452,7 +501,7 @@ struct DetailSourceSheet: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(group.first?.voiceLabel ?? "Не указана").font(.subheadline.weight(.semibold))
-                        Text(qualities.compactMap { key in group.first { $0.qualityKey == key }?.qualityLabel }.joined(separator: " · "))
+                        Text(qualities.compactMap { byQuality[$0]?.first?.qualityLabel }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(UXColor.muted)
                     }
                     Spacer()
@@ -470,48 +519,46 @@ struct DetailSourceSheet: View {
             if current {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 78), spacing: 6)], alignment: .leading, spacing: 6) {
                     ForEach(qualities, id: \.self) { quality in
-                        if let first = group.first(where: { $0.qualityKey == quality }) {
-                            let selected = self.selected?.qualityKey == quality
+                        if let options = byQuality[quality], let first = options.first {
+                            let isSelected = selected?.qualityKey == quality
                             Button {
-                                if !selected {
-                                    let options = group.filter { $0.qualityKey == quality }
-                                    choice = options.first(where: { $0.source == self.selected?.source }) ?? best(options)
+                                if !isSelected {
+                                    choice = options.first { $0.pickerSource == selected?.pickerSource } ?? best(options)
                                 }
                             } label: {
                                 Text(first.qualityLabel).font(.caption.weight(.semibold))
                                     .multilineTextAlignment(.center)
                                     .padding(.horizontal, 5).padding(.vertical, 5)
                                     .frame(maxWidth: .infinity, minHeight: 44)
-                                    .foregroundStyle(selected ? .white : UXColor.text)
-                                    .background(selected ? UXColor.fill : UXColor.background, in: .rect(cornerRadius: 8))
+                                    .foregroundStyle(isSelected ? .white : UXColor.text)
+                                    .background(isSelected ? UXColor.fill : UXColor.background, in: .rect(cornerRadius: 8))
                             }
                             .buttonStyle(.plain)
-                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
-                let renditions = group.filter { $0.qualityKey == selected?.qualityKey }
-                if renditions.count > 1, let selected {
+                if let selected, let renditions = byQuality[selected.qualityKey], renditions.count > 1 {
                     Menu {
                         ForEach(Array(renditions.enumerated()), id: \.element.id) { i, variant in
                             Button {
                                 choice = variant
                             } label: {
-                                Text("\(i + 1) · \(variant.link.title)")
+                                Text("\(i + 1) · \(variant.renditionLabel)")
                             }
                         }
                     } label: {
-                        Label(selected.link.title, systemImage: "chevron.down")
+                        Label(selected.renditionLabel, systemImage: "chevron.down")
                             .font(.caption.weight(.semibold)).frame(minHeight: 44)
                     }
                     .accessibilityLabel("Версия потока")
-                    .accessibilityValue(selected.link.title)
+                    .accessibilityValue(selected.renditionLabel)
                     .padding(.horizontal, 12)
                 }
-                if let selected, !selected.link.nativeSubtitles.isEmpty {
-                    Label("Субтитров: \(selected.link.nativeSubtitles.count)", systemImage: "captions.bubble")
+                if let selected, selected.subtitleCount > 0 {
+                    Label("Субтитров: \(selected.subtitleCount)", systemImage: "captions.bubble")
                         .font(.caption).foregroundStyle(UXColor.muted)
                         .padding(.horizontal, 12).padding(.bottom, 8)
                 }

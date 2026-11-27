@@ -36,7 +36,6 @@ struct YouTubePlayerView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AppStorage("auto_next_episode") private var autoNext = true
     @AppStorage("auto_next_duration") private var autoNextDuration = 10
-    @AppStorage("ux-speed-mode-v1") private var speedMode = PlayerSpeedMode.quick
 
     let item: PlayerLaunchItem
     let session: URLSession
@@ -50,6 +49,7 @@ struct YouTubePlayerView: View {
     @State private var controlsVisible = true
     @State private var screenLocked = false
     @State private var sheet: Panel?
+    @State private var queuedPanel: Panel?
     @State private var showFineSpeed = false
     @State private var scrubTime: Double?
     @State private var hideTask: Task<Void, Never>?
@@ -85,7 +85,10 @@ struct YouTubePlayerView: View {
     var body: some View {
         playerEvents
             .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
-            .sheet(item: $sheet) { panel in
+            .sheet(item: $sheet, onDismiss: {
+                sheet = queuedPanel
+                queuedPanel = nil
+            }) { panel in
                 panelView(panel).presentationCompactAdaptation(.none)
             }
             .alert("Не удалось открыть выбранный поток", isPresented: switchFailed) {
@@ -108,22 +111,13 @@ struct YouTubePlayerView: View {
                 let turns = rotation.quarterTurns
                 let layout = PlayerViewport.size(geometry.size, rotatedBy: turns)
                 let landscape = rotation.direction.isLandscape
-                let safe = landscape ? PlayerViewport.insets(safeArea.safeAreaInsets, rotatedBy: turns) : EdgeInsets()
-                ZStack {
-                    stage(size: layout, landscape: landscape, safe: safe)
-                        .accessibilityHidden(showFineSpeed)
-                    if showFineSpeed {
-                        PlayerSpeedCard(playback: playback, preferred: $speedMode, landscape: landscape) {
-                            setSpeedCard(false)
-                        }
-                        .padding(safe)
-                    }
-                }
+                let safe = PlayerViewport.insets(safeArea.safeAreaInsets, rotatedBy: turns)
+                videoStage(landscape: landscape, width: max(0, layout.width - safe.leading - safe.trailing), safe: safe)
                 .frame(width: layout.width, height: layout.height)
                 .rotationEffect(.degrees(Double(turns) * 90))
                 .frame(width: geometry.size.width, height: geometry.size.height)
             }
-            .ignoresSafeArea(.container, edges: rotation.direction.isLandscape ? .all : [])
+            .ignoresSafeArea(.container, edges: .all)
         }
         .background(Color.black.ignoresSafeArea())
         .background(PlayerSceneProbe { rotation.attach(to: $0) }.allowsHitTesting(false))
@@ -170,6 +164,10 @@ struct YouTubePlayerView: View {
                 if value == nil { scheduleHide(); startCountdown() }
                 else { hideTask?.cancel(); suspendCountdown() }
             }
+            .onChange(of: showFineSpeed) { _, visible in
+                if visible { hideTask?.cancel(); suspendCountdown() }
+                else { scheduleHide(); startCountdown() }
+            }
     }
 
     private func startPlayback() {
@@ -196,44 +194,13 @@ struct YouTubePlayerView: View {
         playback.close()
     }
 
-    private func stage(size: CGSize, landscape: Bool, safe: EdgeInsets) -> some View {
-        // Keep this one surface in the same structural position for native
-        // rotation and the system-lock fallback. The decoder does not reload.
-        let videoHeight = landscape ? size.height : min(size.height, max(220, size.width * 9 / 16))
-        return VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            videoStage(landscape: landscape, width: size.width, safe: safe)
-                .frame(width: size.width, height: videoHeight)
-            portraitCaption
-                .frame(height: landscape ? 0 : min(170, max(0, size.height - videoHeight)), alignment: .topLeading)
-                .clipped()
-                .opacity(landscape ? 0 : 1)
-                .accessibilityHidden(landscape)
-            Spacer(minLength: 0)
-        }
-        .frame(width: size.width, height: size.height)
-    }
-
-    private var portraitCaption: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(item.title).font(.title3.weight(.bold)).lineLimit(2)
-            if let line = [item.subtitle, playback.variant.voice].compactMap({ $0 }).first {
-                Text(line).font(.subheadline).foregroundStyle(.white.opacity(0.68)).lineLimit(1)
-            }
-        }
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 20)
-        .padding(.top, 22)
-    }
-
     private func videoStage(landscape: Bool, width: CGFloat, safe: EdgeInsets) -> some View {
         ZStack {
             PlayerVideoSurface(video: playback.videoView)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scaleEffect(screenLocked ? videoZoom : min(3, max(1, videoZoom * liveZoom)))
                 .accessibilityHidden(true)
-            gestureSurface(width: width)
+            gestureSurface()
             PlayerSubtitleOverlay(model: playback.subtitleModel, external: externalSubtitleText,
                                   padding: (controlsVisible && !screenLocked ? 92 : 18) + safe.bottom)
                 .padding(.leading, safe.leading)
@@ -271,7 +238,7 @@ struct YouTubePlayerView: View {
                 nextPrompt(nextCountdown)
             }
             if playback.isSwitching {
-                switchingPrompt
+                switchingPrompt.padding(safe)
             }
         }
         .foregroundStyle(.white)
@@ -279,14 +246,15 @@ struct YouTubePlayerView: View {
         .clipped()
     }
 
-    private func gestureSurface(width: CGFloat) -> some View {
-        Rectangle().fill(.clear).contentShape(Rectangle())
+    private func gestureSurface() -> some View {
+        GeometryReader { geometry in
+            Rectangle().fill(.clear).contentShape(Rectangle())
             .gesture(SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
                 switch tap {
                 case .first(let value):
-                    if !screenLocked { skip(value.location.x < width / 2 ? -10 : 10) }
+                    if !screenLocked { skip(value.location.x < geometry.size.width / 2 ? -10 : 10) }
                 case .second(let value):
-                    let step = value.location.x < width / 2 ? -10 : 10
+                    let step = value.location.x < geometry.size.width / 2 ? -10 : 10
                     if !screenLocked, let seekFeedback, (seekFeedback > 0) == (step > 0) { skip(step) }
                     else { toggleControls() }
                 }
@@ -310,6 +278,7 @@ struct YouTubePlayerView: View {
                 if scaled < 0.9 { playback.setFill(false) }
                 scheduleHide()
             })
+        }
             .accessibilityHidden(true)
     }
 
@@ -326,7 +295,6 @@ struct YouTubePlayerView: View {
             .allowsHitTesting(false)
 
             transport
-                .offset(y: landscape ? 0 : -1)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
             speedCapsule(landscape: landscape)
@@ -381,7 +349,7 @@ struct YouTubePlayerView: View {
             }
             VStack(spacing: 0) {
                 icon("gearshape", label: "Параметры плеера", size: 18) { sheet = .settings }
-                Button { setSpeedCard(true) } label: {
+                Button { showFineSpeed = true } label: {
                     Text(speedText(playback.speed))
                         .font(.caption.weight(.bold).monospacedDigit())
                         .frame(minWidth: 44, minHeight: 44)
@@ -389,6 +357,11 @@ struct YouTubePlayerView: View {
                 }
                 .accessibilityLabel("Точная скорость: \(speedText(playback.speed))")
                 .accessibilityIdentifier("ux-speed-open")
+                .popover(isPresented: $showFineSpeed, arrowEdge: .trailing) {
+                    PlayerSpeedCard(playback: playback)
+                        .presentationCompactAdaptation(landscape ? .popover : .sheet)
+                        .presentationSizing(.fitted)
+                }
             }
         }
     }
@@ -408,10 +381,11 @@ struct YouTubePlayerView: View {
                         ProgressView().tint(.white)
                     } else {
                         Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 25, weight: .semibold))
+                            .font(.system(size: 29, weight: .semibold))
                     }
                 }
-                .frame(width: 56, height: 48)
+                .frame(width: 64, height: 64)
+                .background(.black.opacity(0.60), in: Circle())
                 .contentShape(Rectangle())
             }
             .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
@@ -453,29 +427,21 @@ struct YouTubePlayerView: View {
 
     private func bottomBar(landscape: Bool) -> some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("\(playerClock(scrubTime ?? playback.times.current)) / \(playerClock(playback.times.duration))")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .accessibilityIdentifier("ux-player-clock")
-                    .accessibilityHidden(true)
-                Spacer()
+            PlayerTimelineControls(timeline: playback.timeline, landscape: landscape, canSeek: playback.canSeek && !playback.isSwitching,
+                                   scrubTime: scrubTime, change: { time in
+                scrubTime = time
+                suspendCountdown()
+                hideTask?.cancel()
+            }, finish: { time in
+                reachedEnd = false
+                scrubTime = nil
+                playback.seek(to: time)
+                scheduleHide()
+            }) {
                 icon(rotation.direction.isLandscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                      label: orientationLabel, size: 14) { toggleOrientation() }
                     .accessibilityIdentifier("ux-player-rotate")
             }
-            .padding(.leading, 5)
-            .frame(height: landscape ? 40 : 34)
-            PlayerScrubber(times: playback.times, time: scrubTime ?? playback.times.current,
-                           canSeek: playback.canSeek && !playback.isSwitching, scrubbing: scrubTime != nil,
-                           hitHeight: landscape ? 44 : 34,
-                           change: { time in scrubTime = time; suspendCountdown(); hideTask?.cancel() },
-                           finish: { time in
-                               reachedEnd = false
-                               scrubTime = nil
-                               playback.seek(to: time)
-                               scheduleHide()
-                           })
-            .padding(.horizontal, 5)
             HStack(spacing: 0) {
                 if canPickSource {
                     Button { sheet = .sources } label: {
@@ -586,7 +552,7 @@ struct YouTubePlayerView: View {
     private var orientationLabel: String { rotation.direction.isLandscape ? "Вернуть портретный режим" : "Развернуть видео" }
     private var variants: [PlaybackAlternative] {
         guard !item.isOffline else { return [playback.variant] }
-        let options = liveAlternatives.links.isEmpty ? item.alternatives : liveAlternatives.playerOptions
+        let options = liveAlternatives.playerOptions.isEmpty ? item.alternatives : liveAlternatives.playerOptions
         return [playback.variant] + options.filter { !$0.sameVariant(as: playback.variant) }
     }
     private var canPickSource: Bool { playback.isReady && !item.isOffline && variants.count > 1 }
@@ -607,26 +573,9 @@ struct YouTubePlayerView: View {
                 }
             }
         case .sources:
-            PlayerSourcesPanel(variants: variants, current: playback.variant, startWithCurrentSource: false) { choice in
-                sheet = nil
-                playback.beginSwitch(to: choice)
-            }
+            streamPicker("Источники", candidates: variants)
         case .quality:
-            panelNavigation("Качество") {
-                let choices = variants.filter { $0.sourceName == playback.variant.sourceName && $0.voice == playback.variant.voice }
-                Section {
-                    ForEach(choices) { option in
-                        Button {
-                            sheet = nil
-                            playback.beginSwitch(to: option)
-                        } label: {
-                            playerSelectionRow(option.quality ?? "Качество не указано", selected: option.sameVariant(as: playback.variant))
-                        }
-                    }
-                } footer: {
-                    Text("Позиция сохраняется при переключении.")
-                }
-            }
+            streamPicker("Озвучка и качество", candidates: variants.filter { $0.group == playback.variant.group })
         case .subtitles:
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
@@ -644,29 +593,8 @@ struct YouTubePlayerView: View {
                     }
                     Button("Блокировка управления", systemImage: "lock") { sheet = nil; screenLocked = true; scheduleHide() }
                     if canPickSource {
-                        NavigationLink {
-                            PlayerSourceRows(variants: variants, current: playback.variant, startWithCurrentSource: false) {
-                                sheet = nil
-                                playback.beginSwitch(to: $0)
-                            }
-                        } label: {
-                            Label("Источник", systemImage: "point.3.connected.trianglepath.dotted")
-                        }
-                        NavigationLink {
-                            PlayerSourceRows(variants: variants, current: playback.variant, startWithCurrentSource: true) {
-                                sheet = nil
-                                playback.beginSwitch(to: $0)
-                            }
-                        } label: {
-                            Label("Озвучка", systemImage: "waveform")
-                        }
-                    }
-                    NavigationLink {
-                        List { PlayerSpeedPanel(playback: playback, preferred: $speedMode) }
-                            .navigationTitle("Скорость")
-                            .navigationBarTitleDisplayMode(.inline)
-                    } label: {
-                        Label("Скорость", systemImage: "speedometer")
+                        Button("Источник", systemImage: "point.3.connected.trianglepath.dotted") { openPanelAfterSettings(.sources) }
+                        Button("Озвучка и качество", systemImage: "waveform") { openPanelAfterSettings(.quality) }
                     }
                     if hasNextEpisode {
                         Toggle("Автопереход к следующей серии", isOn: $autoNext)
@@ -694,6 +622,16 @@ struct YouTubePlayerView: View {
         }
     }
 
+    private func streamPicker(_ title: String, candidates: [PlaybackAlternative]) -> some View {
+        DetailSourceSheet(title: title, subtitle: "Сейчас: \(sourceLine)", candidates: candidates,
+                          initial: playback.variant, best: { $0.first }, active: playback.variant,
+                          onPlay: { choice in
+                              sheet = nil
+                              playback.beginSwitch(to: choice)
+                          },
+                          playTitle: { _ in "Переключить" }, playSymbol: { _ in "arrow.triangle.2.circlepath" })
+    }
+
     private func panelNavigation<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack {
             List { content() }
@@ -705,6 +643,7 @@ struct YouTubePlayerView: View {
         }
         .presentationDetents([.medium, .large])
         .presentationCornerRadius(24)
+        .tint(UXColor.accent)
     }
 
     private func toggleOrientation() {
@@ -776,10 +715,9 @@ struct YouTubePlayerView: View {
                                   voice: playback.variant.voice, quality: playback.variant.quality, speed: playback.speed)
     }
 
-    private func setSpeedCard(_ visible: Bool) {
-        showFineSpeed = visible
-        if visible { hideTask?.cancel(); suspendCountdown() }
-        else { scheduleHide(); startCountdown() }
+    private func openPanelAfterSettings(_ panel: Panel) {
+        queuedPanel = panel
+        sheet = nil
     }
 
     private func suspendCountdown() {

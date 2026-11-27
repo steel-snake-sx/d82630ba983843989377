@@ -166,11 +166,17 @@ struct LiteCatalogScreen<Detail: View>: View {
             ? saved.map { CatalogIdentity.enriched($0, from: items) }
             : items.filter(category.includes)
         if loading && visible.isEmpty && category != .favorites {
-            ProgressView("Загрузка каталога…")
-                .tint(UXColor.accent)
-                .foregroundStyle(UXColor.muted)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 32)
+            UXSkeleton(label: "Загрузка каталога") {
+                CatalogPosterGrid {
+                    ForEach(0..<6, id: \.self) { _ in
+                        VStack(alignment: .leading, spacing: 5) {
+                            UXSkeletonBlock(radius: 10).aspectRatio(2 / 3, contentMode: .fit)
+                            Text("Название фильма").font(.caption.weight(.semibold)).redacted(reason: .placeholder)
+                            Text("Фильм").font(.caption2).redacted(reason: .placeholder)
+                        }
+                    }
+                }
+            }
         } else if visible.isEmpty {
             UXLibraryEmpty(
                 category == .favorites ? "В избранном пока ничего нет"
@@ -385,11 +391,17 @@ struct LiteSearchScreen<Detail: View>: View {
         .padding(.bottom, 10)
 
         if busy && (!current || results.isEmpty) {
-            ProgressView("Ищем в каталоге…")
-                .tint(UXColor.accent)
-                .foregroundStyle(UXColor.muted)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 30)
+            UXSkeleton(label: "Ищем в каталоге") {
+                UXGroup {
+                    ForEach(0..<5, id: \.self) { index in
+                        if index > 0 { UXRule() }
+                        UXLibraryRow("Название фильма", subtitle: "Фильм") {
+                            UXSkeletonBlock(radius: 8).frame(width: 42, height: 63)
+                        }
+                        .redacted(reason: .placeholder)
+                    }
+                }
+            }
         } else if results.isEmpty {
             UXLibraryEmpty("Ничего не найдено", subtitle: "Попробуйте другое название.", symbol: "magnifyingglass")
         } else {
