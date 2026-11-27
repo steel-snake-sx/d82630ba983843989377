@@ -640,7 +640,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         }
         switchTimeout = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(35)) } catch { return }
-            guard let self, switchID == id else { return }
+            guard let self, !Task.isCancelled, isSwitching, switchID == id else { return }
             let phase = candidate.map { preparationPhase(in: $0) } ?? "route"
             DebugDiagnosticsStore.log("Плеер", "switch=timeout phase=\(phase)")
             failSwitch()
@@ -721,13 +721,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         active = lane
         videoView = lane.layer.player.view
         times = Times(current: position)
-        startupTimeout = Task { @MainActor [weak self, weak lane] in
-            do { try await Task.sleep(for: .seconds(20)) } catch { return }
-            guard let self, let lane, active === lane, !isReady else { return }
-            let phase = preparationPhase(in: lane)
-            DebugDiagnosticsStore.log("Плеер", "open=timeout phase=\(phase) engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
-            failPreparation(in: lane)
-        }
+        startupTimeout = preparationDeadline(in: lane, after: .seconds(25))
         lane.layer.prepareToPlay()
     }
 
@@ -904,6 +898,15 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             active?.layer.pause()
         }
         guard target > 0 else { completePreparation(in: lane, at: 0); return }
+        // A freshly started seek needs its own budget. Otherwise a valid
+        // response near the opening deadline can be discarded mid-handoff.
+        if staging {
+            switchTimeout?.cancel()
+            switchTimeout = preparationDeadline(in: lane, after: .seconds(10))
+        } else {
+            startupTimeout?.cancel()
+            startupTimeout = preparationDeadline(in: lane, after: .seconds(10))
+        }
         lane.layer.seek(time: target, autoPlay: false) { [weak self, weak lane] success in
             Task { @MainActor [weak self, weak lane] in
                 guard let self, let lane, staging ? candidate === lane : active === lane && !isReady else { return }
@@ -927,6 +930,18 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         if lane.positioning { return "seek" }
         if lane.seekableObservation != nil { return "seekable_range" }
         return lane.ready ? "read" : "metadata"
+    }
+
+    private func preparationDeadline(in lane: Lane, after budget: Duration) -> Task<Void, Never> {
+        Task { @MainActor [weak self, weak lane] in
+            do { try await Task.sleep(for: budget) } catch { return }
+            guard let self, let lane, !Task.isCancelled,
+                  candidate === lane || (active === lane && !isReady) else { return }
+            let operation = candidate === lane ? "switch" : "open"
+            let phase = preparationPhase(in: lane)
+            DebugDiagnosticsStore.log("Плеер", "\(operation)=timeout phase=\(phase) engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
+            failPreparation(in: lane)
+        }
     }
 
     private func completePreparation(in lane: Lane, at time: Double) {
@@ -955,6 +970,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                                        attempt: 1, position: 0, selection: lane.selection)
             candidate = replacement
             retire(lane, keepRoute: true, staged: true)
+            switchTimeout?.cancel()
+            switchTimeout = preparationDeadline(in: replacement, after: .seconds(25))
             resumeAfterAbandonedHandoff()
             restoreRemoteState()
             replacement.layer.prepareToPlay()
@@ -1181,6 +1198,10 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 active.ready = true
                 let milliseconds = Int((ProcessInfo.processInfo.systemUptime - active.openedAt) * 1_000)
                 DebugDiagnosticsStore.log("Плеер", "metadata_ms=\(milliseconds) engine=\(active.ffmpeg ? "FFmpeg" : "AVPlayer")")
+                if active.position > 0 {
+                    startupTimeout?.cancel()
+                    startupTimeout = preparationDeadline(in: active, after: .seconds(8))
+                }
                 advancePreparation(in: active)
             case .buffering, .bufferFinished:
                 guard isReady, !active.didEnd, layer.state == state else { return }
