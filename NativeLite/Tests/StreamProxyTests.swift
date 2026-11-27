@@ -45,4 +45,14 @@ final class StreamProxyTests: XCTestCase {
         XCTAssertTrue(later.hasPrefix("HTTP/1.1 200 OK"))
         XCTAssertFalse(later.contains("Content-Range:"))
     }
+
+    func testSuffixRangeUsesRealEndAndRejectsBytesFromBeginning() {
+        XCTAssertEqual(StreamProxyServer.explicitSuffix("bytes=-65536", size: 2_260_415_656),
+                       "bytes=2260350120-2260415655")
+        XCTAssertNil(StreamProxyServer.explicitSuffix("bytes=-65536", size: -1))
+        XCTAssertFalse(StreamProxyServer.satisfiesRange("bytes 0-65536/2260415656", requested: "bytes=-65536"))
+        XCTAssertTrue(StreamProxyServer.satisfiesRange("bytes 2260350120-2260415655/2260415656", requested: "bytes=-65536"))
+        XCTAssertTrue(StreamProxyServer.satisfiesRange("bytes 999-999/1000", requested: "bytes=999-1005"))
+        XCTAssertTrue(StreamProxyServer.satisfiesRange("bytes 999-1022/2000", requested: "bytes=999-"))
+    }
 }

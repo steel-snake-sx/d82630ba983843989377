@@ -130,17 +130,25 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
         }
     }
 
-    func files() async throws -> [File] {
+    func files(onPeers: (@MainActor (Int32) -> Void)? = nil) async throws -> [File] {
         let end = ContinuousClock.now.advanced(by: .seconds(25))
+        let started = ContinuousClock.now
         var reachedPeer = false
+        var reportedPeers: Int32 = -1
         while ContinuousClock.now < end {
             try Task.checkCancellation()
             let snapshot = try await discoverySnapshot()
             if let result = snapshot.files {
-                DebugDiagnosticsStore.log("Торренты", "metadata=ready playableFiles=\(result.count)")
+                let duration = started.duration(to: .now)
+                let milliseconds = duration.components.seconds * 1_000 + duration.components.attoseconds / 1_000_000_000_000_000
+                DebugDiagnosticsStore.log("Торренты", "metadata=ready metadata_ms=\(milliseconds) playableFiles=\(result.count)")
                 return result
             }
             reachedPeer = reachedPeer || snapshot.peers > 0
+            if snapshot.peers != reportedPeers {
+                reportedPeers = snapshot.peers
+                if let onPeers { await onPeers(max(0, snapshot.peers)) }
+            }
             try await Task.sleep(for: .milliseconds(300))
         }
         DebugDiagnosticsStore.log("Торренты", "metadata=timeout connectedPeer=\(reachedPeer)")

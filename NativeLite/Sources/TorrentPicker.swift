@@ -8,6 +8,7 @@ struct TorrentPicker: View {
     @State private var engine: TorrentResourceLoader?
     @State private var files: [TorrentResourceLoader.File] = []
     @State private var selecting: Int32?
+    @State private var connectedPeers: Int32 = 0
     @State private var problem: String?
     @State private var handedOff = false
     @State private var attempt = 0
@@ -24,8 +25,13 @@ struct TorrentPicker: View {
             } else if selecting != nil {
                 ProgressView("Подготавливаем видео…")
             } else if files.isEmpty {
-                let loading = url.isFileURL ? "Читаем файл раздачи…" : "Получаем список файлов раздачи…"
-                ProgressView(loading)
+                VStack(alignment: .leading, spacing: 8) {
+                    ProgressView(discoveryLabel)
+                    if connectedPeers > 0 {
+                        Text("Подключено пиров: \(connectedPeers)")
+                            .font(.footnote).foregroundStyle(UXColor.muted)
+                    }
+                }
             }
             if !files.isEmpty {
                 UXGroup {
@@ -50,6 +56,7 @@ struct TorrentPicker: View {
                     problem = nil
                     selecting = nil
                     files = []
+                    connectedPeers = 0
                     attempt += 1
                 }
                 .padding(.horizontal, 20)
@@ -65,7 +72,11 @@ struct TorrentPicker: View {
                 opened = loader
                 guard !Task.isCancelled, attempt == generation else { loader.close(); return }
                 engine = loader
-                let choices = try await loader.files()
+                let choices = try await loader.files { peers in
+                    if attempt == generation, engine === loader, connectedPeers != peers {
+                        connectedPeers = peers
+                    }
+                }
                 try Task.checkCancellation()
                 guard attempt == generation, engine === loader else { loader.close(); return }
                 // A Stremio fileIdx is a real file index, including files the
@@ -120,6 +131,11 @@ struct TorrentPicker: View {
                 dismiss()
             }
         }
+    }
+
+    private var discoveryLabel: String {
+        if url.isFileURL { return "Читаем файл раздачи…" }
+        return connectedPeers > 0 ? "Получаем список файлов…" : "Подключаемся к пирам…"
     }
 
     private func torrentMessage(_ error: Error) -> String {

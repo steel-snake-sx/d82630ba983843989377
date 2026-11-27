@@ -318,9 +318,28 @@ final class StreamProxyServer: @unchecked Sendable {
 
             do {
                 func fetch(_ session: URLSession) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
-                    let (bytes, response) = try await session.bytes(for: req)
+                    var upstream = req
+                    if let rangeHeader, rangeHeader.lowercased().hasPrefix("bytes=-") {
+                        var probe = req
+                        probe.httpMethod = "HEAD"
+                        probe.setValue(nil, forHTTPHeaderField: "Range")
+                        if let (body, response) = try? await session.bytes(for: probe) {
+                            body.task.cancel()
+                            if let http = response as? HTTPURLResponse, http.statusCode == 200,
+                               let explicit = Self.explicitSuffix(rangeHeader, size: http.expectedContentLength) {
+                                upstream.setValue(explicit, forHTTPHeaderField: "Range")
+                            }
+                        }
+                        try Task.checkCancellation()
+                    }
+                    let (bytes, response) = try await session.bytes(for: upstream)
                     if let http = response as? HTTPURLResponse, let final = http.url,
                        httpsURL(final.absoluteString) != nil {
+                        if http.statusCode == 206, let rangeHeader,
+                           !Self.satisfiesRange(http.value(forHTTPHeaderField: "Content-Range"), requested: rangeHeader) {
+                            bytes.task.cancel()
+                            throw URLError(.badServerResponse)
+                        }
                         if (200...299).contains(http.statusCode) || http.statusCode == 416 { return (bytes, http) }
                         bytes.task.cancel()
                         throw MediaLocationError.http(http.statusCode)
@@ -335,6 +354,26 @@ final class StreamProxyServer: @unchecked Sendable {
             }
         }
         throw lastError
+    }
+
+    static func explicitSuffix(_ request: String, size: Int64) -> String? {
+        guard request.lowercased().hasPrefix("bytes=-"), !request.contains(","),
+              let range = TorrentHTTPServer.parseByteRange(request, fileSize: size) else { return nil }
+        return "bytes=\(range.lower)-\(range.upper)"
+    }
+
+    static func satisfiesRange(_ response: String?, requested: String) -> Bool {
+        // Multipart replies have their Content-Range in each part.
+        if requested.contains(",") { return true }
+        guard let response, response.lowercased().hasPrefix("bytes "),
+              let slash = response.firstIndex(of: "/"),
+              let total = Int64(response[response.index(after: slash)...]),
+              let expected = TorrentHTTPServer.parseByteRange(requested, fileSize: total) else { return false }
+        let bounds = response[response.index(response.startIndex, offsetBy: "bytes ".count)..<slash]
+            .split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let lower = Int64(bounds[0]), let upper = Int64(bounds[1]),
+              lower == expected.lower, upper >= lower, upper <= expected.upper else { return false }
+        return !requested.lowercased().hasPrefix("bytes=-") || upper == expected.upper
     }
 
     private func rewritePlaylist(_ content: String, baseURL: URL) -> String {
