@@ -6,6 +6,19 @@ struct DownloadVariantSelection: Identifiable {
     let currentEpisode: EpisodeNavigation.Episode?
     let seasonEpisodes: [EpisodeNavigation.Episode]
     let seasonLabel: String?
+
+    func availableVariants(_ variants: [DetailVariant], settings: DisplayQualitySettings) -> [DetailVariant] {
+        let streams = DetailVariant.uniqueDisplayedStreams(([initial] + variants).filter(\.isDirect))
+        return DisplayQualityFilter.filterBySettings(streams, settings: settings, source: { $0.source.label },
+                                                     voice: \.voice, quality: \.quality, sourceIdentity: { $0.group.key })
+    }
+
+    func selectedVariant(in available: [DetailVariant], choice: DetailVariant? = nil) -> DetailVariant? {
+        if let choice, available.contains(choice) { return choice }
+        if available.contains(initial) { return initial }
+        let sameSource = available.filter { $0.group == initial.group }
+        return sameSource.first { $0.voiceKey == initial.voiceKey } ?? sameSource.first ?? available.first
+    }
 }
 
 /// The draft is local to this sheet. The confirmation freezes an exact stream
@@ -13,6 +26,7 @@ struct DownloadVariantSelection: Identifiable {
 struct BatchDownloadSheet: View {
     private typealias Episode = EpisodeNavigation.Episode
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
 
     private enum Mode: String, CaseIterable, Identifiable {
         case current = "Текущая серия"
@@ -56,22 +70,24 @@ struct BatchDownloadSheet: View {
     @State private var measuring = false
 
     private var episodes: [Episode] { selection.seasonEpisodes }
-    private var selected: DetailVariant { choice ?? selection.initial }
-    private var all: [DetailVariant] { DetailVariant.uniqueDisplayedStreams([selection.initial] + variants.filter(\.isDirect)) }
-    private var sources: [DetailSourceGroup] { unique(all.map(\.group)) }
-    private var sourceVariants: [DetailVariant] { all.filter { $0.group == selected.group } }
-    private var voiceVariants: [DetailVariant] { sourceVariants.filter { $0.voiceKey == selected.voiceKey } }
-    private var exactRenditions: [DetailVariant] { voiceVariants.filter { $0.qualityKey == selected.qualityKey } }
 
     var body: some View {
+        let settings = (try? JSONDecoder().decode(DisplayQualitySettings.self, from: qualityFilterData)) ?? .init()
+        let available = selection.availableVariants(variants, settings: settings)
+        let selected = selection.selectedVariant(in: available, choice: choice)
         DetailSheet(title: "Скачать", canClose: prepareTask == nil) {
             Text([item.title, selection.seasonLabel, selection.currentEpisode?.label].compactMap { $0 }.joined(separator: " · "))
                 .font(.subheadline).foregroundStyle(UXColor.muted)
             VStack(alignment: .leading, spacing: 8) {
                 UXSectionTitle("Параметры загрузки")
-                variantControls
-                Text("Параметры загрузки не меняют выбранный вариант просмотра.")
-                    .font(.footnote).foregroundStyle(UXColor.muted)
+                if let selected {
+                    variantControls(selected: selected, available: available)
+                    Text("Параметры загрузки не меняют выбранный вариант просмотра.")
+                        .font(.footnote).foregroundStyle(UXColor.muted)
+                } else {
+                    Text("Нет вариантов для загрузки по фильтру качества.")
+                        .font(.footnote).foregroundStyle(UXColor.muted)
+                }
             }
             .disabled(prepareTask != nil)
             if !episodes.isEmpty {
@@ -83,7 +99,7 @@ struct BatchDownloadSheet: View {
                 .disabled(prepareTask != nil)
             }
         } footer: {
-            footer
+            footer(selected: selected)
         }
         .interactiveDismissDisabled(prepareTask != nil)
         .sheet(item: $rangeEndpoint) { endpoint in
@@ -109,12 +125,16 @@ struct BatchDownloadSheet: View {
         .task(id: selected) { await estimateSize(for: selected) }
     }
 
-    private var variantControls: some View {
-        UXGroup {
+    private func variantControls(selected: DetailVariant, available: [DetailVariant]) -> some View {
+        let sources = unique(available.map(\.group))
+        let sourceVariants = available.filter { $0.group == selected.group }
+        let voiceVariants = sourceVariants.filter { $0.voiceKey == selected.voiceKey }
+        let exactRenditions = voiceVariants.filter { $0.qualityKey == selected.qualityKey }
+        return UXGroup {
             control("Источник", value: selected.group.label) {
                 ForEach(sources) { source in
                     menuChoice(source.label, selected: source == selected.group) {
-                        let options = all.filter { $0.group == source }
+                        let options = available.filter { $0.group == source }
                         guard source != selected.group else { return }
                         let matchingVoice = options.filter { $0.voiceKey == selected.voiceKey }
                         let eligible = matchingVoice.isEmpty ? options : matchingVoice
@@ -268,7 +288,7 @@ struct BatchDownloadSheet: View {
         return overflow ? "Размер неизвестен" : "≈ \(total.formatted(.byteCount(style: .file)))"
     }
 
-    private var footer: some View {
+    private func footer(selected: DetailVariant?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             if prepareTask != nil {
                 HStack {
@@ -281,30 +301,32 @@ struct BatchDownloadSheet: View {
                 HStack(alignment: .top) {
                     Text(isSingleMedia ? "1 файл" : "Серий: \(count)")
                     Spacer()
-                    Text(estimate).multilineTextAlignment(.trailing)
+                    Text(selected == nil ? "—" : estimate).multilineTextAlignment(.trailing)
                 }
                 .font(.subheadline.weight(.semibold))
-                if count > 1 && knownBytes != nil {
+                if selected != nil && count > 1 && knownBytes != nil {
                     Text("Оценка по размеру текущей серии. Фактический объём может отличаться.")
                         .font(.caption).foregroundStyle(UXColor.muted)
                 }
             }
             DetailPrimaryButton(title: "Добавить в очередь", symbol: "arrow.down.to.line") {
-                let frozen = selected
+                guard let frozen = selected else { return }
                 let frozenEpisodes = targets
                 progressText = "Подготовка загрузки…"
                 prepareTask = Task { await startBatch(frozen, episodes: frozenEpisodes) }
             }
             .accessibilityIdentifier("ux-batch-confirm")
-            .disabled(prepareTask != nil || count == 0)
+            .disabled(prepareTask != nil || selected == nil || count == 0)
         }
         .padding(.horizontal, 20).padding(.vertical, 9)
         .background(UXColor.background)
     }
 
-    @MainActor private func estimateSize(for variant: DetailVariant) async {
+    @MainActor private func estimateSize(for variant: DetailVariant?) async {
+        guard !Task.isCancelled else { return }
         knownBytes = nil
         measuring = false
+        guard let variant else { return }
         let raw = variant.link.hdRezkaDownload?.mp4.first ?? variant.link.url
         guard let url = httpsURL(raw), !raw.lowercased().contains(".m3u8"),
               DisplayQualityFilter.renditionKey(variant.quality ?? "") != "hls" else { return }
@@ -315,7 +337,7 @@ struct BatchDownloadSheet: View {
             ? RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: variant.group.label)
             : session
         let result = try? await routed.bytes(for: request)
-        guard !Task.isCancelled, variant == selected else { return }
+        guard !Task.isCancelled else { return }
         measuring = false
         guard let response = result?.1 as? HTTPURLResponse,
               (200...299).contains(response.statusCode),

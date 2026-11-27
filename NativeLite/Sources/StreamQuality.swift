@@ -1,6 +1,17 @@
 import Foundation
 
 enum StreamQuality {
+    private static let aliases = [
+        "8k": 4320, "4k": 2160, "uhd": 2160, "2k": 1440, "qhd": 1440,
+        "fhd": 1080, "fullhd": 1080, "full hd": 1080, "full-hd": 1080,
+        "hd": 720, "sd": 480
+    ]
+    private static let ultra = #"1080p?\s+ultra"#
+    private static let resolution = #"8k|4k|uhd|2k|qhd|fhd|full[ -]?hd|[1-9][0-9]{2,3}[pi]"#
+    private static let titleQuality = #"(?<![\p{L}\p{N}])("# + ultra + "|" + resolution + #")(?![\p{L}\p{N}])"#
+    private static let labelQuality = #"(?<![\p{L}\p{N}])("# + resolution
+        + #"|4320|2160|1440|1080|720|480|360|240)(?![\p{L}\p{N}])"#
+
     struct Resolution: Hashable, Identifiable {
         let width: Int
         let height: Int
@@ -32,14 +43,35 @@ enum StreamQuality {
     }
 
     static func declared(in title: String) -> String? {
-        let values = title.lowercased()
-        let pattern = #"(?<![a-z0-9])(8k|4k|uhd|2160p|4320p|1440p|1080p|1080i|720p|576p|540p|480p|360p)(?![a-z0-9])"#
-        guard let match = values.range(of: pattern, options: .regularExpression) else { return nil }
-        switch values[match] {
-        case "4k", "uhd": return "2160p"
-        case "8k": return "4320p"
-        default: return String(values[match])
+        let title = title.lowercased()
+        guard let match = title.range(of: titleQuality, options: .regularExpression) else { return nil }
+        let token = String(title[match])
+        if token.hasSuffix("ultra") { return "1080p Ultra" }
+        if let height = aliases[token] { return "\(height)p" }
+        return tokenHeight(token) == nil ? nil : token
+    }
+
+    /// Height of a quality label, excluding incidental numbers and codec names.
+    static func declaredHeight(of label: String?) -> Int? {
+        guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        if let height = tokenHeight(label) { return height }
+        guard let match = label.range(of: labelQuality, options: .regularExpression) else { return nil }
+        return tokenHeight(String(label[match]))
+    }
+
+    /// Plain progressive labels can share a rendition key. Interlaced labels and named encodes cannot.
+    static func plainHeight(of label: String) -> Int? {
+        if let height = aliases[label] { return height }
+        let digits = label.hasSuffix("p") ? label.dropLast() : label[...]
+        guard digits.allSatisfy(\.isNumber), let height = Int(digits), (144...4320).contains(height) else { return nil }
+        return height
+    }
+
+    private static func tokenHeight(_ token: String) -> Int? {
+        if token.hasSuffix("i"), token.first?.isNumber == true {
+            return plainHeight(of: String(token.dropLast()))
         }
+        return plainHeight(of: token)
     }
 
     static func hlsMaximum(from text: String) -> Int? {
