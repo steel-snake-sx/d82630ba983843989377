@@ -86,6 +86,17 @@ final class PlaybackDiscoveryTests: XCTestCase {
                        ["https://kodik.info/serial/125"])
     }
 
+    func testRejectsUpstreamMALIDMistakenlyAttachedToARemake() {
+        let item = LibraryItem(id: "mal:anime:136", title: "Hunter x Hunter", kind: .series, year: 1999)
+        let target = PlaybackDiscoveryTarget(item: item, local: .init(season: 1, number: 1), global: nil)
+        let remake = AniLibriaSource.SearchRelease(id: 10294, year: 2011,
+                                                   name: .init(main: "Hunter x Hunter", english: "Hunter x Hunter (2011)"),
+                                                   type: .init(value: "tv"), episodes_total: 148,
+                                                   is_blocked_by_geo: nil, is_blocked_by_copyrights: nil,
+                                                   mal: .init(id: 136, rating: nil))
+        XCTAssertEqual(AniLibriaSource.rejection(remake, for: target), .year)
+    }
+
     func testCanonicalIdentityProducesSameSourceSetAcrossCatalogEntryPoints() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SourceDiscoveryFixture.self]

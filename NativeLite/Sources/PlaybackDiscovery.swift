@@ -83,6 +83,7 @@ struct PlaybackDiscoveryTarget: Sendable {
     func rejection(names: [String], year: Int?, kind: MediaKind?, identified: Bool = false,
                    expectedEpisodeCount: Int? = nil, candidateEpisodeCount: Int? = nil) -> Rejection? {
         if let expected = item.kind, let kind, expected != kind { return .kind }
+        if let expected = item.year, let year, !Self.yearsAgree(expected, year) { return .year }
         if identified { return nil }
         let keys = Set(titles.map(CatalogTitleSearch.tokens))
         let exact = names.contains { keys.contains(CatalogTitleSearch.tokens($0)) }
@@ -96,7 +97,6 @@ struct PlaybackDiscoveryTarget: Sendable {
                 }
             }
         guard exact || sameNumberedRelease else { return .title }
-        if let expected = item.year, let year, !Self.yearsAgree(expected, year) { return .year }
         let yearMatches = item.year != nil && item.year == year
         let countMatches = expectedEpisodeCount.map { $0 > 0 && $0 == candidateEpisodeCount } ?? false
         guard yearMatches || countMatches ||
@@ -221,10 +221,20 @@ struct PlaybackDiscoveryPlan: Sendable {
         let cardTMDB = await tmdbID()
         let catalog = await details(cardTMDB, isSeries: isSeries)
         let origin = await originalWork
-        let work = (raw.shikimoriID ?? raw.malID).flatMap { origin[$0] }
+        var work = (raw.shikimoriID ?? raw.malID).flatMap { origin[$0] }
+        var updated = item
+        // Provider-supplied bridge IDs can be wrong. Keep an exact AniLibria
+        // release playable from its own card, but do not attach a different
+        // work's aliases, numbering or IMDb sources to it.
+        if let release = item.aniLibriaIDs?.first, item.aniLibriaIDs?.count == 1,
+           let titleYear = item.year, let workYear = work?.airedOn?.year,
+           !PlaybackDiscoveryTarget.yearsAgree(titleYear, workYear) {
+            metadataLog.reject(.year, candidate: work?.malId)
+            updated.id = "anilibria:\(release)"
+            work = nil
+        }
         if catalog != nil || work != nil { metadataLog.confirmedMetadata() }
         let season = catalog?.seasons?.first { $0.season_number == displayed?.season }
-        var updated = item
         if let work, work.mediaKind == item.kind {
             updated.year = work.airedOn?.year ?? item.year
             updated.episodeCount = work.episodeCount ?? item.episodeCount
