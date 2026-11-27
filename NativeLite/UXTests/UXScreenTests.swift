@@ -216,7 +216,7 @@ final class UXScreenTests: XCTestCase {
         // Pause before manipulating controls so the normal four-second hide
         // timer can't remove them while XCTest snapshots the accessibility tree.
         let pause = app.buttons["Пауза"]
-        if !pause.isHittable { revealPlayerControls(using: scrubber, in: app) }
+        if !pause.isHittable { revealPlayerControls(in: app) }
         XCTAssertTrue(pause.isHittable)
         pause.tap()
         let faster = app.buttons["ux-speed-rail-plus"]
@@ -227,19 +227,15 @@ final class UXScreenTests: XCTestCase {
         let second = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Gran Dillama")).firstMatch
         XCTAssertTrue(second.waitForExistence(timeout: 25))
         let rate = app.buttons["ux-speed-rail-value"]
-        if !rate.isHittable { revealPlayerControls(using: scrubber, in: app) }
+        if !rate.isHittable { revealPlayerControls(in: app) }
         XCTAssertTrue(rate.waitForExistence(timeout: 6))
         XCTAssertTrue(rate.label.contains("25"))
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch.exists)
         capture("25-player-auto-next")
     }
 
-    private func revealPlayerControls(using scrubber: XCUIElement, in app: XCUIApplication) {
-        // Portrait video sits just above the scrubber, rather than centered
-        // vertically in the whole app window.
-        let frame = scrubber.exists ? scrubber.frame : .zero
-        let y = frame.height > 0 ? (frame.midY - 110) / app.frame.height : 0.39
-        app.coordinate(withNormalizedOffset: .init(dx: 0.76, dy: y)).tap()
+    private func revealPlayerControls(in app: XCUIApplication) {
+        app.coordinate(withNormalizedOffset: .init(dx: 0.76, dy: 0.34)).tap()
     }
 
     func testManualLandscapeAndSpeed() {
@@ -261,10 +257,17 @@ final class UXScreenTests: XCTestCase {
             return seconds.reduce(0) { $0 * 60 + $1 } >= 2
         }, evaluatedWith: nil)
         wait(for: [playableFrame], timeout: 12)
-        if !rotate.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.48, dy: 0.45)).tap() }
+        let pause = app.buttons["Пауза"]
+        if !pause.isHittable { revealPlayerControls(in: app) }
+        pause.tap()
         capture("12-player-portrait")
+        app.buttons["ux-speed-open"].tap()
+        let speedReset = app.buttons["ux-speed-reset"]
+        XCTAssertTrue(speedReset.waitForExistence(timeout: 6))
+        XCTAssertTrue(speedReset.label.contains("1×"))
+        app.buttons["ux-speed-close"].tap()
         XCUIDevice.shared.orientation = .landscapeLeft
-        if !rotate.isHittable { app.coordinate(withNormalizedOffset: .init(dx: 0.48, dy: 0.45)).tap() }
+        if !rotate.isHittable { revealPlayerControls(in: app) }
         rotate.tap()
         let plus = app.buttons["ux-speed-rail-plus"]
         XCTAssertTrue(plus.waitForExistence(timeout: 6))
@@ -276,7 +279,7 @@ final class UXScreenTests: XCTestCase {
         XCTAssertTrue(fine.waitForExistence(timeout: 6))
         fine.tap()
         capture("14-player-fine-speed")
-        app.buttons["Готово"].tap()
+        app.buttons["ux-speed-close"].tap()
         let rail = app.buttons["ux-speed-rail-value"]
         XCTAssertTrue(rail.label.contains("30") || rail.label.contains(",3") || rail.label.contains(".3"))
         rail.tap()

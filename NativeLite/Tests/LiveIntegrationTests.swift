@@ -238,11 +238,11 @@ final class LiveIntegrationTests: XCTestCase {
         defer { session.invalidateAndCancel() }
         let tmdb = TMDBCatalog(session: session)
         let terms = ["Человек-паук", "Человек паук", "Spider-Man", "Spider Man", "Фрирен", "Чёрный клевер"]
-        let responses = try await withThrowingTaskGroup(of: (String, [LibraryItem]).self) { group in
+        let responses = try await withThrowingTaskGroup(of: (String, [NativeLite.LibraryItem]).self) { group in
             for term in terms {
                 group.addTask { (term, try await tmdb.load(query: term)) }
             }
-            var responses: [(String, [LibraryItem])] = []
+            var responses: [(String, [NativeLite.LibraryItem])] = []
             for try await values in group { responses.append(values) }
             return responses
         }

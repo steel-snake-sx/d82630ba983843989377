@@ -59,7 +59,7 @@ args=(-project NativeLite.xcodeproj -scheme NativeLiteUX -destination "platform=
 if [[ -n "${UX_PROFILE:-}" ]]; then
     xcodebuild build-for-testing "${args[@]}"
     trace="$out/$UX_PROFILE.trace"
-    xcrun xctrace record --template "$UX_PROFILE" --all-processes --time-limit 80s \
+    xcrun xctrace record --template "$UX_PROFILE" --all-processes --time-limit 240s \
         --output "$trace" >"$out/$UX_PROFILE.log" 2>&1 &
     profiler=$!
     xcodebuild test-without-building "${args[@]}" -resultBundlePath "$bundle" || status=$?
@@ -84,6 +84,19 @@ PY
         done <<< "$schemas"
         if [[ "$fetch_status" != 0 ]]; then echo "Could not export one or more trace tables ($fetch_status)"; fi
         ditto -c -k --keepParent "$trace" "$out/$UX_PROFILE.zip"
+        if [[ -e "$out/$UX_PROFILE-time-profile.xml.gz" ]]; then
+            python3 - "$out/$UX_PROFILE-time-profile.xml.gz" <<'PY' || status=1
+import gzip
+import re
+import sys
+
+with gzip.open(sys.argv[1], "rb") as trace:
+    if not any(re.search(rb'<process[^>]+fmt="NativeLite \(\d+\)"', row) for row in trace):
+        raise SystemExit("The trace does not contain any NativeLite process samples")
+PY
+        fi
+    else
+        status=1
     fi
     cat "$out/$UX_PROFILE.log"
 else
