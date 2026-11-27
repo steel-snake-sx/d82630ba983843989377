@@ -57,7 +57,7 @@ enum NetworkFailureKind: Equatable, Sendable {
         case .ok: return "OK"
         case .dnsBlocked: return "DNS-блокировка / 127.0.0.1"
         case .tlsTimeout: return "TLS таймаут (DPI/Cloudflare)"
-        case .connectionReset: return "Сброс соединения (TCP/TLS)"
+        case .connectionReset: return "Сбой соединения (TCP/TLS)"
         case .antiBotOrGeo: return "Антибот / гео-ограничение"
         case .timeout: return "Таймаут сети"
         case .httpError(let code): return "HTTP \(code)"
@@ -81,12 +81,10 @@ enum NetworkFailureKind: Equatable, Sendable {
             case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted,
                  NSURLErrorServerCertificateHasBadDate, NSURLErrorClientCertificateRejected:
                 return .tlsTimeout
-            case NSURLErrorNetworkConnectionLost:
+            case NSURLErrorNetworkConnectionLost, NSURLErrorCannotConnectToHost:
                 return .connectionReset
             case NSURLErrorTimedOut:
                 return .tlsTimeout
-            case NSURLErrorCannotConnectToHost:
-                return .dnsBlocked
             default:
                 break
             }
@@ -180,6 +178,14 @@ struct ManualRoutingSettings: Codable, Equatable, Sendable {
         serviceOverrides.values.filter { $0 != .auto }.count + customRules.filter { $0.route != .auto }.count
     }
 
+    var orderedDomainRules: [(domain: String, route: DomainRouteOverride)] {
+        let custom = customRules.filter { $0.route != .auto }.map { ($0.domain, $0.route) }
+        let services = ManualServiceRoute.builtIn.flatMap { service in
+            service.suffixes.map { ($0, serviceOverrides[service.id] ?? .auto) }
+        }.sorted { $0.0.count > $1.0.count }
+        return custom + services
+    }
+
     static func load(from defaults: UserDefaults = .standard) -> ManualRoutingSettings {
         guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode(ManualRoutingSettings.self, from: data) else {
@@ -201,6 +207,14 @@ struct NetworkSettings: Codable, Equatable, Sendable {
     var preferIPv4: Bool = true
     var sourcePreferredHosts: [String: String] = [:]
     var cachedDoHProvider: NetworkDNSMode? = nil
+
+    var activeDoHProvider: NetworkDNSMode? {
+        if dnsMode == .automatic {
+            if let cachedDoHProvider, cachedDoHProvider.dohEndpoint != nil { return cachedDoHProvider }
+            return .cloudflareDoH
+        }
+        return dnsMode.dohEndpoint == nil ? nil : dnsMode
+    }
 
     static func load(from defaults: UserDefaults = .standard) -> NetworkSettings {
         guard let data = defaults.data(forKey: storageKey),
@@ -238,19 +252,20 @@ final class RoutedNetworkCore: @unchecked Sendable {
         return URLSession(configuration: configuration)
     }()
 
-    private struct RoutingState {
+    private struct RoutingState: Sendable {
         var httpPort: UInt16?
-        var socksPort: UInt16?
         var routingMode: XrayRoutingMode = .smart
         var proxySession: URLSession?
         var hostsRequiringProxy: Set<String> = []
         var manualRouting = ManualRoutingSettings()
+        var manualRules = ManualRoutingSettings().orderedDomainRules
+        var revision: UInt64 = 0
     }
 
     private let stateLock = NSLock()
     private var state = RoutingState()
 
-    private static let alwaysDirectSuffixes = [
+    static let alwaysDirectSuffixes = [
         "kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc", "kodik.biz", "kodik.online",
         "solodcdn.com", "kodik-api.com", "anixsekai.com", "cdnvideohub.com"
     ]
@@ -264,12 +279,24 @@ final class RoutedNetworkCore: @unchecked Sendable {
         "filmixapp.cyou", "jac.red"
     ]
 
-    private init() {}
+    init() {}
 
-    func configureXrayRouting(httpPort: UInt16?, socksPort: UInt16?, routingMode: XrayRoutingMode) {
-        let oldSession: URLSession?
-        let newSession: URLSession?
-        if let httpPort, httpPort > 0 {
+    deinit {
+        state.proxySession?.invalidateAndCancel()
+    }
+
+    func configureXrayRouting(httpPort: UInt16?, routingMode: XrayRoutingMode) {
+        stateLock.lock()
+        guard state.httpPort != httpPort || state.routingMode != routingMode else {
+            stateLock.unlock()
+            return
+        }
+        var oldSession: URLSession?
+        if state.httpPort != httpPort {
+            oldSession = state.proxySession
+            state.proxySession = nil
+        }
+        if state.proxySession == nil, let httpPort, httpPort > 0 {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 12
             cfg.timeoutIntervalForResource = 30
@@ -282,20 +309,11 @@ final class RoutedNetworkCore: @unchecked Sendable {
                 "HTTPSPort": Int(httpPort),
                 "ProxyAutoConfigEnable": 0
             ]
-            newSession = URLSession(configuration: cfg)
-        } else {
-            newSession = nil
-        }
-
-        stateLock.lock()
-        oldSession = state.proxySession
-        if state.httpPort != httpPort {
-            state.hostsRequiringProxy.removeAll()
+            state.proxySession = URLSession(configuration: cfg)
         }
         state.httpPort = httpPort
-        state.socksPort = socksPort
         state.routingMode = routingMode
-        state.proxySession = newSession
+        forgetLearnedRoutes()
         stateLock.unlock()
 
         oldSession?.invalidateAndCancel()
@@ -304,95 +322,91 @@ final class RoutedNetworkCore: @unchecked Sendable {
 
     func updateManualRouting(_ manualRouting: ManualRoutingSettings) {
         stateLock.lock()
+        guard state.manualRouting != manualRouting else {
+            stateLock.unlock()
+            return
+        }
         state.manualRouting = manualRouting
-        state.hostsRequiringProxy.removeAll()
+        state.manualRules = manualRouting.orderedDomainRules
+        forgetLearnedRoutes()
         stateLock.unlock()
         Task { await OnlineSessionCache.shared.clearRouteFailures() }
     }
 
     func effectiveOverride(for url: URL) -> DomainRouteOverride {
-        let host = (url.host ?? "").lowercased()
-        guard !host.isEmpty else { return .auto }
-        if host == "localhost" || host == "127.0.0.1" || host == "::1"
-            || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("169.254.")
-            || host.hasSuffix(".local") {
-            return .direct
-        }
-        stateLock.lock()
-        let manual = state.manualRouting
-        stateLock.unlock()
-
-        for rule in manual.customRules where rule.route != .auto {
-            if host == rule.domain || host.hasSuffix("." + rule.domain) {
-                return rule.route
-            }
-        }
-        // Match the most specific service first (largest matching suffix length, e.g. image.tmdb.org before tmdb.org).
-        let matchedService = ManualServiceRoute.builtIn
-            .compactMap { service -> (id: String, matchLen: Int)? in
-                guard let longest = service.suffixes.filter({ host == $0 || host.hasSuffix("." + $0) }).map(\.count).max() else {
-                    return nil
-                }
-                return (service.id, longest)
-            }
-            .max(by: { $0.matchLen < $1.matchLen })
-        if let serviceID = matchedService?.id, let overrideRoute = manual.serviceOverrides[serviceID], overrideRoute != .auto {
-            return overrideRoute
-        }
-        return .auto
+        Self.effectiveOverride(host: Self.routingHost(for: url), rules: routingSnapshot().manualRules)
     }
 
-    func xrayDomainRoutingInputs() -> (directDomains: [String], proxyDomains: [String]) {
-        stateLock.lock()
-        let manual = state.manualRouting
-        stateLock.unlock()
+    private static func effectiveOverride(
+        host: String, rules: [(domain: String, route: DomainRouteOverride)]
+    ) -> DomainRouteOverride {
+        if isLocalHost(host) { return .direct }
+        return rules.first { matches(host, suffix: $0.domain) }?.route ?? .auto
+    }
 
-        var direct = Set<String>(XrayCoreService.defaultDirectDomains)
-        var proxy = Set<String>()
-
-        for service in ManualServiceRoute.builtIn {
-            guard let overrideRoute = manual.serviceOverrides[service.id], overrideRoute != .auto else { continue }
-            for suffix in service.suffixes {
-                let entry = "domain:\(suffix)"
-                if overrideRoute == .direct {
-                    direct.insert(entry)
-                    proxy.remove(entry)
-                } else {
-                    direct.remove(entry)
-                    proxy.insert(entry)
-                }
-            }
+    func xrayDomainRoutingRules() -> [(domain: String, route: DomainRouteOverride)] {
+        routingSnapshot().manualRules.map { rule in
+            guard rule.route == .auto else { return rule }
+            let direct = Self.alwaysDirectSuffixes.contains { Self.matches(rule.domain, suffix: $0) }
+            return (rule.domain, direct ? .direct : .proxy)
         }
-        for rule in manual.customRules where rule.route != .auto {
-            let entry = "domain:\(rule.domain)"
-            if rule.route == .direct {
-                direct.insert(entry)
-                proxy.remove(entry)
-            } else {
-                direct.remove(entry)
-                proxy.insert(entry)
-            }
-        }
-        return (direct.sorted(), proxy.sorted())
     }
 
     func resetLearnedProxyHosts() {
         stateLock.lock()
-        state.hostsRequiringProxy.removeAll()
+        forgetLearnedRoutes()
         stateLock.unlock()
     }
 
-    func currentProxySession() -> URLSession? {
+    /// Call only while holding `stateLock`.
+    private func forgetLearnedRoutes() {
+        state.hostsRequiringProxy.removeAll()
+        state.revision &+= 1
+    }
+
+    private func routingSnapshot() -> RoutingState {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return state.proxySession
+        return state
+    }
+
+    func currentProxySession() -> URLSession? {
+        routingSnapshot().proxySession
+    }
+
+    static func routingHost(for url: URL) -> String {
+        (url.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".[]"))
+    }
+
+    private static func matches(_ host: String, suffix: String) -> Bool {
+        host == suffix || host.hasSuffix("." + suffix)
+    }
+
+    static func isLocalHost(_ host: String) -> Bool {
+        if matches(host, suffix: "localhost") || matches(host, suffix: "local") { return true }
+        if let ipv4 = IPv4Address(host) {
+            let octets = Array(ipv4.rawValue)
+            return octets[0] == 0 || octets[0] == 10 || octets[0] == 127
+                || (octets[0] == 169 && octets[1] == 254)
+                || (octets[0] == 172 && (16...31).contains(octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+        }
+        if let ipv6 = IPv6Address(host) {
+            let octets = Array(ipv6.rawValue)
+            return ipv6 == .loopback || octets.allSatisfy { $0 == 0 } || octets[0] & 0xfe == 0xfc
+                || (octets[0] == 0xfe && octets[1] & 0xc0 == 0x80)
+                || (octets.prefix(10).allSatisfy { $0 == 0 } && octets[10] == 0xff && octets[11] == 0xff
+                    && isLocalHost(octets.suffix(4).map(String.init).joined(separator: ".")))
+        }
+        return false
     }
 
     static func classifyRoute(for url: URL, sourceHint: String? = nil) -> NetworkRouteDecision {
-        let host = (url.host ?? "").lowercased()
-        if host.isEmpty || host == "localhost" || host == "127.0.0.1" || host == "::1"
-            || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("169.254.")
-            || host.hasSuffix(".local") {
+        classifyRoute(host: routingHost(for: url), sourceHint: sourceHint)
+    }
+
+    private static func classifyRoute(host: String, sourceHint: String?) -> NetworkRouteDecision {
+        if host.isEmpty || isLocalHost(host) {
             return .alwaysDirect
         }
         if let hint = sourceHint?.lowercased(),
@@ -409,16 +423,18 @@ final class RoutedNetworkCore: @unchecked Sendable {
     }
 
     func routePlan(for url: URL, sourceHint: String? = nil) -> (primary: URLSession, fallback: URLSession?, primaryLabel: String) {
-        stateLock.lock()
-        let snapshot = state
-        stateLock.unlock()
+        routePlan(for: url, sourceHint: sourceHint, snapshot: routingSnapshot())
+    }
 
-        let manualOverride = effectiveOverride(for: url)
+    private func routePlan(
+        for url: URL, sourceHint: String?, snapshot: RoutingState
+    ) -> (primary: URLSession, fallback: URLSession?, primaryLabel: String) {
+        let host = Self.routingHost(for: url)
         guard let proxySession = snapshot.proxySession else {
             return (Self.directSession, nil, "Прямой")
         }
 
-        switch manualOverride {
+        switch Self.effectiveOverride(host: host, rules: snapshot.manualRules) {
         case .direct:
             return (Self.directSession, nil, "Прямой (ручн.)")
         case .proxy:
@@ -427,12 +443,11 @@ final class RoutedNetworkCore: @unchecked Sendable {
             break
         }
 
-        let decision = Self.classifyRoute(for: url, sourceHint: sourceHint)
+        let decision = Self.classifyRoute(host: host, sourceHint: sourceHint)
         if decision == .alwaysDirect {
             return (Self.directSession, nil, "Прямой")
         }
 
-        let host = (url.host ?? "").lowercased()
         let useProxyFirst: Bool = {
             if snapshot.hostsRequiringProxy.contains(host) { return true }
             switch snapshot.routingMode {
@@ -470,11 +485,11 @@ final class RoutedNetworkCore: @unchecked Sendable {
         }
     }
 
-    private func rememberHostNeedsProxy(_ url: URL) {
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return }
+    private func rememberHostNeedsProxy(_ url: URL, revision: UInt64) -> Bool {
         stateLock.lock()
-        state.hostsRequiringProxy.insert(host)
-        stateLock.unlock()
+        defer { stateLock.unlock() }
+        guard state.revision == revision else { return false }
+        return state.hostsRequiringProxy.insert(Self.routingHost(for: url)).inserted
     }
 
     func routedHTTPSData(
@@ -487,44 +502,24 @@ final class RoutedNetworkCore: @unchecked Sendable {
         guard let url = request.url, httpsURL(url.absoluteString) != nil else {
             throw MediaLocationError.invalidURL
         }
-        let plan = routePlan(for: url, sourceHint: sourceHint)
-        do {
-            return try await fetchBytes(
-                session: plan.primary,
+        return try await fetchRouted(for: url, sourceHint: sourceHint) { session in
+            try await Self.httpsData(
+                session: session,
                 request: request,
                 limit: limit,
                 delegate: delegate,
                 mapHTTPError: mapHTTPError
             )
-        } catch {
-            if plan.primary === Self.directSession {
-                NetworkManager.notifyConfirmedDirectDNSErrorIfNeeded(error, for: url)
-            }
-            guard !Task.isCancelled,
-                  let fallback = plan.fallback,
-                  Self.shouldFallbackOnError(error) else {
-                throw error
-            }
-            let data = try await fetchBytes(
-                session: fallback,
-                request: request,
-                limit: limit,
-                delegate: delegate,
-                mapHTTPError: mapHTTPError
-            )
-            rememberHostNeedsProxy(url)
-            DebugDiagnosticsStore.log("Сеть", "Авто-переключение через Xray для \(url.host ?? "")")
-            return data
         }
     }
 
     func routedResponse(for request: URLRequest, sourceHint: String? = nil,
                         requireHTTPSuccess: Bool = false, maximumBytes: Int? = nil) async throws -> (Data, URLResponse) {
         guard let url = request.url else { throw MediaLocationError.invalidURL }
-        let plan = routePlan(for: url, sourceHint: sourceHint)
-        func fetch(from session: URLSession) async throws -> (Data, URLResponse) {
+        return try await fetchRouted(for: url, sourceHint: sourceHint) { session in
             if let maximumBytes {
                 let (bytes, response) = try await session.bytes(for: request)
+                defer { bytes.task.cancel() }
                 guard let http = response as? HTTPURLResponse else { throw MediaLocationError.invalidURL }
                 if requireHTTPSuccess && !(200...299).contains(http.statusCode) { throw MediaLocationError.http(http.statusCode) }
                 guard http.expectedContentLength <= Int64(maximumBytes) else { throw MediaLocationError.invalidCatalog }
@@ -542,31 +537,51 @@ final class RoutedNetworkCore: @unchecked Sendable {
             }
             return result
         }
+    }
+
+    func fetchRouted<Value>(
+        for url: URL, sourceHint: String?, fetch: (URLSession) async throws -> Value
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let snapshot = routingSnapshot()
+        let plan = routePlan(for: url, sourceHint: sourceHint, snapshot: snapshot)
         do {
-            return try await fetch(from: plan.primary)
+            let value = try await fetch(plan.primary)
+            try Task.checkCancellation()
+            return value
         } catch {
+            try Task.checkCancellation()
+            guard snapshot.revision == routingSnapshot().revision else { throw error }
             if plan.primary === Self.directSession {
-                NetworkManager.notifyConfirmedDirectDNSErrorIfNeeded(error, for: url)
+                NetworkManager.notifyConfirmedDirectDNSErrorIfNeeded(error, for: url) {
+                    self.routingSnapshot().revision == snapshot.revision
+                }
             }
-            guard !Task.isCancelled,
-                  let fallback = plan.fallback,
+            guard let fallback = plan.fallback,
                   Self.shouldFallbackOnError(error) else {
                 throw error
             }
-            let result = try await fetch(from: fallback)
-            rememberHostNeedsProxy(url)
+            let result = try await fetch(fallback)
+            try Task.checkCancellation()
+            if rememberHostNeedsProxy(url, revision: snapshot.revision) {
+                DebugDiagnosticsStore.log("Сеть", "Авто-переключение через Xray для \(Self.routingHost(for: url))")
+            }
             return result
         }
     }
 
-    private func fetchBytes(
+    static func httpsData(
         session: URLSession,
         request: URLRequest,
         limit: Int,
-        delegate: URLSessionTaskDelegate?,
-        mapHTTPError: ((Int, Data) -> Error)?
+        delegate: URLSessionTaskDelegate? = nil,
+        mapHTTPError: ((Int, Data) -> Error)? = nil
     ) async throws -> Data {
+        guard let url = request.url, httpsURL(url.absoluteString) != nil else {
+            throw MediaLocationError.invalidURL
+        }
         let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse, let final = http.url,
               httpsURL(final.absoluteString) != nil else {
             throw MediaLocationError.invalidURL
@@ -599,25 +614,30 @@ final class NetworkManager: ObservableObject {
     nonisolated static var sourceSession: URLSession { RoutedNetworkCore.directSession }
     nonisolated static let autoDoHProbeHosts = ["api.themoviedb.org", "image.tmdb.org", "shikimori.io"]
     private static let dnsFailoverCooldownSeconds: TimeInterval = 30
-    private static let networkChangeProbeMinIntervalSeconds: TimeInterval = 5
 
     @Published var settings: NetworkSettings {
         didSet {
-            settings.save()
-            applyPrivacyContext()
-            if oldValue.dnsMode != settings.dnsMode,
-               settings.dnsMode == .automatic,
-               settings.cachedDoHProvider == nil {
-                Task { _ = await self.refreshAutoDoH(reason: "mode-auto", preferAlternativeTo: nil) }
+            guard oldValue != settings else { return }
+            settings.save(to: defaults)
+            let modeChanged = oldValue.dnsMode != settings.dnsMode
+            if modeChanged { cancelAutoDoH() }
+            if modeChanged || oldValue.activeDoHProvider != settings.activeDoHProvider {
+                routingCore.resetLearnedProxyHosts()
+                Task { await OnlineSessionCache.shared.clearRouteFailures() }
+                applyPrivacyContext()
+            }
+            if modeChanged, settings.dnsMode == .automatic, settings.cachedDoHProvider?.dohEndpoint == nil {
+                beginAutoDoH(reason: "mode-auto")
             }
         }
     }
 
     @Published var manualRouting: ManualRoutingSettings {
         didSet {
-            manualRouting.save()
-            RoutedNetworkCore.shared.updateManualRouting(manualRouting)
-            Task { await XrayCoreService.shared.applyManualRoutingUpdate() }
+            guard oldValue != manualRouting else { return }
+            manualRouting.save(to: defaults)
+            routingCore.updateManualRouting(manualRouting)
+            XrayCoreService.shared.applyManualRoutingUpdate()
         }
     }
 
@@ -625,23 +645,49 @@ final class NetworkManager: ObservableObject {
     @Published private(set) var isProbing = false
     @Published private(set) var activeDoHStatus: String = "Не проверено"
 
-    private let dohSession: URLSession = {
+    private nonisolated static let dohSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4
         cfg.timeoutIntervalForResource = 5
         return URLSession(configuration: cfg)
     }()
+    private let defaults: UserDefaults
+    private let routingCore: RoutedNetworkCore
+    private let configureResolver: (URL?) -> Void
+    private let selectDoHProvider: @Sendable ([String], Set<NetworkDNSMode>) async -> NetworkDNSMode?
     private var pathMonitor: NWPathMonitor?
-    private var lastSatisfiedNetworkSignature: String?
-    private var lastAutoProbeDate: Date?
-    private var inFlightAutoProbeTask: Task<NetworkDNSMode?, Never>?
+    private var lastNetworkSignature: String?
+    private var lastDNSFailoverDate: Date?
+    private var autoProbe: (id: UUID, failingHost: String?, task: Task<NetworkDNSMode?, Never>)?
     private var autoLifecycleStarted = false
 
-    private init() {
-        let loadedManual = ManualRoutingSettings.load()
-        self.settings = NetworkSettings.load()
+    private convenience init() {
+        self.init(defaults: .standard, routingCore: .shared, configureResolver: { url in
+            NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
+                false, fallbackResolver: url.map { .https($0, serverAddresses: []) }
+            )
+        }, selectDoHProvider: { hosts, excluded in
+            let best = await Self.selectHealthyDoHProvider(probeHosts: hosts, excluding: excluded) { request in
+                try await Self.dohSession.data(for: request)
+            }
+            return best?.provider
+        })
+    }
+
+    init(
+        defaults: UserDefaults,
+        routingCore: RoutedNetworkCore,
+        configureResolver: @escaping (URL?) -> Void,
+        selectDoHProvider: @escaping @Sendable ([String], Set<NetworkDNSMode>) async -> NetworkDNSMode?
+    ) {
+        self.defaults = defaults
+        self.routingCore = routingCore
+        self.configureResolver = configureResolver
+        self.selectDoHProvider = selectDoHProvider
+        let loadedManual = ManualRoutingSettings.load(from: defaults)
+        self.settings = NetworkSettings.load(from: defaults)
         self.manualRouting = loadedManual
-        RoutedNetworkCore.shared.updateManualRouting(loadedManual)
+        routingCore.updateManualRouting(loadedManual)
         applyPrivacyContext()
     }
 
@@ -653,7 +699,8 @@ final class NetworkManager: ObservableObject {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let statusLabel = path.status == .satisfied ? "up" : "down"
-            let interfaces = path.availableInterfaces.map { String(describing: $0.type) }.sorted().joined(separator: ",")
+            let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
+                .map(\.name).sorted().joined(separator: ",")
             let signature = "\(statusLabel):\(interfaces)"
             let isSatisfied = path.status == .satisfied
             Task { @MainActor [weak self] in
@@ -663,33 +710,22 @@ final class NetworkManager: ObservableObject {
         monitor.start(queue: DispatchQueue(label: "ilampa.network.pathmonitor", qos: .utility))
         pathMonitor = monitor
 
-        if settings.dnsMode == .automatic && settings.cachedDoHProvider == nil {
-            Task { _ = await self.refreshAutoDoH(reason: "first-launch", preferAlternativeTo: nil) }
+        if settings.dnsMode == .automatic, settings.cachedDoHProvider?.dohEndpoint == nil {
+            beginAutoDoH(reason: "first-launch")
         }
     }
 
     func applyPrivacyContext() {
         let mode = settings.dnsMode
-        let selectedEndpoint: String? = {
-            switch mode {
-            case .system: return nil
-            case .automatic: return (settings.cachedDoHProvider ?? .cloudflareDoH).dohEndpoint
-            case .cloudflareDoH, .googleDoH, .adGuardDoH: return mode.dohEndpoint
-            }
-        }()
-
-        if let urlStr = selectedEndpoint, let url = URL(string: urlStr) {
-            NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
-                false,
-                fallbackResolver: .https(url, serverAddresses: [])
-            )
-            if mode == .automatic && settings.cachedDoHProvider == nil && inFlightAutoProbeTask != nil {
+        if let endpoint = settings.activeDoHProvider?.dohEndpoint, let url = URL(string: endpoint) {
+            configureResolver(url)
+            if mode == .automatic && autoProbe != nil {
                 activeDoHStatus = "Авто (проверка…)"
             } else {
                 activeDoHStatus = mode == .automatic ? "Авто (\(url.host ?? "DoH"))" : (url.host ?? "DoH")
             }
         } else {
-            NWParameters.PrivacyContext.default.requireEncryptedNameResolution(false, fallbackResolver: nil)
+            configureResolver(nil)
             activeDoHStatus = "Системный DNS"
         }
     }
@@ -706,15 +742,16 @@ final class NetworkManager: ObservableObject {
     }
 
     func resetRouteMemory() {
-        settings.sourcePreferredHosts.removeAll()
-        settings.cachedDoHProvider = nil
-        lastAutoProbeDate = nil
-        RoutedNetworkCore.shared.resetLearnedProxyHosts()
+        cancelAutoDoH()
+        var reset = settings
+        reset.sourcePreferredHosts.removeAll()
+        reset.cachedDoHProvider = nil
+        settings = reset
+        applyPrivacyContext()
+        routingCore.resetLearnedProxyHosts()
         Task { await OnlineSessionCache.shared.clearRouteFailures() }
         DebugDiagnosticsStore.log("Сеть", "Кэш рабочих маршрутов и DoH сброшен.")
-        if settings.dnsMode == .automatic {
-            Task { _ = await self.refreshAutoDoH(reason: "reset", preferAlternativeTo: nil) }
-        }
+        beginAutoDoH(reason: "reset")
     }
 
     /// Parses DoH JSON A records, rejecting poisoned loopback (`127.x.x.x`), unspecified (`0.0.0.0`),
@@ -723,26 +760,16 @@ final class NetworkManager: ObservableObject {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return []
         }
-        if let status = json["Status"] as? Int, status != 0 {
-            return []
-        }
-        guard let answers = json["Answer"] as? [[String: Any]] else {
+        guard (json["Status"] as? Int) == 0, (json["TC"] as? Bool) != true,
+              let answers = json["Answer"] as? [[String: Any]] else {
             return []
         }
         return answers.compactMap { ans -> String? in
             guard (ans["type"] as? Int) == 1,
                   let rawIP = ans["data"] as? String else { return nil }
             let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
-            let parts = ip.split(separator: ".", omittingEmptySubsequences: false)
-            guard parts.count == 4 else { return nil }
-            let octets = parts.compactMap { UInt8($0) }
-            guard octets.count == 4 else { return nil }
-            if octets[0] == 127 { return nil }
-            if octets == [0, 0, 0, 0] { return nil }
-            if octets[0] == 169 && octets[1] == 254 { return nil }
-            if octets[0] == 10 || octets[0] == 0 { return nil }
-            if octets[0] == 192 && octets[1] == 168 { return nil }
-            if octets[0] == 172 && (16...31).contains(octets[1]) { return nil }
+            guard let address = IPv4Address(ip), address.rawValue.first.map({ $0 < 224 }) == true,
+                  !RoutedNetworkCore.isLocalHost(ip) else { return nil }
             return ip
         }
     }
@@ -750,29 +777,27 @@ final class NetworkManager: ObservableObject {
     /// Returns `true` only for confirmed direct DNS lookup/sinkhole transport errors,
     /// ignoring HTTP errors (e.g. 403/500), TLS handshakes, timeouts, and local loopback targets.
     nonisolated static func isConfirmedDNSTransportError(_ error: Error, for url: URL?) -> Bool {
-        if let host = url?.host?.lowercased(), !host.isEmpty {
-            if host == "localhost" || host == "127.0.0.1" || host == "::1"
-                || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("169.254.")
-                || host.hasSuffix(".local") {
-                return false
-            }
-        }
-        if error is MediaLocationError { return false }
-        let ns = error as NSError
-        guard ns.domain == NSURLErrorDomain else { return false }
-        switch ns.code {
-        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed, NSURLErrorCannotConnectToHost:
-            return true
-        default:
-            return false
-        }
+        confirmedDNSErrorHost(error, for: url) != nil
     }
 
-    nonisolated static func notifyConfirmedDirectDNSErrorIfNeeded(_ error: Error, for url: URL?) {
-        guard isConfirmedDNSTransportError(error, for: url),
-              let host = url?.host?.lowercased(), !host.isEmpty else { return }
+    private nonisolated static func confirmedDNSErrorHost(_ error: Error, for url: URL?) -> String? {
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain,
+              ns.code == NSURLErrorCannotFindHost || ns.code == NSURLErrorDNSLookupFailed,
+              let failedURL = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? url else { return nil }
+        let host = RoutedNetworkCore.routingHost(for: failedURL)
+        guard host.contains("."), !RoutedNetworkCore.isLocalHost(host),
+              IPv4Address(host) == nil, IPv6Address(host) == nil else { return nil }
+        return host
+    }
+
+    nonisolated static func notifyConfirmedDirectDNSErrorIfNeeded(
+        _ error: Error, for url: URL, isCurrent: @escaping @Sendable () -> Bool
+    ) {
+        guard !Task.isCancelled, let host = confirmedDNSErrorHost(error, for: url) else { return }
         Task { @MainActor in
-            await NetworkManager.shared.handleConfirmedDNSError(forHost: host)
+            guard isCurrent() else { return }
+            NetworkManager.shared.handleConfirmedDNSError(forHost: host)
         }
     }
 
@@ -784,7 +809,7 @@ final class NetworkManager: ObservableObject {
         excluding: Set<NetworkDNSMode> = [],
         fetch: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse)
     ) async -> (provider: NetworkDNSMode, latencyMs: Int)? {
-        guard !providers.isEmpty, !probeHosts.isEmpty else { return nil }
+        guard !Task.isCancelled, !providers.isEmpty, !probeHosts.isEmpty else { return nil }
 
         let healthy: [(provider: NetworkDNSMode, latencyMs: Int)] = await withTaskGroup(
             of: (NetworkDNSMode, Int)?.self
@@ -831,73 +856,79 @@ final class NetworkManager: ObservableObject {
             return results
         }
 
+        guard !Task.isCancelled else { return nil }
         let preferredPool = healthy.filter { !excluding.contains($0.provider) }
         let finalPool = preferredPool.isEmpty ? healthy : preferredPool
-        return finalPool.min(by: { $0.latencyMs < $1.latencyMs })
+        return providers.compactMap { provider in finalPool.first { $0.provider == provider } }
+            .min(by: { $0.latencyMs < $1.latencyMs })
     }
 
     @discardableResult
-    func refreshAutoDoH(reason: String, preferAlternativeTo excluded: NetworkDNSMode?) async -> NetworkDNSMode? {
+    func beginAutoDoH(reason: String, failingHost: String? = nil) -> Task<NetworkDNSMode?, Never>? {
         guard settings.dnsMode == .automatic else { return nil }
-        if let existing = inFlightAutoProbeTask {
-            return await existing.value
+        if let existing = autoProbe {
+            if failingHost == nil || existing.failingHost != nil { return existing.task }
+            existing.task.cancel()
         }
 
-        let session = dohSession
-        let excludeSet: Set<NetworkDNSMode> = excluded.map { [$0] } ?? []
-        let task = Task<NetworkDNSMode?, Never> {
-            let best = await Self.selectHealthyDoHProvider(excluding: excludeSet) { request in
-                try await session.data(for: request)
-            }
-            return best?.provider
-        }
-        inFlightAutoProbeTask = task
-        applyPrivacyContext()
-
-        let picked = await task.value
-        inFlightAutoProbeTask = nil
-        lastAutoProbeDate = Date()
-
-        if let picked, settings.dnsMode == .automatic {
-            if settings.cachedDoHProvider != picked {
-                settings.cachedDoHProvider = picked
+        let select = selectDoHProvider
+        let id = UUID()
+        var hosts = Self.autoDoHProbeHosts
+        if let failingHost, !hosts.contains(failingHost) { hosts.append(failingHost) }
+        let exclude: Set<NetworkDNSMode> = failingHost != nil ? settings.activeDoHProvider.map { [$0] } ?? [] : []
+        let task = Task<NetworkDNSMode?, Never> { [weak self] in
+            let picked = await select(hosts, exclude)
+            guard !Task.isCancelled, let self, self.autoProbe?.id == id else { return nil }
+            self.autoProbe = nil
+            if failingHost != nil { self.lastDNSFailoverDate = Date() }
+            if let picked, self.settings.cachedDoHProvider != picked {
+                self.settings.cachedDoHProvider = picked
                 DebugDiagnosticsStore.log("Сеть", "DoH автовыбор (\(reason)): \(picked.title)")
-            } else {
-                applyPrivacyContext()
             }
-        } else {
-            applyPrivacyContext()
+            self.applyPrivacyContext()
+            return picked
         }
-        return picked
+        autoProbe = (id, failingHost, task)
+        applyPrivacyContext()
+        return task
     }
 
-    func handleConfirmedDNSError(forHost host: String) async {
+    private func cancelAutoDoH() {
+        autoProbe?.task.cancel()
+        autoProbe = nil
+        lastDNSFailoverDate = nil
+    }
+
+    private func handleConfirmedDNSError(forHost host: String) {
         guard settings.dnsMode == .automatic else { return }
-        if let last = lastAutoProbeDate,
+        if let last = lastDNSFailoverDate,
            Date().timeIntervalSince(last) < Self.dnsFailoverCooldownSeconds {
             return
         }
-        let previous = settings.cachedDoHProvider
+        guard autoProbe?.failingHost == nil else { return }
         DebugDiagnosticsStore.log("Сеть", "DNS-ошибка для \(host), перепроверка DoH-резолверов.")
-        _ = await refreshAutoDoH(reason: "dns-error:\(host)", preferAlternativeTo: previous)
+        beginAutoDoH(reason: "dns-error:\(host)", failingHost: host)
     }
 
     private func handleNetworkPathUpdate(signature: String, isSatisfied: Bool) {
-        let previous = lastSatisfiedNetworkSignature
+        let previous = lastNetworkSignature
         guard previous != signature else { return }
-        lastSatisfiedNetworkSignature = signature
-        guard previous != nil, isSatisfied, settings.dnsMode == .automatic else { return }
-        if let last = lastAutoProbeDate,
-           Date().timeIntervalSince(last) < Self.networkChangeProbeMinIntervalSeconds {
-            return
-        }
+        lastNetworkSignature = signature
+        guard previous != nil, settings.dnsMode == .automatic else { return }
+        cancelAutoDoH()
+        applyPrivacyContext()
+        guard isSatisfied else { return }
         DebugDiagnosticsStore.log("Сеть", "Сеть изменилась (\(signature)), перепроверка DoH.")
-        Task { _ = await self.refreshAutoDoH(reason: "network-change", preferAlternativeTo: nil) }
+        beginAutoDoH(reason: "network-change")
     }
 
     /// Resolves A records via JSON DoH providers, ignoring spoofed loopback `127.0.0.x` records.
-    nonisolated func resolveHostViaDoH(_ host: String) async -> [String] {
-        for provider in NetworkDNSMode.dohProviders {
+    private func resolveHostViaDoH(_ host: String) async -> [String] {
+        guard let active = settings.activeDoHProvider else { return [] }
+        let providers = settings.dnsMode == .automatic
+            ? [active] + NetworkDNSMode.dohProviders.filter { $0 != active }
+            : [active]
+        for provider in providers {
             guard let ep = provider.dohJSONEndpoint, var parts = URLComponents(string: ep) else { continue }
             parts.queryItems = [
                 .init(name: "name", value: host),
@@ -906,7 +937,8 @@ final class NetworkManager: ObservableObject {
             guard let url = parts.url else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
-            guard let (data, resp) = try? await dohSession.data(for: req),
+            guard !Task.isCancelled else { return [] }
+            guard let (data, resp) = try? await Self.dohSession.data(for: req),
                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 continue
             }
@@ -922,9 +954,9 @@ final class NetworkManager: ObservableObject {
         isProbing = true
         defer { isProbing = false }
 
-        if settings.dnsMode == .automatic {
-            _ = await refreshAutoDoH(reason: "diagnostics", preferAlternativeTo: nil)
-        }
+        guard !Task.isCancelled else { return }
+        _ = await beginAutoDoH(reason: "diagnostics")?.value
+        guard !Task.isCancelled else { return }
 
         let targets: [(name: String, host: String, url: String, note: String)] = [
             ("TMDB API", "api.themoviedb.org", "https://api.themoviedb.org/3/configuration", "Каталог TMDB"),
@@ -940,6 +972,7 @@ final class NetworkManager: ObservableObject {
             ("Shikimori", "shikimori.io", "https://shikimori.io/", "Каталог аниме")
         ]
 
+        let routing = routingCore
         var results: [SourceDiagnosticProbe] = []
         await withTaskGroup(of: (Int, SourceDiagnosticProbe).self) { group in
             for (idx, t) in targets.enumerated() {
@@ -948,7 +981,7 @@ final class NetworkManager: ObservableObject {
                     guard let url = URL(string: t.url) else {
                         return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: .other("Bad URL"), latencyMs: 0, note: t.note))
                     }
-                    let routeLabel = RoutedNetworkCore.shared.routePlan(for: url, sourceHint: t.name).primaryLabel
+                    let routeLabel = routing.routePlan(for: url, sourceHint: t.name).primaryLabel
                     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
                     req.httpShouldHandleCookies = false
                     req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -957,7 +990,7 @@ final class NetworkManager: ObservableObject {
                         req.setValue("2.2.5", forHTTPHeaderField: "X-Hdrezka-Android-App-Version")
                     }
                     do {
-                        let (_, resp) = try await RoutedNetworkCore.shared.routedResponse(for: req, sourceHint: t.name)
+                        let (_, resp) = try await routing.routedResponse(for: req, sourceHint: t.name)
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
                         if let http = resp as? HTTPURLResponse {
                             let status: NetworkFailureKind = (200...399).contains(http.statusCode) || http.statusCode == 401 || http.statusCode == 404
@@ -967,13 +1000,14 @@ final class NetworkManager: ObservableObject {
                         return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: .ok, latencyMs: ms, note: "\(routeLabel) · \(t.note)"))
                     } catch {
                         let ms = Int(Date().timeIntervalSince(start) * 1000)
-                        var kind = NetworkFailureKind.classify(error)
-                        if kind == .dnsBlocked || kind == .other(error.localizedDescription) {
-                            let ips = await self.resolveHostViaDoH(t.host)
-                            if ips.isEmpty { kind = .dnsBlocked }
+                        let kind = NetworkFailureKind.classify(error)
+                        var resolution = ""
+                        if let host = NetworkManager.confirmedDNSErrorHost(error, for: url),
+                           !(await self.resolveHostViaDoH(host)).isEmpty {
+                            resolution = " · DoH отвечает"
                         }
                         DebugDiagnosticsStore.log("Сеть", "probe=\(t.name) route=\(routeLabel) domain=\(t.host) error=\(kind.shortLabel) (\(ms)ms)")
-                        return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: kind, latencyMs: ms, note: "\(routeLabel) · \(t.note)"))
+                        return (idx, SourceDiagnosticProbe(sourceName: t.name, host: t.host, status: kind, latencyMs: ms, note: "\(routeLabel)\(resolution) · \(t.note)"))
                     }
                 }
             }
@@ -981,7 +1015,7 @@ final class NetworkManager: ObservableObject {
             for await item in group { ordered.append(item) }
             results = ordered.sorted { $0.0 < $1.0 }.map(\.1)
         }
-        diagnostics = results
+        if !Task.isCancelled { diagnostics = results }
     }
 
     /// Required playback/download HTTP headers derived cleanly from URL and source context.

@@ -9,7 +9,7 @@ final class StreamProxyServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.streamproxy", qos: .userInitiated)
     private let lock = NSLock()
     private let listener: NWListener
-    private let upstreamSession: URLSession
+    private let upstreamSession: URLSession?
     private let sourceHint: String
     private let rootPath: String
     private var pendingPort: CheckedContinuation<UInt16, Error>?
@@ -31,14 +31,7 @@ final class StreamProxyServer: @unchecked Sendable {
         case nil:
             rootPath = ["mp4", "m4v", "mov", "mkv", "webm", "ts"].contains(ext) ? "/master.\(ext)" : "/master.m3u8"
         }
-        if let session {
-            self.upstreamSession = session
-        } else {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 12
-            cfg.timeoutIntervalForResource = 60
-            self.upstreamSession = URLSession(configuration: cfg)
-        }
+        upstreamSession = session
 
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -312,7 +305,7 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     private static func fetchUpstream(_ url: URL, method: String, rangeHeader: String?, sourceHint: String,
-                                      session: URLSession) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+                                      session: URLSession?) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let candidates = Self.candidateURLs(for: url)
         var lastError: Error = MediaLocationError.invalidCatalog
         for candidate in candidates {
@@ -323,14 +316,19 @@ final class StreamProxyServer: @unchecked Sendable {
             req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
             do {
-                let (bytes, response) = try await session.bytes(for: req)
-                guard let http = response as? HTTPURLResponse else {
+                func fetch(_ session: URLSession) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+                    let (bytes, response) = try await session.bytes(for: req)
+                    if let http = response as? HTTPURLResponse, let final = http.url,
+                       httpsURL(final.absoluteString) != nil {
+                        if (200...299).contains(http.statusCode) || http.statusCode == 416 { return (bytes, http) }
+                        bytes.task.cancel()
+                        throw MediaLocationError.http(http.statusCode)
+                    }
                     bytes.task.cancel()
                     throw URLError(.badServerResponse)
                 }
-                if (200...299).contains(http.statusCode) || http.statusCode == 416 { return (bytes, http) }
-                bytes.task.cancel()
-                throw MediaLocationError.http(http.statusCode)
+                if let session { return try await fetch(session) }
+                return try await RoutedNetworkCore.shared.fetchRouted(for: candidate, sourceHint: sourceHint, fetch: fetch)
             } catch where NetworkManager.canRetryMediaTransport(error) {
                 lastError = error
             }

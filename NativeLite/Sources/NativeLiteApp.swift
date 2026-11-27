@@ -1326,11 +1326,10 @@ private struct LibraryScreen: View {
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
-                    let playbackSession = RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: sourceHint)
                     streamLaunchTask = Task { @MainActor in
                         do {
                             let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint,
-                                                                          session: playbackSession, container: link.playbackContainer)
+                                                                          container: link.playbackContainer)
                             guard !Task.isCancelled else { proxy.stop(); return }
                             launch(proxy.localMasterURL, stop: { proxy.stop() })
                         } catch {

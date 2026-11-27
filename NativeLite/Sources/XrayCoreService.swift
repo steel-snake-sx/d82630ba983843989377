@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import LibXray
 import Network
@@ -138,29 +139,33 @@ final class XrayCoreService: ObservableObject {
 
     @Published var enabled: Bool {
         didSet {
-            UserDefaults.standard.set(enabled, forKey: StorageKeys.enabled)
-            Task { await reconcileLifecycle() }
+            guard oldValue != enabled else { return }
+            defaults.set(enabled, forKey: StorageKeys.enabled)
+            enablementRevision &+= 1
+            requestLifecycleUpdate()
         }
     }
 
     @Published var routingMode: XrayRoutingMode {
         didSet {
-            UserDefaults.standard.set(routingMode.rawValue, forKey: StorageKeys.routingMode)
+            guard oldValue != routingMode else { return }
+            defaults.set(routingMode.rawValue, forKey: StorageKeys.routingMode)
             syncNetworkManager()
         }
     }
 
-    @Published var subscriptionURL: String
+    @Published private(set) var subscriptionURL: String
     @Published private(set) var nodes: [XrayNode]
     @Published var selectedNodeID: UUID? {
         didSet {
+            guard oldValue != selectedNodeID else { return }
             if let id = selectedNodeID {
-                UserDefaults.standard.set(id.uuidString, forKey: StorageKeys.selectedNodeID)
+                defaults.set(id.uuidString, forKey: StorageKeys.selectedNodeID)
             } else {
-                UserDefaults.standard.removeObject(forKey: StorageKeys.selectedNodeID)
+                defaults.removeObject(forKey: StorageKeys.selectedNodeID)
             }
             if enabled {
-                Task { await restartIfEnabled() }
+                requestLifecycleUpdate()
             }
         }
     }
@@ -179,30 +184,68 @@ final class XrayCoreService: ObservableObject {
         return nodes.first
     }
 
-    private static var nodesFileURL: URL {
+    typealias DomainRules = [(domain: String, route: DomainRouteOverride)]
+    typealias RuntimePorts = (http: UInt16, socks: UInt16)
+
+    private let defaults: UserDefaults
+    private let nodesFileURL: URL
+    private let routingCore: RoutedNetworkCore
+    private let saveSecret: ([String], String) -> Bool
+    private let startRuntime: @Sendable (String, DomainRules) async -> Result<RuntimePorts, Error>
+    private let stopRuntime: @Sendable () async -> Void
+
+    private var operationID: UUID?
+    private var enablementRevision: UInt64 = 0
+    private var lifecycleRevision: UInt64 = 0
+    private var lifecycleTask: Task<Void, Never>?
+
+    private convenience init() {
         let dir = StoragePaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent(StorageKeys.nodesFileName)
+        self.init(defaults: .standard,
+                  nodesFileURL: dir.appendingPathComponent(StorageKeys.nodesFileName),
+                  routingCore: .shared,
+                  loadSecret: AddonSettings.load,
+                  saveSecret: AddonSettings.save,
+                  startRuntime: { link, rules in
+                      await Task.detached(priority: .userInitiated) { Self.startCore(for: link, domainRules: rules) }.value
+                  },
+                  stopRuntime: {
+                      await Task.detached { _ = try? Self.invokeJSON(method: "stopXray") }.value
+                  })
+        self.xrayVersionText = (try? Self.fetchXrayVersion()) ?? ""
     }
 
-    private init() {
-        let defaults = UserDefaults.standard
+    init(
+        defaults: UserDefaults,
+        nodesFileURL: URL,
+        routingCore: RoutedNetworkCore,
+        loadSecret: (String) -> [String],
+        saveSecret: @escaping ([String], String) -> Bool,
+        startRuntime: @escaping @Sendable (String, DomainRules) async -> Result<RuntimePorts, Error>,
+        stopRuntime: @escaping @Sendable () async -> Void
+    ) {
+        self.defaults = defaults
+        self.nodesFileURL = nodesFileURL
+        self.routingCore = routingCore
+        self.saveSecret = saveSecret
+        self.startRuntime = startRuntime
+        self.stopRuntime = stopRuntime
         self.enabled = defaults.bool(forKey: StorageKeys.enabled)
         self.routingMode = defaults.string(forKey: StorageKeys.routingMode)
             .flatMap(XrayRoutingMode.init(rawValue:)) ?? .smart
-        self.subscriptionURL = AddonSettings.load(StorageKeys.keychainSubscriptionAccount).first ?? ""
+        self.subscriptionURL = loadSecret(StorageKeys.keychainSubscriptionAccount).first ?? ""
 
-        let restored = Self.restoreNodes(file: try? Data(contentsOf: Self.nodesFileURL), legacy: {
-            AddonSettings.load(StorageKeys.keychainNodesAccount).first
+        let restored = Self.restoreNodes(file: try? Data(contentsOf: nodesFileURL), legacy: {
+            loadSecret(StorageKeys.keychainNodesAccount).first
         })
         self.nodes = restored.nodes
         if let migrated = restored.migration {
-            try? migrated.write(to: Self.nodesFileURL, options: .atomic)
+            try? Self.writeNodes(migrated, to: nodesFileURL)
         }
 
-        self.selectedNodeID = defaults.string(forKey: StorageKeys.selectedNodeID).flatMap(UUID.init(uuidString:))
-            ?? nodes.first?.id
-        self.xrayVersionText = (try? Self.fetchXrayVersion()) ?? ""
+        let savedID = defaults.string(forKey: StorageKeys.selectedNodeID).flatMap(UUID.init(uuidString:))
+        self.selectedNodeID = restored.nodes.first { $0.id == savedID }?.id ?? restored.nodes.first?.id
         syncNetworkManager()
     }
 
@@ -215,233 +258,238 @@ final class XrayCoreService: ObservableObject {
     }
 
     func autoStartIfNeeded() async {
-        guard enabled, selectedNode != nil, !isRunning else { return }
-        await startSelectedNode()
+        guard !Task.isCancelled, enabled, selectedNode != nil, !isRunning else { return }
+        await (lifecycleTask ?? requestLifecycleUpdate()).value
     }
 
     func importInput(_ rawInput: String, session: URLSession) async {
+        guard let operation = beginOperation() else { return }
+        defer { endOperation(operation) }
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             lastError = XrayServiceError.invalidInput.localizedDescription
             return
         }
-        isBusy = true
-        lastError = nil
-        defer { isBusy = false }
+        let enablement = enablementRevision
 
         do {
-            let parsedNodes: [XrayNode]
-            if let subURL = httpsURL(trimmed), !Self.looksLikeShareLinks(trimmed) {
-                parsedNodes = try await downloadSubscription(url: subURL, session: session)
-                saveSubscriptionURL(subURL.absoluteString)
+            let list: [XrayNode]
+            let url: String
+            if let subscription = httpsURL(trimmed), !Self.looksLikeShareLinks(trimmed) {
+                list = try await downloadSubscription(url: subscription, session: session)
+                url = subscription.absoluteString
             } else {
-                parsedNodes = try Self.parseNodes(fromSubscriptionText: trimmed)
-                if Self.looksLikeShareLinks(trimmed) {
-                    saveSubscriptionURL("")
-                }
+                list = try Self.parseNodes(fromSubscriptionText: trimmed)
+                url = ""
             }
-            guard !parsedNodes.isEmpty else { throw XrayServiceError.noSupportedNodes }
-            saveNodes(parsedNodes)
-            selectedNodeID = parsedNodes.first?.id
-            enabled = true
-            await startSelectedNode()
+            guard isCurrentOperation(operation) else { return }
+            guard !list.isEmpty else { throw XrayServiceError.noSupportedNodes }
+            try saveNodes(list, subscription: url)
+            selectedNodeID = list.first?.id
+            if enablementRevision == enablement { enabled = true }
+            await lifecycleTask?.value
         } catch {
-            lastError = error.localizedDescription
-            DebugDiagnosticsStore.log("Xray", "import error=\(error.localizedDescription)")
+            if isCurrentOperation(operation) { lastError = error.localizedDescription }
         }
     }
 
     func refreshSubscription(session: URLSession) async {
+        guard let operation = beginOperation() else { return }
+        defer { endOperation(operation) }
         guard let subURL = httpsURL(subscriptionURL) else {
             lastError = XrayServiceError.invalidSubscriptionURL.localizedDescription
             return
         }
-        isBusy = true
-        lastError = nil
-        defer { isBusy = false }
-
         do {
             let fetched = try await downloadSubscription(url: subURL, session: session)
+            guard isCurrentOperation(operation) else { return }
             guard !fetched.isEmpty else { throw XrayServiceError.noSupportedNodes }
-            let previousName = selectedNode?.name
-            saveNodes(fetched)
-            if let previousName, let sameName = fetched.first(where: { $0.name == previousName }) {
-                selectedNodeID = sameName.id
-            } else {
-                selectedNodeID = fetched.first?.id
+            let previous = selectedNode
+            let refreshed = Self.reconcileSubscription(fetched, previousNodes: nodes, selected: previous)
+            try saveNodes(refreshed.nodes)
+            selectedNodeID = refreshed.selection
+            if enabled, lifecycleTask == nil, !isRunning {
+                requestLifecycleUpdate()
             }
-            if enabled {
-                await startSelectedNode()
-            }
+            await lifecycleTask?.value
         } catch {
-            lastError = error.localizedDescription
-            DebugDiagnosticsStore.log("Xray", "subscription refresh err=\(error.localizedDescription)")
+            if isCurrentOperation(operation) { lastError = error.localizedDescription }
         }
+    }
+
+    private nonisolated static func reconcileSubscription(
+        _ fetched: [XrayNode], previousNodes: [XrayNode], selected: XrayNode?
+    ) -> (nodes: [XrayNode], selection: UUID?) {
+        var previousByLink = Dictionary(grouping: previousNodes.reversed(), by: \.rawLink)
+        let nodes = fetched.map { node -> XrayNode in
+            guard let previous = previousByLink[node.rawLink]?.popLast() else { return node }
+            return previous
+        }
+        if let selected {
+            if nodes.contains(where: { $0.id == selected.id }) { return (nodes, selected.id) }
+            if let sameLink = nodes.first(where: { $0.rawLink == selected.rawLink }) { return (nodes, sameLink.id) }
+            let sameName = nodes.filter { $0.name == selected.name }
+            if sameName.count == 1 { return (nodes, sameName[0].id) }
+        }
+        return (nodes, nodes.first?.id)
     }
 
     func clearAllConfigurations() {
-        stop()
-        enabled = false
-        subscriptionURL = ""
-        saveSubscriptionURL("")
-        saveNodes([])
-        selectedNodeID = nil
+        operationID = nil
+        updateBusyState()
+        do {
+            try saveNodes([], subscription: "")
+            enabled = false
+            selectedNodeID = nil
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func beginOperation() -> UUID? {
+        guard operationID == nil, !Task.isCancelled else { return nil }
+        let id = UUID()
+        operationID = id
         lastError = nil
+        updateBusyState()
+        return id
+    }
+
+    private func isCurrentOperation(_ id: UUID) -> Bool {
+        operationID == id && !Task.isCancelled
+    }
+
+    private func endOperation(_ id: UUID) {
+        guard operationID == id else { return }
+        operationID = nil
+        updateBusyState()
+    }
+
+    private func updateBusyState() {
+        isBusy = operationID != nil || lifecycleTask != nil
     }
 
     func pingTCPNodes() async {
-        guard !nodes.isEmpty, !isBusy else { return }
-        isBusy = true
-        lastError = nil
-        defer { isBusy = false }
-
-        let currentNodes = nodes
-        let pings = await Self.measureTCPBatch(for: currentNodes)
-
-        var updated = nodes
-        for (idx, node) in updated.enumerated() {
-            if let delay = pings[node.id] {
-                updated[idx].tcpLatencyMs = delay
-            }
-        }
-        saveNodes(updated)
+        await pingNodes(tcp: true, connect: false)
     }
 
     func pingConnectNodes() async {
-        guard !nodes.isEmpty, !isBusy else { return }
-        isBusy = true
-        lastError = nil
-        defer { isBusy = false }
-
-        let currentNodes = nodes
-        let pings = await Task.detached(priority: .userInitiated) {
-            Self.measureConnectBatch(for: currentNodes)
-        }.value
-
-        var updated = nodes
-        for (idx, node) in updated.enumerated() {
-            if let delay = pings[node.id] {
-                updated[idx].connectLatencyMs = delay
-            }
-        }
-        saveNodes(updated)
+        await pingNodes(tcp: false, connect: true)
     }
 
     func pingAllNodes() async {
-        guard !nodes.isEmpty, !isBusy else { return }
-        isBusy = true
-        lastError = nil
-        defer { isBusy = false }
+        await pingNodes(tcp: true, connect: true)
+    }
 
+    private func pingNodes(tcp: Bool, connect: Bool) async {
+        guard !nodes.isEmpty, let operation = beginOperation() else { return }
+        defer { endOperation(operation) }
         let currentNodes = nodes
-        let tcpPings = await Self.measureTCPBatch(for: currentNodes)
-        var afterTCP = nodes
-        for (idx, node) in afterTCP.enumerated() {
-            if let delay = tcpPings[node.id] {
-                afterTCP[idx].tcpLatencyMs = delay
-            }
+        let tcpPings = tcp ? await Self.measureTCPBatch(for: currentNodes) : [:]
+        guard isCurrentOperation(operation) else { return }
+        var connectPings: [UUID: Int] = [:]
+        if connect {
+            connectPings = await Task.detached(priority: .userInitiated) {
+                Self.measureConnectBatch(for: currentNodes)
+            }.value
         }
-        saveNodes(afterTCP)
-
-        let connectPings = await Task.detached(priority: .userInitiated) {
-            Self.measureConnectBatch(for: currentNodes)
-        }.value
-        var afterConnect = nodes
-        for (idx, node) in afterConnect.enumerated() {
-            if let delay = connectPings[node.id] {
-                afterConnect[idx].connectLatencyMs = delay
-            }
+        guard isCurrentOperation(operation) else { return }
+        let updated = currentNodes.map { node in
+            var result = node
+            result.tcpLatencyMs = tcpPings[node.id] ?? node.tcpLatencyMs
+            result.connectLatencyMs = connectPings[node.id] ?? node.connectLatencyMs
+            return result
         }
-        saveNodes(afterConnect)
-    }
-
-    func startSelectedNode() async {
-        guard let node = selectedNode else {
-            stop()
-            lastError = "Сначала добавьте подписку или ключ Xray."
-            syncNetworkManager()
-            return
-        }
-        isBusy = true
-        lastError = nil
-        defer { isBusy = false }
-
-        let routingRules = RoutedNetworkCore.shared.xrayDomainRoutingInputs()
-        let result = await Task.detached(priority: .userInitiated) {
-            Self.startCore(
-                for: node.rawLink,
-                directDomains: routingRules.directDomains,
-                proxyDomains: routingRules.proxyDomains
-            )
-        }.value
-
-        switch result {
-        case .success(let ports):
-            activeHTTPPort = ports.http
-            activeSOCKSPort = ports.socks
-            isRunning = true
-            lastError = nil
-            DebugDiagnosticsStore.log("Xray", "started node='\(node.name)' (\(node.specSummary)) http=127.0.0.1:\(ports.http) socks=\(ports.socks)")
-        case .failure(let error):
-            isRunning = false
-            activeHTTPPort = nil
-            activeSOCKSPort = nil
+        do {
+            try saveNodes(updated)
+        } catch {
             lastError = error.localizedDescription
-            DebugDiagnosticsStore.log("Xray", "start failed node='\(node.name)' err=\(error.localizedDescription)")
-        }
-        syncNetworkManager()
-    }
-
-    func applyManualRoutingUpdate() async {
-        syncNetworkManager()
-        if enabled && isRunning {
-            await startSelectedNode()
         }
     }
 
-    func stop() {
-        _ = try? Self.invokeJSON(method: "stopXray")
+    func applyManualRoutingUpdate() {
+        if enabled, selectedNode != nil {
+            requestLifecycleUpdate()
+        }
+    }
+
+    @discardableResult
+    private func requestLifecycleUpdate() -> Task<Void, Never> {
+        lifecycleRevision &+= 1
         isRunning = false
         activeHTTPPort = nil
         activeSOCKSPort = nil
         syncNetworkManager()
+        if let lifecycleTask { return lifecycleTask }
+        let task = Task { await self.runLifecycle() }
+        lifecycleTask = task
+        updateBusyState()
+        return task
     }
 
-    private func reconcileLifecycle() async {
-        if enabled {
-            await startSelectedNode()
-        } else {
-            stop()
+    private func runLifecycle() async {
+        defer {
+            lifecycleTask = nil
+            updateBusyState()
+        }
+        while true {
+            let revision = lifecycleRevision
+            await stopRuntime()
+            guard revision == lifecycleRevision else { continue }
+            guard enabled else { return }
+            guard let node = selectedNode else {
+                lastError = "Сначала добавьте подписку или ключ Xray."
+                return
+            }
+            let result = await startRuntime(node.rawLink, routingCore.xrayDomainRoutingRules())
+            guard revision == lifecycleRevision else { continue }
+            switch result {
+            case .success(let ports):
+                activeHTTPPort = ports.http
+                activeSOCKSPort = ports.socks
+                isRunning = true
+                lastError = nil
+                DebugDiagnosticsStore.log("Xray", "Ядро запущено: HTTP \(ports.http), SOCKS \(ports.socks)")
+            case .failure(let error):
+                lastError = error.localizedDescription
+                DebugDiagnosticsStore.log("Xray", "Не удалось запустить ядро.")
+            }
+            syncNetworkManager()
+            return
         }
     }
 
-    private func restartIfEnabled() async {
-        guard enabled else { return }
-        await startSelectedNode()
-    }
-
     private func syncNetworkManager() {
-        RoutedNetworkCore.shared.configureXrayRouting(
+        routingCore.configureXrayRouting(
             httpPort: isRunning ? activeHTTPPort : nil,
-            socksPort: isRunning ? activeSOCKSPort : nil,
             routingMode: routingMode
         )
     }
 
-    private func saveSubscriptionURL(_ url: String) {
-        subscriptionURL = url
-        _ = AddonSettings.save(url.isEmpty ? [] : [url], account: StorageKeys.keychainSubscriptionAccount)
+    private nonisolated static func writeNodes(_ data: Data, to file: URL) throws {
+        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
-    private func saveNodes(_ list: [XrayNode]) {
-        nodes = list
-        if list.isEmpty {
-            try? FileManager.default.removeItem(at: Self.nodesFileURL)
-            _ = AddonSettings.save([], account: StorageKeys.keychainNodesAccount)
-        } else if let data = try? JSONEncoder().encode(list) {
-            try? data.write(to: Self.nodesFileURL, options: .atomic)
-            _ = AddonSettings.save([data.base64EncodedString()], account: StorageKeys.keychainNodesAccount)
+    private func saveNodes(_ list: [XrayNode], subscription: String? = nil) throws {
+        let data = try JSONEncoder().encode(list)
+        let newSubscription = subscription.flatMap { $0 != subscriptionURL || list.isEmpty ? $0 : nil }
+        let previousData = newSubscription == nil ? nil : (try? Data(contentsOf: nodesFileURL))
+        try Self.writeNodes(data, to: nodesFileURL)
+        if let newSubscription {
+            guard saveSecret(newSubscription.isEmpty ? [] : [newSubscription], StorageKeys.keychainSubscriptionAccount) else {
+                if let previousData {
+                    try Self.writeNodes(previousData, to: nodesFileURL)
+                } else {
+                    try FileManager.default.removeItem(at: nodesFileURL)
+                }
+                throw XrayServiceError.coreError("Не удалось сохранить ссылку подписки Xray в связке ключей.")
+            }
+            subscriptionURL = newSubscription
         }
+        nodes = list
+        // An empty file remains authoritative if a legacy Keychain backup cannot be cleared.
+        _ = saveSecret(list.isEmpty ? [] : [data.base64EncodedString()], StorageKeys.keychainNodesAccount)
     }
 
     // MARK: - Subscription & Share Link Helpers
@@ -450,24 +498,15 @@ final class XrayCoreService: ObservableObject {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         req.httpShouldHandleCookies = false
         req.setValue("v2rayNG/1.9.0", forHTTPHeaderField: "User-Agent")
+        let delegate = XraySubscriptionRedirectDelegate()
+        let limit = 4 * 1024 * 1024
         let data: Data
-        do {
-            let (raw, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw MediaLocationError.invalidCatalog
-            }
-            data = raw
-        } catch {
-            if let proxy = RoutedNetworkCore.shared.currentProxySession() {
-                let (raw, resp) = try await proxy.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    throw MediaLocationError.invalidCatalog
-                }
-                data = raw
-            } else {
-                throw error
-            }
+        if session === NetworkManager.sourceSession {
+            data = try await routingCore.routedHTTPSData(request: req, limit: limit, delegate: delegate)
+        } else {
+            data = try await RoutedNetworkCore.httpsData(session: session, request: req, limit: limit, delegate: delegate)
         }
+        try Task.checkCancellation()
         guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
             throw XrayServiceError.noSupportedNodes
         }
@@ -485,12 +524,12 @@ final class XrayCoreService: ObservableObject {
 
     nonisolated static func decodeBase64Flexible(_ raw: String) -> String? {
         var cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { !$0.isWhitespace }
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         let rem = cleaned.count % 4
         if rem != 0 { cleaned += String(repeating: "=", count: 4 - rem) }
-        guard let data = Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters) else { return nil }
+        guard let data = Data(base64Encoded: cleaned) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
@@ -517,7 +556,7 @@ final class XrayCoreService: ObservableObject {
             guard !line.isEmpty,
                   let colonSlash = line.range(of: "://") else { continue }
             let scheme = String(line[..<colonSlash.lowerBound]).lowercased()
-            guard supportedSchemes.contains(scheme) else { continue }
+            guard supportedSchemes.contains(scheme), colonSlash.upperBound < line.endIndex else { continue }
             nodes.append(describeNode(fromShareLink: line, scheme: scheme, index: nodes.count + 1))
         }
         if nodes.isEmpty {
@@ -586,22 +625,11 @@ final class XrayCoreService: ObservableObject {
 
     // MARK: - LibXray Bridge & Config Generation
 
-    nonisolated static let defaultDirectDomains: [String] = [
-        "domain:kodikplayer.com",
-        "domain:aniqit.com",
-        "domain:kodik.info",
-        "domain:kodik.cc",
-        "domain:kodik.biz",
-        "domain:kodik.online",
-        "domain:solodcdn.com"
-    ]
-
     nonisolated static func buildRuntimeConfig(
         for shareLinkOrJSON: String,
         httpPort: UInt16,
         socksPort: UInt16,
-        directDomains: [String] = defaultDirectDomains,
-        proxyDomains: [String] = []
+        domainRules: DomainRules = []
     ) throws -> String {
         let proxyOutbound: [String: Any]
         let trimmed = shareLinkOrJSON.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -629,31 +657,37 @@ final class XrayCoreService: ObservableObject {
             [
                 "type": "field",
                 "ip": [
+                    "0.0.0.0/8",
                     "127.0.0.0/8",
                     "10.0.0.0/8",
                     "172.16.0.0/12",
                     "192.168.0.0/16",
                     "169.254.0.0/16",
+                    "::/128",
                     "::1/128",
-                    "fc00::/7"
+                    "fc00::/7",
+                    "fe80::/10"
                 ],
+                "outboundTag": "direct"
+            ],
+            [
+                "type": "field",
+                "domain": ["domain:localhost", "domain:local"],
                 "outboundTag": "direct"
             ]
         ]
-        if !proxyDomains.isEmpty {
+        for rule in domainRules where rule.route != .auto {
             rules.append([
                 "type": "field",
-                "domain": proxyDomains,
-                "outboundTag": "proxy"
+                "domain": ["domain:\(rule.domain)"],
+                "outboundTag": rule.route.rawValue
             ])
         }
-        if !directDomains.isEmpty {
-            rules.append([
-                "type": "field",
-                "domain": directDomains,
-                "outboundTag": "direct"
-            ])
-        }
+        rules.append([
+            "type": "field",
+            "domain": RoutedNetworkCore.alwaysDirectSuffixes.map { "domain:\($0)" },
+            "outboundTag": "direct"
+        ])
 
         let config: [String: Any] = [
             "log": ["loglevel": "warning"],
@@ -693,24 +727,21 @@ final class XrayCoreService: ObservableObject {
 
     private nonisolated static func startCore(
         for rawLink: String,
-        directDomains: [String],
-        proxyDomains: [String]
-    ) -> Result<(http: UInt16, socks: UInt16), Error> {
+        domainRules: DomainRules
+    ) -> Result<RuntimePorts, Error> {
         do {
             let portsData = try invokeJSON(method: "getFreePorts", payload: ["count": 2])
-            guard let rawPorts = portsData["ports"] as? [Int], rawPorts.count >= 2 else {
+            guard let rawPorts = portsData["ports"] as? [Int], rawPorts.count >= 2,
+                  let httpPort = UInt16(exactly: rawPorts[0]), httpPort > 0,
+                  let socksPort = UInt16(exactly: rawPorts[1]), socksPort > 0, socksPort != httpPort else {
                 return .failure(XrayServiceError.coreError("Не удалось выделить локальные порты для Xray."))
             }
-            let httpPort = UInt16(rawPorts[0])
-            let socksPort = UInt16(rawPorts[1])
             let configJSON = try buildRuntimeConfig(
                 for: rawLink,
                 httpPort: httpPort,
                 socksPort: socksPort,
-                directDomains: directDomains,
-                proxyDomains: proxyDomains
+                domainRules: domainRules
             )
-            _ = try? invokeJSON(method: "stopXray")
             _ = try invokeJSON(method: "runXray", payload: ["xrayJson": configJSON])
             return .success((http: httpPort, socks: socksPort))
         } catch {
@@ -847,4 +878,14 @@ final class XrayCoreService: ObservableObject {
 
 private extension XrayServiceError {
     static var invalidPayload: Self { .coreError("Не удалось закодировать запрос Xray.") }
+}
+
+private final class XraySubscriptionRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let isHTTPS = request.url.flatMap { httpsURL($0.absoluteString) } != nil
+        completionHandler(isHTTPS ? request : nil)
+    }
 }

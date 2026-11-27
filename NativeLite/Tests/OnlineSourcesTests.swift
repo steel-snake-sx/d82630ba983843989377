@@ -282,8 +282,8 @@ final class OnlineSourcesTests: XCTestCase {
 
         // Verify active routing plan keeps Kodik direct while sending TMDB/Comet/posters through Xray
         let core = RoutedNetworkCore.shared
-        core.configureXrayRouting(httpPort: 18080, socksPort: 18081, routingMode: .smart)
-        defer { core.configureXrayRouting(httpPort: nil, socksPort: nil, routingMode: .smart) }
+        core.configureXrayRouting(httpPort: 18080, routingMode: .smart)
+        defer { core.configureXrayRouting(httpPort: nil, routingMode: .smart) }
 
         XCTAssertEqual(core.routePlan(for: URL(string: "https://cloud.solodcdn.com/video.m3u8")!, sourceHint: "Kodik").primaryLabel, "Прямой")
         XCTAssertFalse(StreamProxyServer.shouldProxy(url: URL(string: "https://cloud.solodcdn.com/video.m3u8")!, sourceHint: "Kodik"))
@@ -360,17 +360,17 @@ final class OnlineSourcesTests: XCTestCase {
 
     func testManualRoutingOverridesAndXrayDomainRulesAndTCPPing() async throws {
         let core = RoutedNetworkCore.shared
-        core.configureXrayRouting(httpPort: 18080, socksPort: 18081, routingMode: .smart)
+        core.configureXrayRouting(httpPort: 18080, routingMode: .smart)
         defer {
             core.updateManualRouting(ManualRoutingSettings())
-            core.configureXrayRouting(httpPort: nil, socksPort: nil, routingMode: .smart)
+            core.configureXrayRouting(httpPort: nil, routingMode: .smart)
         }
 
-        // Custom rule overrides Kodik to Xray and HDRezka to Direct; custom domain routes via Xray
         var manual = ManualRoutingSettings()
         manual.serviceOverrides["kodik"] = .proxy
         manual.serviceOverrides["tmdb-api"] = .direct
         manual.customRules.append(CustomDomainRule(id: UUID(), domain: "custom-tracker.example", route: .proxy))
+        manual.customRules.append(CustomDomainRule(id: UUID(), domain: "private.solodcdn.com", route: .direct))
         core.updateManualRouting(manual)
 
         let kodikURL = URL(string: "https://cloud.solodcdn.com/video.m3u8")!
@@ -383,12 +383,29 @@ final class OnlineSourcesTests: XCTestCase {
         let customURL = URL(string: "https://sub.custom-tracker.example/announce")!
         XCTAssertEqual(core.routePlan(for: customURL).primaryLabel, "Xray (ручн.)")
 
-        // Synchronized Xray JSON routing removes overridden Kodik from directDomains and places it in proxyDomains
-        let rules = core.xrayDomainRoutingInputs()
-        XCTAssertFalse(rules.directDomains.contains("domain:kodikplayer.com"))
-        XCTAssertTrue(rules.proxyDomains.contains("domain:kodikplayer.com"))
-        XCTAssertTrue(rules.proxyDomains.contains("domain:custom-tracker.example"))
-        XCTAssertTrue(rules.directDomains.contains("domain:api.themoviedb.org"))
+        let runtimeJSON = try XrayCoreService.buildRuntimeConfig(
+            for: #"{"outbounds":[{"protocol":"freedom"}]}"#,
+            httpPort: 18080,
+            socksPort: 18081,
+            domainRules: core.xrayDomainRoutingRules()
+        )
+        let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(runtimeJSON.utf8)) as? [String: Any])
+        let routing = try XCTUnwrap(config["routing"] as? [String: Any])
+        let rules = try XCTUnwrap(routing["rules"] as? [[String: Any]])
+        func firstOutbound(for host: String) -> String? {
+            rules.first { rule in
+                (rule["domain"] as? [String])?.contains { pattern in
+                    let suffix = String(pattern.dropFirst("domain:".count))
+                    return host == suffix || host.hasSuffix("." + suffix)
+                } == true
+            }?["outboundTag"] as? String
+        }
+        XCTAssertEqual(firstOutbound(for: "kodikplayer.com"), "proxy")
+        XCTAssertEqual(firstOutbound(for: "private.solodcdn.com"), "direct")
+        XCTAssertEqual(core.routePlan(for: URL(string: "https://private.solodcdn.com/")!).primaryLabel, "Прямой (ручн.)")
+        XCTAssertEqual(firstOutbound(for: "sub.custom-tracker.example"), "proxy")
+        XCTAssertEqual(firstOutbound(for: "api.themoviedb.org"), "direct")
+        XCTAssertEqual(firstOutbound(for: "image.tmdb.org"), "proxy")
 
         XCTAssertEqual(CustomDomainRule.normalizedDomain(from: "https://Example.ORG/path?q=1"), "example.org")
         XCTAssertNil(CustomDomainRule.normalizedDomain(from: "notadomain"))
@@ -419,6 +436,8 @@ final class OnlineSourcesTests: XCTestCase {
 
         let nxdomainJSON = Data(#"{"Status":3,"Answer":[{"type":1,"data":"54.192.138.23"}]}"#.utf8)
         XCTAssertTrue(NetworkManager.validResolvedIPv4s(fromDoHJSON: nxdomainJSON).isEmpty)
+        let truncatedJSON = Data(#"{"Status":0,"TC":true,"Answer":[{"type":1,"data":"54.192.138.23"}]}"#.utf8)
+        XCTAssertTrue(NetworkManager.validResolvedIPv4s(fromDoHJSON: truncatedJSON).isEmpty)
 
         // 2. Parallel probe across Cloudflare / Google / AdGuard:
         //    - Google returns 127.0.0.1 for api.themoviedb.org -> MUST be rejected even with HTTP 200.
@@ -460,9 +479,16 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(MediaLocationError.http(500), for: tmdbURL))
         XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.secureConnectionFailed), for: tmdbURL))
         XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.timedOut), for: tmdbURL))
-        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotConnectToHost), for: URL(string: "http://127.0.0.1:8080/")!))
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotConnectToHost), for: tmdbURL))
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.cancelled), for: tmdbURL))
+        for address in ["localhost.", "127.2.1.1", "172.16.1.2", "[::1]", "[fd00::1]", "printer.local.", "1.1.1.1"] {
+            XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotFindHost), for: URL(string: "http://\(address)/")!))
+        }
+        let localRedirectError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost, userInfo: [
+            NSURLErrorFailingURLErrorKey: URL(string: "http://printer.local/")!
+        ])
+        XCTAssertFalse(NetworkManager.isConfirmedDNSTransportError(localRedirectError, for: tmdbURL))
         XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotFindHost), for: tmdbURL))
         XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.dnsLookupFailed), for: tmdbURL))
-        XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotConnectToHost), for: tmdbURL))
     }
 }
