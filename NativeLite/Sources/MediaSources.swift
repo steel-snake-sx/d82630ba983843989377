@@ -349,18 +349,6 @@ struct TMDBCatalog {
             }
         }
 
-        var extraQuery: [URLQueryItem] {
-            switch self {
-            case .anime:
-                return [
-                    .init(name: "with_genres", value: "16"),
-                    .init(name: "with_original_language", value: "ja"),
-                    .init(name: "sort_by", value: "popularity.desc")
-                ]
-            default:
-                return []
-            }
-        }
     }
 
     let session: URLSession
@@ -371,25 +359,32 @@ struct TMDBCatalog {
         self.token = token
     }
 
-    func load(query: String) async throws -> [LibraryItem] {
+    func load(query: String, includeAdult: Bool = false) async throws -> [LibraryItem] {
         let trending = query.isEmpty
-        var parts = URLComponents(string: "https://api.themoviedb.org/3/\(trending ? "trending/all/week" : "search/multi")")!
-        parts.queryItems = [URLQueryItem(name: "language", value: "ru-RU")]
-        if !trending { parts.queryItems?.append(.init(name: "query", value: query)) }
-        let request = authorizedRequest(for: parts)
-        let data = try await boundedHTTPSData(session: session, request: request, delegate: NoRedirects())
-        return try Self.decode(data)
+        async let data = get(trending ? "trending/all/week" : "search/multi",
+                             query: trending ? [] : [.init(name: "query", value: query),
+                                                     .init(name: "include_adult", value: String(includeAdult))])
+        async let movies = taxonomy(.movie)
+        async let tv = taxonomy(.tv)
+        return try await Self.decode(data, directories: [.movie: movies ?? [], .tv: tv ?? []])
     }
 
     func homeShelves() async throws -> [CatalogIdentityShelf] {
+        async let movieDirectory = taxonomy(.movie)
+        async let tvDirectory = taxonomy(.tv)
+        let directories: [CatalogScope: [CatalogFacet]] = await [.movie: movieDirectory ?? [], .tv: tvDirectory ?? []]
         let shelves = await withTaskGroup(of: (Int, CatalogIdentityShelf?).self) { group in
             for (index, shelf) in Shelf.allCases.enumerated() {
                 group.addTask {
-                    var parts = URLComponents(string: "https://api.themoviedb.org/3/\(shelf.path)")!
-                    parts.queryItems = [.init(name: "language", value: "ru-RU")] + shelf.extraQuery
-                    let request = authorizedRequest(for: parts)
-                    guard let data = try? await boundedHTTPSData(session: session, request: request, delegate: NoRedirects()),
-                          let items = try? Self.decode(data, defaultMediaType: shelf.defaultKind, isAnimeShelf: shelf == .anime),
+                    var query: [URLQueryItem] = []
+                    if shelf == .anime {
+                        guard let animation = Self.animation(in: directories[.tv] ?? []) else { return (index, nil) }
+                        query = [.init(name: "with_genres", value: String(animation)),
+                                 .init(name: "with_original_language", value: "ja")]
+                    }
+                    guard let data = try? await get(shelf.path, query: query),
+                          let items = try? Self.decode(data, defaultMediaType: shelf.defaultKind, isAnimeShelf: shelf == .anime,
+                                                       directories: directories),
                           !items.isEmpty else {
                         return (index, nil)
                     }
@@ -405,6 +400,115 @@ struct TMDBCatalog {
         try Task.checkCancellation()
         guard !shelves.isEmpty else { throw MediaLocationError.invalidCatalog }
         return shelves
+    }
+
+    func fetchTaxonomy(_ scope: CatalogScope) async throws -> CatalogTaxonomy {
+        async let genres = get("genre/\(scope.rawValue)/list")
+        async let certifications = get("certification/\(scope.rawValue)/list")
+        struct GenreList: Decodable { struct Genre: Decodable { let id: Int; let name: String }; let genres: [Genre] }
+        struct CertificationList: Decodable {
+            struct Entry: Decodable { let certification: String; let order: Int }
+            let certifications: [String: [Entry]]
+        }
+        let facets = try await JSONDecoder().decode(GenreList.self, from: genres).genres.compactMap { genre -> CatalogFacet? in
+            guard genre.id > 0, let title = CatalogIdentity.nonblank(genre.name) else { return nil }
+            return .init(id: .init(scope: scope, value: genre.id), title: title, kind: .genre)
+        }
+        guard !facets.isEmpty else { throw MediaLocationError.invalidCatalog }
+        let ratings = try await JSONDecoder().decode(CertificationList.self, from: certifications).certifications["RU"] ?? []
+        return CatalogTaxonomy(facets: facets, ratings: ratings.sorted { $0.order < $1.order }
+            .compactMap { Self.regionalRating($0.certification, scope: scope) })
+    }
+
+    func filtered(query: String, scope: CatalogScope, facets: Set<CatalogFacet.ID>,
+                  rating: CatalogClassification.AgeRating?, policy: CatalogAgePolicy) async throws -> [LibraryItem] {
+        let path = "\(query.isEmpty ? "discover" : "search")/\(scope.rawValue)"
+        var params = [URLQueryItem(name: "include_adult", value: String(policy.showAdult))]
+        if query.isEmpty {
+            if !facets.isEmpty {
+                let ids = facets.map(\.value).sorted().map(String.init).joined(separator: ",")
+                params.append(.init(name: "with_genres", value: ids))
+            }
+            if scope == .movie, let rating, policy.unknown != .only {
+                params += [.init(name: "certification_country", value: "RU"),
+                           .init(name: "certification", value: rating.code)]
+            }
+        } else {
+            params.append(.init(name: "query", value: query))
+        }
+        async let data = get(path, query: params)
+        async let directory = taxonomy(scope)
+        return try await Self.decode(data, defaultMediaType: scope.rawValue, directories: [scope: directory ?? []]).filter {
+            facets.isSubset(of: $0.catalogClassification?.facets ?? [])
+        }
+    }
+
+    /// Search and TV Discover do not accept regional rating filters. Resolve
+    /// certifications only for the bounded result page, with four in flight.
+    func applyingRegionalRatings(_ items: [LibraryItem], scope: CatalogScope) async -> [LibraryItem] {
+        var result: [LibraryItem] = []
+        for start in stride(from: 0, to: items.count, by: 4) {
+            if Task.isCancelled { break }
+            let batch = await withTaskGroup(of: (Int, LibraryItem).self) { group in
+                for index in start..<min(start + 4, items.count) {
+                    let item = items[index]
+                    group.addTask { (index, await withRegionalRatings(item, scope: scope)) }
+                }
+                var rows: [(Int, LibraryItem)] = []
+                for await row in group { rows.append(row) }
+                return rows.sorted { $0.0 < $1.0 }.map(\.1)
+            }
+            result += batch
+        }
+        return result
+    }
+
+    private func withRegionalRatings(_ item: LibraryItem, scope: CatalogScope) async -> LibraryItem {
+        struct TV: Decodable {
+            struct Entry: Decodable { let iso_3166_1: String; let rating: String }
+            let results: [Entry]
+        }
+        struct Movie: Decodable {
+            struct Entry: Decodable {
+                struct Release: Decodable { let certification: String }
+                let iso_3166_1: String
+                let release_dates: [Release]
+            }
+            let results: [Entry]
+        }
+        guard let id = item.catalogTMDBID, let data = try? await get("\(scope.rawValue)/\(id)/\(scope == .movie ? "release_dates" : "content_ratings")")
+        else { return item }
+        let codes: [String]
+        if scope == .movie {
+            guard let rows = try? JSONDecoder().decode(Movie.self, from: data).results else { return item }
+            codes = rows.filter { $0.iso_3166_1 == "RU" }.flatMap { $0.release_dates.map(\.certification) }
+        } else {
+            guard let rows = try? JSONDecoder().decode(TV.self, from: data).results else { return item }
+            codes = rows.filter { $0.iso_3166_1 == "RU" }.map(\.rating)
+        }
+        let ratings = Set(codes.compactMap { Self.regionalRating($0, scope: scope) }).sorted { $0.code < $1.code }
+        guard let classification = CatalogClassification(ageRatings: ratings, regionalRatingChecked: true) else { return item }
+        var copy = item
+        copy.catalogClassification = item.catalogClassification?.merging(classification) ?? classification
+        return copy
+    }
+
+    private static func regionalRating(_ code: String, scope: CatalogScope) -> CatalogClassification.AgeRating? {
+        guard let code = CatalogIdentity.nonblank(code), code != "NR" else { return nil }
+        return .init(system: scope == .movie ? .tmdbMovieRU : .tmdbTVRU, code: code)
+    }
+
+    private func taxonomy(_ scope: CatalogScope) async -> [CatalogFacet]? {
+        let cache = CatalogTaxonomyCache.shared
+        if let saved = await cache.cached(scope) { return saved.facets }
+        return try? await cache.refresh(scope) { try await fetchTaxonomy(scope) }.facets
+    }
+
+    private func get(_ path: String, query: [URLQueryItem] = []) async throws -> Data {
+        var parts = URLComponents(string: "https://api.themoviedb.org/3/\(path)")!
+        parts.queryItems = [.init(name: "language", value: "ru-RU")] + query
+        parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return try await boundedHTTPSData(session: session, request: authorizedRequest(for: parts), delegate: NoRedirects())
     }
 
     func externalIMDbID(tmdbID: Int, isSeries: Bool) async -> String? {
@@ -450,7 +554,8 @@ struct TMDBCatalog {
         return request
     }
 
-    static func decode(_ data: Data, defaultMediaType: String? = nil, isAnimeShelf: Bool = false) throws -> [LibraryItem] {
+    static func decode(_ data: Data, defaultMediaType: String? = nil, isAnimeShelf: Bool = false,
+                       directories: [CatalogScope: [CatalogFacet]] = [:]) throws -> [LibraryItem] {
         struct Result: Decodable {
             let id: Int
             let media_type: String?
@@ -466,24 +571,29 @@ struct TMDBCatalog {
             let first_air_date: String?
             let vote_average: Double?
             let origin_country: CatalogClassification.Field<[String]>?
+            let adult: Bool?
         }
         struct Response: Decodable { let results: [Result] }
-        return try JSONDecoder().decode(Response.self, from: data).results.compactMap {
-            guard let mediaType = $0.media_type ?? defaultMediaType,
-                  ["movie", "tv"].contains(mediaType),
-                  let title = $0.title ?? $0.name else { return nil }
-            let isAnime = isAnimeShelf || ($0.genre_ids?.contains(16) == true && mediaType == "tv")
-            return LibraryItem(id: "tmdb:\(mediaType):\($0.id)", title: title,
-                               overview: MetadataTextCleaner.clean($0.overview), poster: artwork($0.poster_path, width: 342),
+        let names = directories.mapValues { Dictionary(uniqueKeysWithValues: $0.map { ($0.id.value, $0.title) }) }
+        let animation = animation(in: directories[.tv] ?? [])
+        return try JSONDecoder().decode(Response.self, from: data).results.compactMap { row in
+            guard let mediaType = row.media_type ?? defaultMediaType,
+                  let scope = CatalogScope(rawValue: mediaType), scope != .anime,
+                  let title = row.title ?? row.name else { return nil }
+            let isAnime = isAnimeShelf || (scope == .tv && animation.map { row.genre_ids?.contains($0) == true } == true)
+            let facets = row.genre_ids.map { Set($0.map { CatalogFacet.ID(scope: scope, value: $0) }) }
+            return LibraryItem(id: "tmdb:\(mediaType):\(row.id)", title: title,
+                               overview: MetadataTextCleaner.clean(row.overview), poster: artwork(row.poster_path, width: 342),
                                kind: mediaType == "movie" ? .movie : .series,
                                anime: isAnime ? true : nil,
-                               year: ($0.release_date ?? $0.first_air_date).flatMap { Int($0.prefix(4)) },
-                               rating: $0.vote_average, originalTitle: $0.original_title ?? $0.original_name,
-                                backdrop: artwork($0.backdrop_path, width: 780),
-                                genres: $0.genre_ids?.compactMap { genreNames[$0] },
-                                catalogTMDBID: $0.id,
+                                year: (row.release_date ?? row.first_air_date).flatMap { Int($0.prefix(4)) },
+                                rating: row.vote_average, originalTitle: row.original_title ?? row.original_name,
+                                 backdrop: artwork(row.backdrop_path, width: 780),
+                                 genres: row.genre_ids?.compactMap { names[scope]?[$0] },
+                                 catalogTMDBID: row.id,
                                 catalogClassification: CatalogClassification(
-                                    countries: ($0.origin_country?.value ?? []).compactMap(CatalogClassification.Country.init)
+                                     countries: (row.origin_country?.value ?? []).compactMap(CatalogClassification.Country.init),
+                                     facets: facets, adult: row.adult
                                 ))
         }
     }
@@ -494,15 +604,10 @@ struct TMDBCatalog {
         return "https://image.tmdb.org/t/p/w\(width)\(path)"
     }
 
-    private static let genreNames = [
-        12: "Приключения", 14: "Фэнтези", 16: "Анимация", 18: "Драма", 27: "Ужасы",
-        28: "Боевик", 35: "Комедия", 36: "История", 37: "Вестерн", 53: "Триллер",
-        80: "Криминал", 99: "Документальный", 878: "Фантастика", 9648: "Детектив",
-        10402: "Музыка", 10749: "Мелодрама", 10751: "Семейный", 10752: "Военный",
-        10759: "Боевик и приключения", 10762: "Детский", 10763: "Новости", 10764: "Реалити",
-        10765: "Фантастика и фэнтези", 10766: "Мыльная опера", 10767: "Ток-шоу",
-        10768: "Война и политика", 10770: "Телефильм"
-    ]
+    // Only used for the existing animation shelf; filters use the provider IDs.
+    private static func animation(in facets: [CatalogFacet]) -> Int? {
+        facets.first { ["мультфильм", "анимация", "animation"].contains($0.title.lowercased()) }?.id.value
+    }
 
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

@@ -238,7 +238,10 @@ final class CatalogIdentityTests: XCTestCase {
         let request = try ShikimoriCatalog.request(shelf: .season, year: 2026)
         let body = try XCTUnwrap(request.httpBody)
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(payload["variables"] as? [String: String], ["order": "popularity", "season": "2026"])
+        let variables = try XCTUnwrap(payload["variables"] as? [String: Any])
+        XCTAssertEqual(variables["order"] as? String, "popularity")
+        XCTAssertEqual(variables["season"] as? String, "2026")
+        XCTAssertEqual(variables["censored"] as? Bool, true)
         XCTAssertEqual(request.url?.host, "shikimori.io")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
     }

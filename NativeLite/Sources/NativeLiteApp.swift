@@ -38,6 +38,10 @@ private struct LibraryScreen: View {
     @AppStorage("ux-rotation-locked-v1") private var rotationLocked = true
     @AppStorage("auto_next_episode") private var autoplay = true
     @AppStorage("player-hide-controls-v1") private var autoHidePlayerControls = true
+    @AppStorage("catalog-show-adult-v1") private var showAdult = false
+    @AppStorage("catalog-unrated-v1") private var unrated = CatalogAgePolicy.Unknown.include
+    @AppStorage("catalog-provider-filters-v1") private var storedCatalogFilters = Data()
+    @AppStorage("search-provider-filters-v1") private var storedSearchFilters = Data()
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
@@ -93,6 +97,12 @@ private struct LibraryScreen: View {
 
     @State private var searchResults: [LibraryItem] = []
     @State private var searchResultsQuery: String?
+    @State private var recentSearches: [SearchSnapshot] = []
+    @State private var searchFilters = CatalogFilters()
+    @State private var browseFilters = CatalogFilters()
+    @State private var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
+    @State private var filteredHome = FilteredHome()
+    @State private var searchFailure: String?
     @State private var searchLoading = false
     @State private var searchReload = UUID()
 
@@ -117,14 +127,64 @@ private struct LibraryScreen: View {
     private var homeRefreshID: RefreshID {
         RefreshID(query: "", feeds: feedURLs, addons: addons, shikimori: shikimoriEnabled,
                   anilibria: aniLibriaEnabled, cinemeta: cinemetaEnabled, tmdb: tmdbEnabled,
-                  prelinger: prelingerEnabled, openCinema: openCinemaEnabled, reload: homeReload)
+                   prelinger: prelingerEnabled, openCinema: openCinemaEnabled, reload: homeReload,
+                   agePolicy: agePolicy)
     }
 
     private var searchRefreshID: RefreshID {
         RefreshID(query: searchQuery.trimmingCharacters(in: .whitespacesAndNewlines), feeds: feedURLs,
                   addons: addons, shikimori: shikimoriEnabled, anilibria: aniLibriaEnabled,
                   cinemeta: cinemetaEnabled, tmdb: tmdbEnabled, prelinger: prelingerEnabled,
-                  openCinema: openCinemaEnabled, reload: searchReload)
+                   openCinema: openCinemaEnabled, reload: searchReload, agePolicy: agePolicy)
+    }
+
+    private var agePolicy: CatalogAgePolicy { .init(showAdult: showAdult, unknown: unrated) }
+
+    private var metadataScopes: [CatalogScope] {
+        CatalogScope.allCases.filter { $0 == .anime ? shikimoriEnabled : (tmdbEnabled || !tmdbToken.isEmpty) }
+    }
+
+    private var browseScope: CatalogScope? {
+        switch category {
+        case .movies: .movie
+        case .series: .tv
+        case .anime: .anime
+        default: nil
+        }
+    }
+
+    private var browseRequest: FilterRequest? {
+        guard category != .favorites, category != .archive else { return nil }
+        return filterRequest(scope: browseScope ?? browseFilters.format?.scope, filters: catalogFilterBinding.wrappedValue)
+    }
+
+    private var searchRequest: FilterRequest? {
+        filterRequest(scope: searchFilters.format?.scope, filters: searchFilters)
+    }
+
+    private func filterRequest(scope: CatalogScope?, filters: CatalogFilters) -> FilterRequest? {
+        let scopes = scope.map { [$0].filter(metadataScopes.contains) } ?? metadataScopes
+        let needsProvider = filters.format != nil || !filters.providerFacets.isEmpty || filters.ageRating != nil ||
+            agePolicy != CatalogAgePolicy(showAdult: false, unknown: .include)
+        guard !scopes.isEmpty, needsProvider else { return nil }
+        let facets = filters.facetIDs.filter { scopes.contains($0.scope) }
+        let rating = agePolicy.unknown == .only ? nil : filters.ageRating.flatMap { rating in
+            rating.scope.map(scopes.contains) == true ? rating : nil
+        }
+        return .init(scopes: scopes, facets: facets, rating: rating, policy: agePolicy)
+    }
+
+    private var catalogFilterBinding: Binding<CatalogFilters> {
+        Binding(get: {
+            guard let scope = browseScope else { return browseFilters }
+            var value = browseFilters
+            value.format = nil
+            value.providerFacets = value.providerFacets.filter { $0.id.scope == scope }
+            if value.ageRating?.scope != scope || unrated == .only { value.ageRating = nil }
+            return value
+        }, set: { value in
+            browseFilters = value
+        })
     }
 
     private var onlineConfig: OnlineResolver.Configuration {
@@ -147,15 +207,19 @@ private struct LibraryScreen: View {
         TabView(selection: $selectedTab) {
             NavigationStack(path: $catalogPath) {
                 LiteCatalogScreen(
-                    items: homeItems,
-                    loading: homeLoading,
-                    messages: homeMessages,
+                    items: browseRequest == nil ? homeItems : filteredHome.request == browseRequest ? filteredHome.items : [],
+                    loading: browseRequest == nil ? homeLoading : filteredHome.request != browseRequest,
+                    messages: browseRequest == nil ? homeMessages : filteredHome.messages,
                     category: $category,
                     saved: saved,
                     history: history,
                     artwork: artwork(for:),
                     onReload: { homeReload = UUID() },
-                    onOpenSearch: { selectedTab = 1 }
+                    onOpenSearch: { selectedTab = 1 },
+                    catalogFilters: catalogFilterBinding,
+                    remoteScopes: browseScope.map { [$0].filter(metadataScopes.contains) } ?? metadataScopes,
+                    taxonomies: taxonomies,
+                    agePolicy: agePolicy
                 )
                 .navigationDestination(for: MediaDetailRoute.self) { route in
                     detail(route.item, episode: route.episodeID, backTitle: "Каталог")
@@ -180,7 +244,9 @@ private struct LibraryScreen: View {
                     onBrowseCategory: { selected in
                         category = selected
                         selectedTab = 0
-                    }
+                    },
+                    filters: $searchFilters, remoteScopes: metadataScopes, taxonomies: taxonomies, failure: searchFailure,
+                    agePolicy: agePolicy
                 ) { item in detail(item, backTitle: "Поиск") }
             }
             .uxTabSurface()
@@ -227,6 +293,24 @@ private struct LibraryScreen: View {
         .onChange(of: historyData, initial: true) { _, data in
             history = (try? JSONDecoder().decode([WatchRecord].self, from: data)) ?? []
         }
+        .onChange(of: storedSearchFilters, initial: true) { _, data in
+            searchFilters = (try? JSONDecoder().decode(CatalogFilters.self, from: data)) ?? .init()
+        }
+        .onChange(of: storedCatalogFilters, initial: true) { _, data in
+            browseFilters = (try? JSONDecoder().decode(CatalogFilters.self, from: data)) ?? .init()
+        }
+        .onChange(of: searchFilters) { _, value in
+            if let data = try? JSONEncoder().encode(value) { storedSearchFilters = data }
+        }
+        .onChange(of: browseFilters) { _, value in
+            if let data = try? JSONEncoder().encode(value) { storedCatalogFilters = data }
+        }
+        .onChange(of: unrated, initial: true) { _, value in
+            if value == .only {
+                searchFilters.ageRating = nil
+                browseFilters.ageRating = nil
+            }
+        }
         .task { await XrayCoreService.shared.autoStartIfNeeded() }
         .onReceive(XrayCoreService.shared.$activeHTTPPort) { port in
             guard xrayPort != port else { return }
@@ -238,7 +322,9 @@ private struct LibraryScreen: View {
             }
         }
         .task(id: homeRefreshID) { await loadHomeCatalog() }
-        .task(id: searchRefreshID) { await loadSearchCatalog() }
+        .task(id: SearchKey(refresh: searchRefreshID, filter: searchRequest)) { await loadSearchCatalog() }
+        .task(id: BrowseKey(reload: homeReload, filter: browseRequest)) { await loadFilteredHome() }
+        .task(id: homeRefreshID) { await loadTaxonomies() }
         #if NATIVE_TORRENT
         .fileImporter(isPresented: $importingTorrent, allowedContentTypes: [UTType(filenameExtension: "torrent") ?? .data]) { result in
             do {
@@ -716,6 +802,15 @@ private struct LibraryScreen: View {
 
     private var catalogsSettingsView: some View {
         UXSettingsPage("Каталоги") {
+            UXSettingsSection("Поиск и контент") {
+                Toggle("Показывать контент для взрослых", isOn: $showAdult).uxSettingInsets()
+                UXRule()
+                Picker("Без возрастной маркировки", selection: $unrated) {
+                    ForEach(CatalogAgePolicy.Unknown.allCases, id: \.self) { option in
+                        Text(option.title).tag(option)
+                    }
+                }.uxSettingInsets()
+            }
             UXSettingsSection("Основные каталоги") {
                 Toggle("TMDB", isOn: $tmdbEnabled).uxSettingInsets()
                 UXRule()
@@ -1008,7 +1103,9 @@ private struct LibraryScreen: View {
     @MainActor
     private func loadSearchCatalog() async {
         let wanted = searchRefreshID
+        let key = SearchKey(refresh: wanted, filter: searchRequest)
         let q = wanted.query
+        searchFailure = nil
         guard !CatalogTitleSearch.tokens(q).isEmpty else {
             searchResults = []
             searchResultsQuery = q.isEmpty ? nil : q
@@ -1016,20 +1113,115 @@ private struct LibraryScreen: View {
             return
         }
         searchLoading = true
+        searchResultsQuery = nil
         do { try await Task.sleep(for: .milliseconds(250)) }
         catch { return }
-        guard !Task.isCancelled, wanted == searchRefreshID else { return }
-        let result = await fetchBatches(wanted: wanted, search: q) { items in
-            guard !Task.isCancelled, wanted == searchRefreshID else { return }
-            if searchResultsQuery != q || searchResults != items {
-                searchResults = items
-                searchResultsQuery = q
-            }
+        guard !Task.isCancelled, key == SearchKey(refresh: searchRefreshID, filter: searchRequest) else { return }
+        if let cached = recentSearches.first(where: { $0.request == key && $0.expires > .now }) {
+            searchResults = cached.items
+            searchResultsQuery = q
+            searchLoading = false
+            return
         }
-        guard !Task.isCancelled, wanted == searchRefreshID else { return }
-        searchResults = result.items
+        let outcome: (items: [LibraryItem], messages: [String])
+        if let filter = key.filter {
+            outcome = await fetchFiltered(filter, query: q)
+        } else {
+            let result = await fetchBatches(wanted: wanted, search: q) { items in
+                guard !Task.isCancelled, key == SearchKey(refresh: searchRefreshID, filter: searchRequest) else { return }
+                if searchResultsQuery != q || searchResults != items {
+                    searchResults = items
+                    searchResultsQuery = q
+                }
+            }
+            outcome = (result.items, result.messages)
+        }
+        guard !Task.isCancelled, key == SearchKey(refresh: searchRefreshID, filter: searchRequest) else { return }
+        searchResults = outcome.items
         searchResultsQuery = q
         searchLoading = false
+        if outcome.items.isEmpty, key.filter != nil { searchFailure = outcome.messages.first }
+        if outcome.messages.isEmpty || !outcome.items.isEmpty {
+            recentSearches.removeAll { $0.request == key || $0.expires <= .now }
+            recentSearches.insert(.init(request: key, items: outcome.items, expires: .now.addingTimeInterval(120)), at: 0)
+            if recentSearches.count > 8 { recentSearches.removeLast() }
+        }
+    }
+
+    @MainActor
+    private func loadTaxonomies() async {
+        let scopes = metadataScopes
+        let tmdb = TMDBCatalog(session: Self.session, token: tmdbToken)
+        let shiki = ShikimoriCatalog(session: Self.session)
+        let cache = CatalogTaxonomyCache.shared
+        for scope in scopes {
+            let cached = await cache.cached(scope)
+            guard !Task.isCancelled, scopes == metadataScopes else { return }
+            taxonomies[scope] = cached
+        }
+        await withTaskGroup(of: (CatalogScope, CatalogTaxonomy?).self) { group in
+            for scope in scopes {
+                group.addTask {
+                    let value = try? await cache.refresh(scope) {
+                        if scope == .anime { return try await shiki.fetchTaxonomy() }
+                        return try await tmdb.fetchTaxonomy(scope)
+                    }
+                    return (scope, value)
+                }
+            }
+            for await (scope, value) in group {
+                guard !Task.isCancelled, scopes == metadataScopes else { return }
+                if let value { taxonomies[scope] = value }
+            }
+        }
+    }
+
+    @MainActor
+    private func loadFilteredHome() async {
+        guard let filter = browseRequest else { filteredHome = .init(); return }
+        let reload = homeReload
+        filteredHome = .init()
+        let result = await fetchFiltered(filter, query: "")
+        guard !Task.isCancelled, filter == browseRequest, reload == homeReload else { return }
+        filteredHome = .init(request: filter, items: result.items, messages: result.messages)
+    }
+
+    private func fetchFiltered(_ filter: FilterRequest, query: String) async -> (items: [LibraryItem], messages: [String]) {
+        let tmdb = TMDBCatalog(session: Self.session, token: tmdbToken)
+        let shiki = ShikimoriCatalog(session: Self.session)
+        return await withTaskGroup(of: CatalogBatch.self) { group in
+            for (index, scope) in filter.scopes.enumerated() {
+                group.addTask { await Self.catalogBatch(name: scope.title, rank: index) {
+                    let facets = filter.facets.filter { $0.scope == scope }
+                    let rating = filter.rating?.scope == scope ? filter.rating : nil
+                    let fetch: (String) async throws -> [LibraryItem] = { term in
+                        if scope == .anime {
+                            return try await shiki.filtered(query: term, facets: facets, rating: rating, policy: filter.policy)
+                        }
+                        return try await tmdb.filtered(query: term, scope: scope, facets: facets, rating: rating, policy: filter.policy)
+                    }
+                    let rows = try await CatalogTitleSearch.load(query: query, recovery: !query.isEmpty, fetch: fetch)
+                    let ranked = query.isEmpty ? rows : CatalogTitleSearch.rank(rows, query: query)
+                    let requiresRatings = rating != nil || filter.policy.unknown != .include
+                    let classified = scope != .anime && requiresRatings
+                        ? await tmdb.applyingRegionalRatings(Array(ranked.prefix(24)), scope: scope) : ranked
+                    try Task.checkCancellation()
+                    if requiresRatings, scope != .anime, !classified.isEmpty,
+                       classified.allSatisfy({ $0.catalogClassification?.regionalRatingChecked != true }) {
+                        throw MediaLocationError.invalidCatalog
+                    }
+                    return classified.filter { item in
+                        filter.policy.matches(item) && facets.isSubset(of: item.catalogClassification?.facets ?? [])
+                            && (rating.map { item.catalogClassification?.ageRatings.contains($0) == true } ?? true)
+                    }
+                } }
+            }
+            var batches: [CatalogBatch] = []
+            for await batch in group { batches.append(batch) }
+            batches.sort { $0.rank < $1.rank }
+            let items = await Self.catalogCards(base: [], batches: batches, search: query)
+            return (items, batches.compactMap(\.failure))
+        }
     }
 
     private func fetchBatches(wanted: RefreshID, search: String,
@@ -1050,7 +1242,9 @@ private struct LibraryScreen: View {
                         let shelves = try await catalog.homeShelves()
                         return CatalogIdentityShelf.interleaved(shelves)
                     }
-                    return try await catalog.load(query: search)
+                    return try await CatalogTitleSearch.load(query: search, recovery: true) { term in
+                        try await catalog.load(query: term, includeAdult: wanted.agePolicy.showAdult)
+                    }
                 } }
             }
             if wanted.cinemeta {
@@ -1473,6 +1667,35 @@ private struct LibraryScreen: View {
         }
     }
 
+    private struct SearchSnapshot {
+        let request: SearchKey
+        let items: [LibraryItem]
+        let expires: Date
+    }
+
+    private struct FilterRequest: Equatable, Sendable {
+        let scopes: [CatalogScope]
+        let facets: Set<CatalogFacet.ID>
+        let rating: CatalogClassification.AgeRating?
+        let policy: CatalogAgePolicy
+    }
+
+    private struct SearchKey: Equatable {
+        let refresh: RefreshID
+        let filter: FilterRequest?
+    }
+
+    private struct BrowseKey: Equatable {
+        let reload: UUID
+        let filter: FilterRequest?
+    }
+
+    private struct FilteredHome {
+        var request: FilterRequest?
+        var items: [LibraryItem] = []
+        var messages: [String] = []
+    }
+
     private struct RefreshID: Equatable {
         let query: String
         let feeds: [String]
@@ -1484,6 +1707,7 @@ private struct LibraryScreen: View {
         let prelinger: Bool
         let openCinema: Bool
         let reload: UUID
+        let agePolicy: CatalogAgePolicy
     }
 }
 

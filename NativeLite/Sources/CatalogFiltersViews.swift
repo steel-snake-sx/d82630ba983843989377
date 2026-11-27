@@ -4,12 +4,15 @@ struct CatalogFiltersButton: View {
     @Binding var filters: CatalogFilters
     let items: [LibraryItem]
     let identifier: String
+    var remoteScopes: [CatalogScope]? = nil
+    var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
+    var allowsAgeRating = true
     var onOpen: () -> Void = {}
     @State private var presented = false
 
     var body: some View {
         Group {
-            if !filters.isEmpty || !items.isEmpty {
+            if remoteScopes != nil || !filters.isEmpty || !items.isEmpty {
                 let count = filters.labels.count
                 Button {
                     onOpen()
@@ -27,7 +30,8 @@ struct CatalogFiltersButton: View {
             }
         }
         .sheet(isPresented: $presented) {
-            CatalogFiltersSheet(filters: $filters, items: items)
+            CatalogFiltersSheet(filters: $filters, items: items, remoteScopes: remoteScopes, taxonomies: taxonomies,
+                                allowsAgeRating: allowsAgeRating)
         }
     }
 }
@@ -82,21 +86,33 @@ private struct CatalogFiltersSheet: View {
     @Binding private var filters: CatalogFilters
     @State private var draft: CatalogFilters
     let items: [LibraryItem]
+    let remoteScopes: [CatalogScope]?
+    let taxonomies: [CatalogScope: CatalogTaxonomy]
+    let allowsAgeRating: Bool
 
-    init(filters: Binding<CatalogFilters>, items: [LibraryItem]) {
+    init(filters: Binding<CatalogFilters>, items: [LibraryItem], remoteScopes: [CatalogScope]?,
+         taxonomies: [CatalogScope: CatalogTaxonomy], allowsAgeRating: Bool) {
         _filters = filters
         _draft = State(initialValue: filters.wrappedValue)
         self.items = items
+        self.remoteScopes = remoteScopes
+        self.taxonomies = taxonomies
+        self.allowsAgeRating = allowsAgeRating
     }
+
+    private var scope: CatalogScope? { draft.format?.scope ?? (remoteScopes?.count == 1 ? remoteScopes?.first : nil) }
 
     var body: some View {
         let options = CatalogFilters.Options(items: items, including: draft)
+        let formats = remoteScopes.map { scopes in CatalogFilters.Format.allCases.filter { format in
+            format.scope.map(scopes.contains) ?? false
+        } } ?? options.formats
         NavigationStack {
             Form {
                 Section {
-                    if !options.formats.isEmpty {
+                    if !formats.isEmpty, remoteScopes?.count != 1 {
                         CatalogFilterPicker(title: "Тип", anyTitle: "Любой", identifier: "filterFormat",
-                                            selection: $draft.format, options: options.formats, label: \.rawValue)
+                                            selection: $draft.format, options: formats, label: \.rawValue)
                     }
                     if !options.years.isEmpty {
                         NavigationLink {
@@ -108,7 +124,7 @@ private struct CatalogFiltersSheet: View {
                         .accessibilityValue(draft.years.label ?? "Любые")
                         .accessibilityIdentifier("filterYear")
                     }
-                    if !options.genres.isEmpty {
+                    if remoteScopes == nil && !options.genres.isEmpty {
                         NavigationLink {
                             CatalogFilterGenres(genres: options.genres, selection: $draft.genres)
                         } label: {
@@ -129,13 +145,18 @@ private struct CatalogFiltersSheet: View {
                                             optionID: { String(describing: $0) })
                     }
                 }
+                if remoteScopes != nil { providerSections }
                 classificationSection(options)
                 Section {
                     Button("Сбросить всё") { draft = CatalogFilters() }
                         .disabled(draft.isEmpty)
                 } footer: {
                     VStack(alignment: .leading, spacing: 7) {
-                        Text("Фильтры действуют на загруженные карточки. Если у карточки нет выбранного поля, она не попадёт в результаты.")
+                        if remoteScopes == nil {
+                            Text("Фильтры действуют на загруженные карточки. Если у карточки нет выбранного поля, она не попадёт в результаты.")
+                        } else {
+                            Text("Жанры и тематики сочетаются по принципу «все выбранные». TMDB проверяет жанры в результатах поиска по названию.")
+                        }
                         if !options.hasRatings {
                             Text("В этих карточках нет оценок.")
                         }
@@ -158,6 +179,39 @@ private struct CatalogFiltersSheet: View {
             }
         }
         .tint(UXColor.accent)
+        .onChange(of: scope) { _, _ in
+            draft.providerFacets = []
+            draft.ageRating = nil
+            draft.genres = []
+        }
+    }
+
+    @ViewBuilder private var providerSections: some View {
+        if let scope, let taxonomy = taxonomies[scope] {
+            Section(scope.title) {
+                ForEach(CatalogFacet.Kind.allCases, id: \.self) { kind in
+                    let facets = taxonomy.facets.filter { $0.kind == kind }
+                    if !facets.isEmpty {
+                        let count = draft.providerFacets.filter { $0.kind == kind }.count
+                        NavigationLink {
+                            CatalogProviderFacetList(kind: kind, facets: facets, selection: $draft.providerFacets)
+                        } label: {
+                            CatalogFilterFacetLabel(title: kind.title, value: count == 0 ? "Любые" : "Выбрано: \(count)")
+                        }
+                        .accessibilityIdentifier(kind == .genre ? "filterGenre" : "filterFacet-\(kind.rawValue)")
+                    }
+                }
+                if allowsAgeRating && !taxonomy.ratings.isEmpty {
+                    CatalogFilterPicker(title: "Возрастная маркировка", anyTitle: "Любая", identifier: "filterAgeRating",
+                                        selection: $draft.ageRating, options: taxonomy.ratings, label: \.title)
+                }
+            }
+        } else {
+            Section("Справочник провайдера") {
+                Text(scope == nil ? "Выберите фильмы, сериалы или аниме." : "Справочник пока недоступен.")
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func classificationSection(_ options: CatalogFilters.Options) -> some View {
@@ -167,7 +221,7 @@ private struct CatalogFiltersSheet: View {
                 CatalogFilterPicker(title: "Страна происхождения", anyTitle: "Любая", identifier: "filterCountry",
                                     selection: $draft.country, options: options.countries, label: \.title)
             }
-            if !options.ageRatings.isEmpty {
+            if remoteScopes == nil && !options.ageRatings.isEmpty {
                 CatalogFilterPicker(title: "Возрастная маркировка", anyTitle: "Любая", identifier: "filterAgeRating",
                                     selection: $draft.ageRating, options: options.ageRatings, label: \.title)
             }
@@ -182,6 +236,27 @@ private struct CatalogFiltersSheet: View {
                     .accessibilityIdentifier("catalogFiltersUnavailableMetadata")
             }
         }
+    }
+}
+
+private struct CatalogProviderFacetList: View {
+    let kind: CatalogFacet.Kind
+    let facets: [CatalogFacet]
+    @Binding var selection: Set<CatalogFacet>
+    @State private var query = ""
+
+    var body: some View {
+        List(facets.filter { query.isEmpty || $0.title.localizedStandardContains(query) }) { facet in
+            let existing = selection.first { $0.id == facet.id }
+            CatalogFilterOption(title: facet.title, selected: existing != nil,
+                                identifier: "providerFacet-\(facet.id.value)") {
+                if let existing { selection.remove(existing) }
+                else { selection.insert(facet) }
+            }
+        }
+        .searchable(text: $query, prompt: "Найти категорию")
+        .navigationTitle(kind.title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

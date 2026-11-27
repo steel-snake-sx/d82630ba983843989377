@@ -46,9 +46,36 @@ struct ShikimoriCatalog {
     }
 
     func load(query: String) async throws -> [LibraryItem] {
-        try await CatalogTitleSearch.load(query: query) { term in
+        try await CatalogTitleSearch.load(query: query, recovery: !query.isEmpty) { term in
             try await fetch(Self.request(query: term))
         }
+    }
+
+    func filtered(query: String, facets: Set<CatalogFacet.ID>, rating: CatalogClassification.AgeRating?,
+                  policy: CatalogAgePolicy) async throws -> [LibraryItem] {
+        try await fetch(Self.request(query: query, facets: facets, rating: rating?.shikimoriValue,
+                                     censored: !policy.showAdult))
+    }
+
+    func fetchTaxonomy() async throws -> CatalogTaxonomy {
+        struct Envelope: Decodable {
+            struct Payload: Decodable {
+                struct Row: Decodable { let id: String; let name: String; let russian: String; let kind: String }
+                let genres: [Row]
+            }
+            let data: Payload
+        }
+        let request = try Self.graphQL("""
+            { genres(entryType: Anime) { id name russian kind } }
+            """)
+        let rows = try JSONDecoder().decode(Envelope.self, from: await boundedHTTPSData(session: session, request: request))
+        let facets = rows.data.genres.compactMap { row -> CatalogFacet? in
+            guard let id = Int(row.id), id > 0, let kind = CatalogFacet.Kind(rawValue: row.kind),
+                  let title = CatalogIdentity.nonblank(row.russian) ?? CatalogIdentity.nonblank(row.name) else { return nil }
+            return .init(id: .init(scope: .anime, value: id), title: title, kind: kind)
+        }
+        guard !facets.isEmpty else { throw MediaLocationError.invalidCatalog }
+        return .init(facets: facets, ratings: CatalogClassification.AgeRating.shikimoriOptions)
     }
 
     func homeShelves(year: Int = Calendar(identifier: .gregorian)
@@ -79,14 +106,20 @@ struct ShikimoriCatalog {
         try Self.decode(await boundedHTTPSData(session: session, request: request))
     }
 
-    static func request(query: String = "", shelf: Shelf? = nil, year: Int? = nil) throws -> URLRequest {
+    private static func graphQL(_ query: String, variables: [String: Any] = [:]) throws -> URLRequest {
         var request = URLRequest(url: URL(string: "https://shikimori.io/api/graphql")!, timeoutInterval: 15)
         request.httpMethod = "POST"
         request.setValue("iLampa Lite", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["query": query, "variables": variables])
+        return request
+    }
+
+    static func request(query: String = "", shelf: Shelf? = nil, year: Int? = nil,
+                        facets: Set<CatalogFacet.ID> = [], rating: String? = nil, censored: Bool = true) throws -> URLRequest {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let variables: [String: String]
+        var variables: [String: Any] = [:]
         if !text.isEmpty {
             variables = ["search": String(text.prefix(120))]
         } else {
@@ -100,21 +133,21 @@ struct ShikimoriCatalog {
                 variables = ["order": "popularity"]
             }
         }
-        let payload: [String: Any] = [
-            "query": """
-                query AnimeCatalog($search: String, $order: OrderEnum, $season: SeasonString) {
-                    animes(search: $search, order: $order, season: $season, limit: 24, censored: true) {
+        variables["censored"] = censored
+        variables["genre"] = facets.isEmpty ? nil : facets.map(\.value).sorted().map(String.init).joined(separator: ",")
+        variables["rating"] = rating
+        return try graphQL("""
+                query AnimeCatalog($search: String, $order: OrderEnum, $season: SeasonString,
+                                   $genre: String, $rating: RatingString, $censored: Boolean) {
+                    animes(search: $search, order: $order, season: $season, genre: $genre, rating: $rating,
+                           limit: 24, censored: $censored) {
                         id malId name russian english japanese synonyms kind description episodes score rating status
                         airedOn { year } poster { mainUrl }
-                        genres { name russian kind }
+                        genres { id name russian kind }
                         videos { kind url }
                     }
                 }
-                """,
-            "variables": variables
-        ]
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        return request
+                """, variables: variables)
     }
 
     static func decode(_ data: Data) throws -> [LibraryItem] {
@@ -122,7 +155,7 @@ struct ShikimoriCatalog {
             struct Poster: Decodable { let mainUrl: String? }
             struct Date: Decodable { let year: Int? }
             struct Video: Decodable { let kind: String?; let url: String? }
-            struct Genre: Decodable { let name: String?; let russian: String?; let kind: String? }
+            struct Genre: Decodable { let id: String?; let name: String?; let russian: String?; let kind: String? }
             let id: String
             let malId: String?
             let name: String
@@ -156,7 +189,13 @@ struct ShikimoriCatalog {
                 .compactMap { $0.url.flatMap(httpsURL)?.absoluteString }.first
             let classification = CatalogClassification(
                 ageRatings: [CatalogClassification.AgeRating.shikimori(row.rating?.value)].compactMap { $0 },
-                shikimoriStatus: CatalogClassification.ReleaseStatus.shikimori(row.status?.value)
+                shikimoriStatus: CatalogClassification.ReleaseStatus.shikimori(row.status?.value),
+                facets: row.genres.map { Set($0.compactMap { genre in
+                    guard let id = genre.id.flatMap({ Int($0) }), id > 0 else { return nil }
+                    return CatalogFacet.ID(scope: .anime, value: id)
+                }) },
+                adult: row.rating?.value == "rx" ? true : nil,
+                regionalRatingChecked: row.rating?.value != nil ? true : nil
             )
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.malId.flatMap { Int($0) },
                                                        fallback: "shiki:\(id)"),
@@ -402,7 +441,7 @@ struct AniLibriaSource {
     static func decodeCatalog(_ data: Data, root: String = AniLibriaSource.root) throws -> [LibraryItem] {
         struct Release: Decodable {
             struct Poster: Decodable { let src: String? }
-            struct AgeRating: Decodable { let label: String? }
+            struct AgeRating: Decodable { let label: String?; let is_adult: Bool? }
             struct Genre: Decodable { let name: String? }
             let id: Int
             let year: Int?
@@ -431,6 +470,7 @@ struct AniLibriaSource {
             let aliases = [alternative].compactMap { $0 } + row.name.aliases.filter { $0 != alternative }
             let classification = CatalogClassification(
                 ageRatings: [CatalogClassification.AgeRating.aniLibria(row.age_rating?.value?.label)].compactMap { $0 },
+                adult: row.age_rating?.value?.is_adult,
                 aniLibriaOngoing: row.is_ongoing?.value
             )
             return LibraryItem(id: LibraryItem.animeID(mal: kind == nil ? nil : row.mal?.id,

@@ -2,6 +2,39 @@ import XCTest
 @testable import NativeLite
 
 final class CatalogFiltersTestsMetadata: XCTestCase {
+    func testProviderFacetsAreNamespacedAndConjunctive() throws {
+        let genre = CatalogFacet(id: .init(scope: .anime, value: 17), title: "Жанр из API", kind: .genre)
+        let theme = CatalogFacet(id: .init(scope: .anime, value: 998), title: "Новая тема", kind: .theme)
+        let movie = CatalogFacet(id: .init(scope: .movie, value: 17), title: "Кино", kind: .genre)
+        let request = try ShikimoriCatalog.request(query: "Title", facets: [genre.id, theme.id], rating: "r_plus", censored: false)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        let params = try XCTUnwrap(payload["variables"] as? [String: Any])
+        XCTAssertEqual(params["genre"] as? String, "17,998")
+        XCTAssertEqual(params["rating"] as? String, "r_plus")
+        XCTAssertEqual(params["censored"] as? Bool, false)
+        let films = [
+            LibraryItem(id: "match", title: "Title", catalogClassification: .init(facets: [genre.id, theme.id])),
+            LibraryItem(id: "wrong-provider", title: "Title", catalogClassification: .init(facets: [movie.id, theme.id])),
+            LibraryItem(id: "missing-theme", title: "Title", catalogClassification: .init(facets: [genre.id]))
+        ]
+        let selection = CatalogFilters(providerFacets: [genre, theme])
+        XCTAssertEqual(selection.apply(to: films).map(\.id), ["match"])
+        XCTAssertEqual(try JSONDecoder().decode(CatalogFilters.self, from: JSONEncoder().encode(selection)), selection)
+    }
+
+    func testAgePolicyDistinguishesProviderAdultFlagFromClassificationAndFailedLookup() {
+        let r = LibraryItem(id: "r", title: "R", catalogClassification: .init(ageRatings: [.init(system: .mal, code: "R")]))
+        let adult = LibraryItem(id: "adult", title: "Adult", catalogClassification: .init(adult: true))
+        let lookupFailed = LibraryItem(id: "tmdb:tv:1", title: "Failed", catalogTMDBID: 1)
+        let unrated = LibraryItem(id: "tmdb:tv:2", title: "Unrated", catalogTMDBID: 2,
+                                  catalogClassification: .init(regionalRatingChecked: true))
+        let items = [r, adult, lookupFailed, unrated]
+        XCTAssertEqual(items.filter(CatalogAgePolicy(showAdult: false, unknown: .include).matches).map(\.id),
+                       ["r", lookupFailed.id, unrated.id])
+        XCTAssertEqual(items.filter(CatalogAgePolicy(showAdult: true, unknown: .only).matches).map(\.id),
+                       ["adult", unrated.id])
+    }
+
     func testShikimoriRequestsAndDecodesExplicitMALRatingAndStatus() throws {
         let request = try ShikimoriCatalog.request(query: "Frieren")
         let body = try XCTUnwrap(request.httpBody)
@@ -58,8 +91,8 @@ final class CatalogFiltersTestsMetadata: XCTestCase {
         """.utf8))
         XCTAssertEqual(cards.count, 4)
         XCTAssertEqual(cards[0].catalogClassification?.countries.map(\.code), ["GB", "US"])
-        XCTAssertNil(cards[1].catalogClassification)
-        XCTAssertNil(cards[2].catalogClassification)
+        XCTAssertEqual(cards[1].catalogClassification?.adult, false)
+        XCTAssertEqual(cards[2].catalogClassification?.adult, true)
         let options = CatalogFilters.Options(items: cards)
         XCTAssertEqual(Set(options.countries.map(\.code)), ["US", "GB", "JP"])
         XCTAssertTrue(options.ageRatings.isEmpty)

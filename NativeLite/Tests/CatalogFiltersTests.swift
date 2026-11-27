@@ -4,7 +4,7 @@ import XCTest
 final class CatalogFiltersTests: XCTestCase {
     func testCombinedFiltersIntersectAndKeepInputOrder() throws {
         let rows = [
-            LibraryItem(id: "first", title: "First", kind: .movie, year: 2024, rating: 8, genres: ["Sci-Fi"]),
+            LibraryItem(id: "first", title: "First", kind: .movie, year: 2024, rating: 8, genres: ["Фантастика"]),
             LibraryItem(id: "series", title: "Series", kind: .series, year: 2024, rating: 9, genres: ["Фантастика"]),
             LibraryItem(id: "year", title: "Older", kind: .movie, year: 2005, rating: 9, genres: ["Фантастика"]),
             LibraryItem(id: "genre", title: "Drama", kind: .movie, year: 2024, rating: 9, genres: ["Драма"]),
@@ -13,7 +13,7 @@ final class CatalogFiltersTests: XCTestCase {
             LibraryItem(id: "legacy", title: "Legacy")
         ]
         let filters = CatalogFilters(format: .movie, years: .init(from: 2024, through: 2024),
-                                     genres: [try XCTUnwrap(CatalogFilters.Genre("Science Fiction"))], rating: .atLeast(8))
+                                     genres: [try XCTUnwrap(CatalogFilters.Genre("Фантастика"))], rating: .atLeast(8))
         XCTAssertEqual(filters.apply(to: rows).map(\.id), ["first", "last"])
         XCTAssertEqual(CatalogFilters().apply(to: rows), rows)
     }
@@ -33,27 +33,27 @@ final class CatalogFiltersTests: XCTestCase {
 
     func testSearchKeepsTitleRelevanceAndDoesNotAdmitUnrelatedGenreMatches() throws {
         let rows = [
-            LibraryItem(id: "sequel", title: "Синтел: продолжение", year: 2024, originalTitle: "Sintel Returns", genres: ["Fantasy"]),
+            LibraryItem(id: "sequel", title: "Синтел: продолжение", year: 2024, originalTitle: "Sintel Returns", genres: ["Фэнтези"]),
             LibraryItem(id: "noise", title: "Другой фильм", genres: ["Фэнтези"]),
             LibraryItem(id: "exact", title: "Синтел", year: 2010, originalTitle: "Sintel", genres: ["Фэнтези"])
         ]
         let ranked = CatalogTitleSearch.rank(rows, query: "Sintel")
-        let filters = CatalogFilters(genres: [try XCTUnwrap(CatalogFilters.Genre("Fantasy"))])
+        let filters = CatalogFilters(genres: [try XCTUnwrap(CatalogFilters.Genre("Фэнтези"))])
         XCTAssertEqual(filters.apply(to: ranked).map(\.id), ["exact", "sequel"])
         XCTAssertEqual(CatalogFilters(genres: filters.genres, sortOrder: .newest).apply(to: ranked).map(\.id), ["sequel", "exact"])
     }
 
     func testSeveralGenresRequireAllCanonicalMatchesWithoutSplittingCompoundGenres() throws {
         let rows = [
-            LibraryItem(id: "both", title: "Both", genres: ["Sci-Fi", "ДРАМА", "Драма"]),
+            LibraryItem(id: "both", title: "Both", genres: ["Фантастика", "ДРАМА", "Драма"]),
             LibraryItem(id: "one", title: "One", genres: ["Фантастика"]),
             LibraryItem(id: "compound", title: "Compound", genres: ["Фантастика и драма"]),
             LibraryItem(id: "missing", title: "Missing"),
-            LibraryItem(id: "alsoBoth", title: "Also both", genres: ["Drama", "Фантастика"])
+            LibraryItem(id: "alsoBoth", title: "Also both", genres: ["Драма", "Фантастика"])
         ]
-        let sciFi = try XCTUnwrap(CatalogFilters.Genre("Science Fiction"))
+        let sciFi = try XCTUnwrap(CatalogFilters.Genre("ФАНТАСТИКА"))
         let russianSciFi = try XCTUnwrap(CatalogFilters.Genre("Фантастика"))
-        let drama = try XCTUnwrap(CatalogFilters.Genre("Drama"))
+        let drama = try XCTUnwrap(CatalogFilters.Genre("Драма"))
         let genres: Set<CatalogFilters.Genre> = [sciFi, russianSciFi, drama]
         XCTAssertEqual(genres.count, 2)
         XCTAssertEqual(CatalogFilters(genres: genres).apply(to: rows).map(\.id), ["both", "alsoBoth"])
@@ -113,7 +113,7 @@ final class CatalogFiltersTests: XCTestCase {
         let options = CatalogFilters.Options(items: rows)
         XCTAssertEqual(options.formats, [.movie, .series])
         XCTAssertEqual(options.years, [2024, 2010])
-        XCTAssertEqual(Set(options.genres.map(\.title)), ["Фэнтези", "Local Genre", "Action & Adventure", "Боевик"])
+        XCTAssertEqual(Set(options.genres.map(\.title)), ["Fantasy", "ФЭНТЕЗИ", "Local Genre", "Action & Adventure", "Action"])
         XCTAssertEqual(options.ratings, [.rated, .atLeast(6), .atLeast(7)])
         let action = try XCTUnwrap(CatalogFilters.Genre("Action"))
         XCTAssertEqual(CatalogFilters(genres: [action]).apply(to: rows).map(\.id), ["old"])

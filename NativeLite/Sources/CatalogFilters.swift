@@ -1,11 +1,20 @@
 import Foundation
 
 struct CatalogFilters: Equatable {
-    enum Format: String, CaseIterable {
+    enum Format: String, CaseIterable, Codable {
         case movie = "Фильм"
         case series = "Сериал"
         case anime = "Аниме"
         case special = "Спецвыпуск"
+
+        var scope: CatalogScope? {
+            switch self {
+            case .movie: .movie
+            case .series: .tv
+            case .anime: .anime
+            case .special: nil
+            }
+        }
 
         func matches(_ item: LibraryItem) -> Bool {
             switch self {
@@ -17,7 +26,7 @@ struct CatalogFilters: Equatable {
         }
     }
 
-    struct Genre: Hashable {
+    struct Genre: Hashable, Codable {
         let key: String
         let title: String
 
@@ -25,8 +34,8 @@ struct CatalogFilters: Equatable {
             let label = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard !label.isEmpty else { return nil }
             let folded = Self.fold(label)
-            title = Self.localizedAliases[folded] ?? label
-            key = Self.fold(title)
+            title = label
+            key = folded
         }
 
         static func == (lhs: Self, rhs: Self) -> Bool { lhs.key == rhs.key }
@@ -37,28 +46,9 @@ struct CatalogFilters: Equatable {
                           locale: Locale(identifier: "en_US_POSIX"))
         }
 
-        // Curated equivalents of individual genres from the catalog taxonomies.
-        // Leave provider-specific labels and compound genres as supplied.
-        private static let localizedAliases: [String: String] = {
-            let labels: [(String, String)] = [
-                ("Action", "Боевик"), ("Adventure", "Приключения"), ("Animation", "Анимация"),
-                ("Comedy", "Комедия"), ("Crime", "Криминал"), ("Documentary", "Документальный"),
-                ("Drama", "Драма"), ("Family", "Семейный"), ("Fantasy", "Фэнтези"),
-                ("History", "История"), ("Horror", "Ужасы"), ("Music", "Музыка"),
-                ("Mystery", "Детектив"), ("Romance", "Мелодрама"), ("Sci-Fi", "Фантастика"),
-                ("Science Fiction", "Фантастика"), ("Thriller", "Триллер"), ("War", "Военный"),
-                ("Western", "Вестерн")
-            ]
-            var aliases: [String: String] = [:]
-            for (source, localized) in labels {
-                aliases[fold(source)] = localized
-                aliases[fold(localized)] = localized
-            }
-            return aliases
-        }()
     }
 
-    enum Rating: Hashable {
+    enum Rating: Hashable, Codable {
         case rated
         case atLeast(Int)
 
@@ -77,7 +67,7 @@ struct CatalogFilters: Equatable {
         }
     }
 
-    struct YearRange: Equatable {
+    struct YearRange: Equatable, Codable {
         var from: Int?
         var through: Int?
 
@@ -107,7 +97,7 @@ struct CatalogFilters: Equatable {
         }
     }
 
-    enum SortOrder: String, CaseIterable {
+    enum SortOrder: String, CaseIterable, Codable {
         case original = "Исходный порядок"
         case newest = "Сначала новые"
         case oldest = "Сначала старые"
@@ -146,18 +136,22 @@ struct CatalogFilters: Equatable {
     var ageRating: CatalogClassification.AgeRating?
     var releaseStatus: CatalogClassification.ReleaseStatus?
     var sortOrder = SortOrder.original
+    var providerFacets: Set<CatalogFacet> = []
+
+    var facetIDs: Set<CatalogFacet.ID> { Set(providerFacets.map(\.id)) }
 
     var hasFilters: Bool {
         format != nil || !years.isEmpty || !genres.isEmpty || rating != nil ||
-            country != nil || ageRating != nil || releaseStatus != nil
+            country != nil || ageRating != nil || releaseStatus != nil || !providerFacets.isEmpty
     }
     var isEmpty: Bool { !hasFilters && sortOrder == .original }
 
     var labels: [String] {
-        let genreLabel: String? = switch genres.count {
+        let selected = genres.map(\.title) + providerFacets.map(\.title)
+        let genreLabel: String? = switch selected.count {
         case 0: nil
-        case 1...2: genres.map(\.title).sorted().joined(separator: ", ")
-        default: "Жанры: \(genres.count)"
+        case 1...2: selected.sorted().joined(separator: ", ")
+        default: "Категории: \(selected.count)"
         }
         return [format?.rawValue, years.label, genreLabel, rating?.title, country?.title, ageRating?.title, releaseStatus?.title,
                 sortOrder == .original ? nil : sortOrder.rawValue].compactMap { $0 }
@@ -175,6 +169,7 @@ struct CatalogFilters: Equatable {
         if let country, item.catalogClassification?.countries.contains(country) != true { return false }
         if let ageRating, item.catalogClassification?.ageRatings.contains(ageRating) != true { return false }
         if let releaseStatus, item.catalogClassification?.releaseStatus != releaseStatus { return false }
+        if !providerFacets.isEmpty, !facetIDs.isSubset(of: item.catalogClassification?.facets ?? []) { return false }
         return genres.isEmpty || genres.isSubset(of: (item.genres ?? []).compactMap(Genre.init))
     }
 
@@ -260,3 +255,5 @@ struct CatalogFilters: Equatable {
         }
     }
 }
+
+extension CatalogFilters: Codable {}

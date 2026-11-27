@@ -93,10 +93,17 @@ struct LiteCatalogScreen: View {
     let onReload: () -> Void
     let onOpenSearch: () -> Void
     @State private var filtersByCategory: [CatalogCategory: CatalogFilters] = [:]
+    @Binding var catalogFilters: CatalogFilters
+    var remoteScopes: [CatalogScope] = []
+    var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
+    var agePolicy = CatalogAgePolicy(showAdult: false, unknown: .include)
 
     init(items: [LibraryItem], loading: Bool, messages: [String], category: Binding<CatalogCategory>,
          saved: [LibraryItem], history: [WatchRecord], artwork: @escaping (LibraryItem) -> PersonalArtwork?,
-         onReload: @escaping () -> Void, onOpenSearch: @escaping () -> Void) {
+         onReload: @escaping () -> Void, onOpenSearch: @escaping () -> Void,
+         catalogFilters: Binding<CatalogFilters> = .constant(.init()), remoteScopes: [CatalogScope] = [],
+         taxonomies: [CatalogScope: CatalogTaxonomy] = [:],
+         agePolicy: CatalogAgePolicy = .init(showAdult: false, unknown: .include)) {
         self.items = items
         self.loading = loading
         self.messages = messages
@@ -106,18 +113,23 @@ struct LiteCatalogScreen: View {
         self.artwork = artwork
         self.onReload = onReload
         self.onOpenSearch = onOpenSearch
+        _catalogFilters = catalogFilters
+        self.remoteScopes = remoteScopes
+        self.taxonomies = taxonomies
+        self.agePolicy = agePolicy
     }
 
     var body: some View {
         let currentCategory = category
-        let filters = Binding(
+        let remote = currentCategory != .favorites && currentCategory != .archive
+        let filters = remote ? $catalogFilters : Binding(
             get: { filtersByCategory[currentCategory] ?? CatalogFilters() },
             set: { filtersByCategory[currentCategory] = $0.isEmpty ? nil : $0 }
         )
         let selection = filters.wrappedValue
         let candidates = currentCategory == .favorites
             ? saved.map { CatalogIdentity.enriched($0, from: items) }
-            : items.filter(currentCategory.includes)
+            : items.filter { currentCategory.includes($0) && agePolicy.matches($0) }
         let visible = selection.apply(to: candidates)
 
         UXLibraryPage {
@@ -139,7 +151,8 @@ struct LiteCatalogScreen: View {
                 .padding(.top, 10)
                 .padding(.bottom, 8)
 
-            if category == .all, !selection.hasFilters, let record = history.first(where: \.canResume) {
+            if category == .all, !selection.hasFilters,
+               let record = history.first(where: { $0.canResume && agePolicy.matches($0.item) }) {
                 let item = CatalogIdentity.enriched(record.item, from: items)
                 NavigationLink(value: MediaDetailRoute(item, episodeID: record.episodeID)) {
                     CatalogContinueHero(record: record, item: item, artwork: artwork(item))
@@ -149,7 +162,9 @@ struct LiteCatalogScreen: View {
             }
 
             UXLibrarySectionHeader(title: category.sectionTitle) {
-                CatalogFiltersButton(filters: filters, items: candidates, identifier: "catalogFilters")
+                CatalogFiltersButton(filters: filters, items: candidates, identifier: "catalogFilters",
+                                     remoteScopes: remote ? remoteScopes : nil, taxonomies: taxonomies,
+                                     allowsAgeRating: agePolicy.unknown != .only)
             }
             .padding(.bottom, 6)
             if !selection.isEmpty {
@@ -160,7 +175,7 @@ struct LiteCatalogScreen: View {
             }
 
             if category == .all, !selection.hasFilters {
-                let anime = Array(items.lazy.filter(CatalogCategory.anime.includes).prefix(3))
+                let anime = Array(items.lazy.filter { CatalogCategory.anime.includes($0) && agePolicy.matches($0) }.prefix(3))
                 if !anime.isEmpty {
                     UXLibrarySectionHeader(title: "Аниме") {
                         Button { category = .anime } label: { UXLibrarySectionAction("Все") }
@@ -248,11 +263,18 @@ struct LiteSearchScreen<Detail: View>: View {
     @AppStorage(UXSearchHistory.queriesKey) private var queryHistoryData = Data()
     @AppStorage(UXSearchHistory.openedKey) private var openedHistoryData = Data()
     @FocusState private var isFocused: Bool
-    @State private var filters = CatalogFilters()
+    @Binding private var filters: CatalogFilters
+    let remoteScopes: [CatalogScope]
+    let taxonomies: [CatalogScope: CatalogTaxonomy]
+    let failure: String?
+    let agePolicy: CatalogAgePolicy
 
     init(query: Binding<String>, results: [LibraryItem], resultsQuery: String?, loading: Bool,
          artwork: @escaping (LibraryItem) -> PersonalArtwork?, onSubmitSearch: @escaping (String) -> Void,
          onBrowseCategory: ((CatalogCategory) -> Void)? = nil,
+         filters: Binding<CatalogFilters> = .constant(.init()), remoteScopes: [CatalogScope] = [],
+         taxonomies: [CatalogScope: CatalogTaxonomy] = [:], failure: String? = nil,
+         agePolicy: CatalogAgePolicy = .init(showAdult: false, unknown: .include),
          @ViewBuilder detail: @escaping (LibraryItem) -> Detail) {
         _query = query
         self.results = results
@@ -262,6 +284,11 @@ struct LiteSearchScreen<Detail: View>: View {
         self.onSubmitSearch = onSubmitSearch
         self.onBrowseCategory = onBrowseCategory
         self.detail = detail
+        _filters = filters
+        self.remoteScopes = remoteScopes
+        self.taxonomies = taxonomies
+        self.failure = failure
+        self.agePolicy = agePolicy
     }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -423,11 +450,13 @@ struct LiteSearchScreen<Detail: View>: View {
     @ViewBuilder private var searchResults: some View {
         let current = resultsQuery == trimmedQuery
         let busy = loading || !current
-        let candidates = current ? results : []
+        let candidates = current ? results.filter(agePolicy.matches) : []
         let visible = filters.apply(to: candidates)
         let showRatings = filters.sortOrder == .rating || filters.rating != nil
         UXLibrarySectionHeader(title: "Результаты") {
-            CatalogFiltersButton(filters: $filters, items: candidates, identifier: "searchFilters") {
+            CatalogFiltersButton(filters: $filters, items: candidates, identifier: "searchFilters",
+                                 remoteScopes: remoteScopes, taxonomies: taxonomies,
+                                 allowsAgeRating: agePolicy.unknown != .only) {
                 isFocused = false
             }
         }
@@ -449,6 +478,10 @@ struct LiteSearchScreen<Detail: View>: View {
                     }
                 }
             }
+        } else if candidates.isEmpty, let failure {
+            UXLibraryEmpty("Не удалось загрузить результаты", subtitle: failure, symbol: "exclamationmark.triangle")
+        } else if candidates.isEmpty && filters.hasFilters {
+            CatalogFiltersEmpty { filters = CatalogFilters(sortOrder: filters.sortOrder) }
         } else if candidates.isEmpty {
             UXLibraryEmpty("Ничего не найдено", subtitle: "Попробуйте другое название.", symbol: "magnifyingglass")
         } else if visible.isEmpty {
