@@ -159,6 +159,11 @@ struct DisplayQualitySettings: Codable, Equatable, Sendable {
         return allowedHeights(for: source)?.contains(height) ?? true
     }
 
+    func hidesRendition(_ quality: String?) -> Bool {
+        guard hide1080pUltra, DisplayQualityFilter.height(from: quality) == 1080, let quality else { return false }
+        return quality.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains("ultra")
+    }
+
     func allowsLower(for label: String) -> Bool {
         switch rule(for: label).fallback {
         case .inherit: includeNearestLower
@@ -175,11 +180,6 @@ enum DisplayQualityFilter {
     /// Returns `nil` for adaptive master playlists (`"HLS"`, `"Auto"`, unspecified).
     static func height(from label: String?) -> Int? {
         StreamQuality.declaredHeight(of: label)
-    }
-
-    func hidesRendition(_ quality: String?) -> Bool {
-        hide1080pUltra && DisplayQualityFilter.height(from: quality) == 1080
-            && DisplayQualityFilter.renditionKey(quality ?? "").split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains("ultra")
     }
 
     /// Removes duplicate streams (same normalized source, voice, resolution/quality, and canonical URL).
