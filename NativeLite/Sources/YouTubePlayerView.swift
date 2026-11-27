@@ -36,6 +36,7 @@ struct YouTubePlayerView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @AppStorage("auto_next_episode") private var autoNext = true
     @AppStorage("auto_next_duration") private var autoNextDuration = 10
+    @AppStorage("player-hide-controls-v1") private var autoHideControls = true
     @AppStorage("player-subtitle-delay-v1") private var subtitleDelay = 0.0
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
@@ -196,6 +197,9 @@ struct YouTubePlayerView: View {
             }
             .onChange(of: voiceOver) { _, enabled in
                 if enabled { showControls() } else { scheduleHide() }
+            }
+            .onChange(of: autoHideControls) { _, enabled in
+                if enabled { scheduleHide() } else { showControls() }
             }
             .onChange(of: playback.isSwitching) { _, switching in
                 if switching { suspendCountdown(); showControls() }
@@ -787,11 +791,11 @@ struct YouTubePlayerView: View {
 
     private func scheduleHide() {
         hideTask?.cancel()
-        guard controlsVisible, playback.isPlaying, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
+        guard autoHideControls, controlsVisible, playback.isPlaying, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
               !playback.isBuffering, !playback.isSwitching, nextCountdown == nil else { return }
         hideTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
+            guard !Task.isCancelled, autoHideControls, !voiceOver, sheet == nil, !showFineSpeed, scrubTime == nil,
                   playback.isPlaying, !playback.isBuffering, !playback.isSwitching, nextCountdown == nil else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { controlsVisible = false }
         }

@@ -204,7 +204,7 @@ final class UXScreenTests: XCTestCase {
 
     func testSeekToEndAdvancesRealEpisodeOnceAndPreservesSpeed() {
         let app = launch(theme: "dark", extraArguments: ["-auto_next_episode", "YES", "-auto_next_duration", "1",
-                                                        "-UIAccessibilityIsVoiceOverRunning", "YES"])
+                                                         "-player-hide-controls-v1", "NO"])
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 20))
         series.tap()
@@ -273,7 +273,7 @@ final class UXScreenTests: XCTestCase {
     }
 
     func testSharedStreamPickerCommitsOnlyAfterOpeningPausedRendition() {
-        let app = launch(theme: "dark", extraArguments: ["-UIAccessibilityIsVoiceOverRunning", "YES"])
+        let app = launch(theme: "dark", extraArguments: ["-player-hide-controls-v1", "NO"])
         let series = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Кам")).firstMatch
         XCTAssertTrue(series.waitForExistence(timeout: 20))
         series.tap()
@@ -302,7 +302,7 @@ final class UXScreenTests: XCTestCase {
     }
 
     func testManualLandscapeAndSpeed() {
-        let app = launch(theme: "dark", extraArguments: ["-UIAccessibilityIsVoiceOverRunning", "YES"])
+        let app = launch(theme: "dark", extraArguments: ["-player-hide-controls-v1", "NO"])
         tab("Настройки", in: app)
         app.staticTexts["Воспроизведение"].tap()
         let field = app.textFields["HTTPS-видео или magnet"]

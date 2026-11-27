@@ -37,6 +37,7 @@ private struct LibraryScreen: View {
     @AppStorage(UXSearchHistory.enabledKey) private var savesSearchHistory = true
     @AppStorage("ux-rotation-locked-v1") private var rotationLocked = true
     @AppStorage("auto_next_episode") private var autoplay = true
+    @AppStorage("player-hide-controls-v1") private var autoHidePlayerControls = true
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
@@ -677,6 +678,8 @@ private struct LibraryScreen: View {
         UXSettingsPage("Воспроизведение") {
             UXSettingsSection("Плеер") {
                 Toggle("Автовоспроизведение следующей серии", isOn: $autoplay).uxSettingInsets()
+                UXRule()
+                Toggle("Автоматически скрывать кнопки плеера", isOn: $autoHidePlayerControls).uxSettingInsets()
                 UXRule()
                 Picker("Пропуск заставок и титров", selection: $mediaSkipMode) {
                     ForEach(MediaSkipMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
