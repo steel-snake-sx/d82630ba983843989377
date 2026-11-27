@@ -49,7 +49,7 @@
 | `07ff0f4` | [Time Profiler #138](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981431179) | Сценарий прокрутки карточки прошёл на симуляторе XS Max / iOS 18.6; [трасса и экспорты](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981431179/artifacts/15191424126). |
 | `07ff0f4` | [VideoHub #139](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45981482858) | 2 прошло, 0 упало, 0 пропущено. 1080p и движение часов подтверждены на обоих маршрутах. |
 | `429c611` | [Целевые XCTest #140](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683021) | 33 прошло, 0 упало, 0 пропущено. Плеер показал кадр и верную геометрию во всех четырёх готовых H.264-фикстурах. Отмена TCP-проб также прошла. |
-| `429c611` | [Кандидат IPA #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416) | Импорт ожидает результата полного прогона и сверки IPA. |
+| `429c611` | [Кандидат IPA #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416) | По журналам XCTest: 232 прошло, 0 упало, 1 пропущен (unit: 219/0/1, UI: 10/0/0, Release, автопереход и узкий экран: по 1/0/0). Обе C++-фикстуры прошли. Общий лимит CI истёк во время упаковки; IPA и JSON-итог не выгружены. [Скриншоты #141](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982683416/artifacts/15192669256). |
 | `429c611` | [VideoHub #142](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45982684205) | 2 прошло, 0 упало, 0 пропущено. Обе проверки 1080p прошли на коммите кандидата #141. |
 
 Оба пропуска в #116 и #117 — внешний HDRezka HTTP 403 для анонимной сессии. Тесты получения видео по клиентам и отдельные проверки приватного libtorrent не заменяют устройство.

@@ -10,7 +10,7 @@ permissions:
 jobs:
   lite:
     runs-on: macos-15
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') || startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-profile-')) && 55 || 35 }}
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') && 65 || startsWith(github.ref, 'refs/tags/native-lite-tests-alpha-profile-') && 55 || 35 }}
     defaults:
       run:
         working-directory: NativeLite
@@ -159,23 +159,6 @@ jobs:
           else
             bash Scripts/probe-torrent-ios.sh
           fi
-      - name: Build and verify the standard unsigned XS preview IPA
-        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-') && !startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-')
-        run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER"
-      - name: Build and verify the opt-in unsigned torrent preview IPA (device link only)
-        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-')
-        env:
-          ILAMPA_SOURCE_FIXES_PREVIEW: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-gpt-source-fixes-') && '1' || '0' }}
-          ILAMPA_UX_PREVIEW: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') && '1' || '0' }}
-        run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER" --with-torrent
-      - uses: actions/upload-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
-        with:
-          name: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-') && 'native-lite-ipa-torrent' || 'native-lite-ipa' }}-${{ github.run_number }}
-          path: |
-            NativeLite/build/device/iLampa-*.ipa
-            NativeLite/build/device/iLampa-*.sha256
-          if-no-files-found: error
       - name: Archive results
         if: ${{ !cancelled() && !startsWith(github.ref, 'refs/tags/native-lite-p2p-') && (failure() || startsWith(github.ref, 'refs/tags/native-lite-tests-') || startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-')) }}
         run: |
@@ -214,3 +197,31 @@ jobs:
         with:
           name: native-lite-tests-${{ github.run_id }}
           path: NativeLite/NativeLite.xcresult.zip
+  package:
+    needs: lite
+    if: startsWith(github.ref, 'refs/tags/native-lite-ipa-')
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: NativeLite
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build and verify the standard unsigned XS preview IPA
+        if: ${{ !startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-') }}
+        run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER"
+      - name: Build and verify the opt-in unsigned torrent preview IPA (device link only)
+        if: startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-')
+        env:
+          ILAMPA_SOURCE_FIXES_PREVIEW: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-gpt-source-fixes-') && '1' || '0' }}
+          ILAMPA_UX_PREVIEW: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-candidate-ux-v1.3-') && '1' || '0' }}
+        run: bash Scripts/package-ipa.sh "$GITHUB_RUN_NUMBER" --with-torrent
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ startsWith(github.ref, 'refs/tags/native-lite-ipa-torrent-') && 'native-lite-ipa-torrent' || 'native-lite-ipa' }}-${{ github.run_number }}
+          path: |
+            NativeLite/build/device/iLampa-*.ipa
+            NativeLite/build/device/iLampa-*.sha256
+          if-no-files-found: error
