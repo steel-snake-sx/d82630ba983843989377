@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreVideo
+import SwiftUI
 import UIKit
 import XCTest
 @testable import NativeLite
@@ -25,15 +26,33 @@ final class PlayerGeometryMediaTests: XCTestCase {
         let play = PlayerPlaybackSession(item: PlayerLaunchItem(url: url, title: "Пропорции", subtitle: nil, position: 0, context: nil))
         play.start()
         defer { play.close() }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: PlayerVideoSurface(video: play.videoView)
+            .frame(width: 320, height: 180))
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKeyAndVisible()
+        }
+        let layer = try XCTUnwrap(play.videoView?.layer as? AVPlayerLayer
+            ?? play.videoView?.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-        while !play.isReady, play.failure == nil, ContinuousClock.now < deadline {
+        while !layer.isReadyForDisplay, play.failure == nil, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
         }
         XCTAssertTrue(play.isReady, "Could not prepare \(size)")
-        let layer = try XCTUnwrap(play.videoView?.layer as? AVPlayerLayer
-            ?? play.videoView?.layer.sublayers?.compactMap { $0 as? AVPlayerLayer }.first)
+        XCTAssertTrue(layer.isReadyForDisplay)
         XCTAssertEqual(layer.player?.currentItem?.presentationSize, size)
         XCTAssertEqual(layer.videoGravity, .resizeAspect)
+        let viewport = CGRect(x: 0, y: 0, width: 320, height: 180)
+        let fitted = AVMakeRect(aspectRatio: size, insideRect: viewport)
+        XCTAssertEqual(layer.videoRect.width, fitted.width, accuracy: 1)
+        XCTAssertEqual(layer.videoRect.height, fitted.height, accuracy: 1)
+        XCTAssertEqual(layer.videoRect.midX, viewport.midX, accuracy: 1)
+        XCTAssertEqual(layer.videoRect.midY, viewport.midY, accuracy: 1)
         play.setFill(true)
         XCTAssertEqual(layer.videoGravity, .resizeAspectFill)
         play.setFill(false)
@@ -63,7 +82,7 @@ final class PlayerGeometryMediaTests: XCTestCase {
         }
         CVPixelBufferUnlockBaseAddress(pixel, [])
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        for frame in 0..<8 {
+        for frame in 0..<24 {
             while !input.isReadyForMoreMediaData {
                 guard writer.status == .writing, ContinuousClock.now < deadline else {
                     writer.cancelWriting()

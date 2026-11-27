@@ -249,6 +249,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private let startingSubtitles: PlayerSubtitlePreference?
     private var active: Lane?
     private var candidate: Lane?
+    private var retryContext: (route: Route, variant: PlaybackAlternative, position: Double)?
     private var openTask: Task<Void, Never>?
     private var readyTask: Task<Void, Never>?
     private var resumeTimeout: Task<Void, Never>?
@@ -313,7 +314,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         return variant.preference
     }
     var requiresForeground: Bool {
-        guard let route = active?.route, route.stop != nil else { return false }
+        guard let route = active?.route ?? retryContext?.route, route.stop != nil else { return false }
         return Self.isTorrentRoute(route.url)
     }
     var isUsingOrStartingPiP: Bool { isPiPActive || startingPiP || pip?.isPictureInPictureActive == true }
@@ -367,15 +368,18 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         skipInterval = nil
         retire(closingCandidate, staged: true)
         retire(closingActive)
+        retryContext?.route.close()
+        retryContext = nil
         if !didStart { item.stop?() }
     }
 
     func retry() {
-        guard failure == .playback || failure == .resume, let old = active else { return }
+        guard failure == .playback || failure == .resume, let retryContext else { return }
+        self.retryContext = nil
         failure = nil
-        let resume = PlayerResumeRecovery(position: old.resume?.position ?? times.current)
-        install(route: old.route, variant: old.variant,
-                ffmpeg: Self.prefersFFmpeg(old.route.url, container: old.variant.container), resume: resume)
+        install(route: retryContext.route, variant: retryContext.variant,
+                ffmpeg: Self.prefersFFmpeg(retryContext.route.url, container: retryContext.variant.container),
+                resume: PlayerResumeRecovery(position: retryContext.position))
     }
 
     func continueCurrent() {
@@ -716,9 +720,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                 if lane.attempt == 0 {
                     install(route: lane.route, variant: lane.variant, ffmpeg: !lane.ffmpeg, attempt: 1)
                 } else {
-                    isBuffering = false
-                    failure = .playback
-                    lane.layer.pause()
+                    stopFailedLane(lane, at: times.current, failure: .playback)
                 }
             }
         }
@@ -913,13 +915,36 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             install(route: lane.route, variant: lane.variant, ffmpeg: !lane.ffmpeg, attempt: 1,
                     resume: PlayerResumeRecovery(position: resume.position, stage: .alternateEngine))
         case nil:
-            isBuffering = false
-            isPlaying = false
             times.current = resume.position
-            failure = .resume
-            lane.layer.pause()
+            stopFailedLane(lane, at: resume.position, failure: .resume)
             DebugDiagnosticsStore.log("Плеер", "resume failed after bounded recovery host=\(lane.route.url.host ?? "file")")
         }
+    }
+
+    private func stopFailedLane(_ lane: Lane, at position: Double, failure: Failure) {
+        retryContext = (lane.route, lane.variant, position)
+        active = nil
+        videoView = nil
+        isReady = false
+        canSeek = false
+        isPlaying = false
+        isBuffering = false
+        skipInterval = nil
+        self.failure = failure
+        startupTimeout?.cancel()
+        resumeTimeout?.cancel()
+        seekTimeout?.cancel()
+        audioTask?.cancel()
+        subtitleTask?.cancel()
+        nativeSubtitleGroup = nil
+        nativeAudioGroup = nil
+        nativeSubtitles = []
+        nativeAudio = []
+        subtitleModel.selectedSubtitleInfo = nil
+        subtitleModel.url = nil
+        externalCaption = nil
+        detachPiP()
+        retire(lane, keepRoute: true)
     }
 
     private func waitForSeekRange(in lane: Lane, staging: Bool) {
@@ -1184,11 +1209,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                     install(route: active.route, variant: active.variant, ffmpeg: !active.ffmpeg, attempt: 1, resume: resume)
                 } else {
                     captureProgress()
-                    isReady = false
-                    canSeek = false
-                    isPlaying = false
-                    isBuffering = false
-                    failure = .playback
+                    stopFailedLane(active, at: times.current, failure: .playback)
                     DebugDiagnosticsStore.log("Плеер", "state=.error urlHost=\(active.route.url.host ?? "file")")
                 }
             }
