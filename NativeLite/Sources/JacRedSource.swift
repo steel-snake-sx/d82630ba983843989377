@@ -49,13 +49,12 @@ struct JacRedSource {
                         }
                         return true
                     }
-                    let links = Self.convert(safe, queries: target.titles, year: nil, isSeries: target.item.kind == .series)
+                    let links = Self.links(from: safe)
                     if !links.isEmpty {
                         await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "JacRed") }
                         DebugDiagnosticsStore.log("JacRed", "domain=\(host) query='\(trimmed)' -> \(links.count) раздач")
                         return links
                     }
-                    break // The mirrors expose the same search index.
                 } catch {
                     trace?.failure(error)
                     await OnlineSessionCache.shared.recordFailure(host: host, error: error)
@@ -69,31 +68,67 @@ struct JacRedSource {
     static func rejection(_ entry: Entry, target: PlaybackDiscoveryTarget) -> PlaybackDiscoveryTarget.Rejection? {
         guard let title = entry.title, !title.isEmpty, let magnet = entry.magnet,
               magnet.lowercased().hasPrefix("magnet:?") else { return .unavailable }
-        let boundary = title.range(of: #"(?i)\s*(?:/|\[(?:S\d|сезон|season|\d{4})|\(|\bS\d{1,3}(?:E\d{1,4})?\b|\b(?:сезон|season)\s+\d|\b\d+\s+(?:сезон|season))"#,
-                                   options: .regularExpression)
-        let name = boundary.map { String(title[..<$0.lowerBound]) } ?? title
-        let year = boundary.flatMap { extractYear(from: String(title[$0.lowerBound...])) }
-        if let reason = target.rejection(names: [name], year: year, kind: nil) { return reason }
+        let segments = title.replacingOccurrences(of: #"\s+[|/]\s+"#, with: "\n", options: .regularExpression)
+            .split(separator: "\n").map(String.init)
+        let annotations = segments.map { segment in
+            segment.range(of: #"(?i)\s*(?:\[|\(|\bS\d{1,3}(?:E\d{1,4})?\b|\b\d{1,3}x\d{1,4}\b|\b(?:сезон|season)\s+\d|\b\d+(?:st|nd|rd|th)?\s+(?:сезон|season))"#,
+                          options: .regularExpression)
+        }
+        let names = zip(segments, annotations).flatMap { segment, boundary -> [String] in
+            guard let boundary else { return [segment] }
+            return [segment, String(segment[..<boundary.lowerBound])]
+        }
+        let year = segments.compactMap { segment -> Int? in
+            if let year = Int(segment.trimmingCharacters(in: .whitespaces)), (1900...2099).contains(year) { return year }
+            return firstNumber(in: segment, pattern: #"[\[(]\s*((?:19|20)\d{2})(?=[,\])])"#)
+        }.first
+        if let reason = target.rejection(names: names, year: year, kind: nil) { return reason }
         if let selected = target.releaseScoped ? target.local : target.global {
-            let suffix = boundary.map { String(title[$0.lowerBound...]) } ?? ""
-            let variants = [
-                #"(?i)(?:^|[^a-z])s0*(\d{1,3})(?:e\d{1,4})?\b"#,
-                #"(?i)\b(?:сезон|season)\s*(\d{1,3})\b"#,
-                #"(?i)\b(\d{1,3})\s*(?:сезон|season)\b"#
-            ]
-            guard let season = variants.lazy.compactMap({ firstNumber(in: suffix, pattern: $0) }).first,
-                  season == selected.season else { return .season }
-            if let episode = firstNumber(in: suffix, pattern: #"(?i)\bS\d{1,3}E0*(\d{1,4})\b"#),
-               episode != selected.number { return .episode }
+            let found = numbering(in: title)
+            guard let season = found.seasons.first, found.seasons.count == 1,
+                  season == selected.season || (target.releaseScoped && season == PlaybackDiscoveryTarget.explicitSeason(target.titles)) else {
+                return .season
+            }
+            if found.hasEpisodeMarker,
+               found.episodes.isEmpty || !found.episodes.allSatisfy({ $0.contains(selected.number) }) { return .episode }
         } else if target.item.kind != .movie { return .season }
         return nil
     }
 
+    private static func numbering(in title: String) -> (seasons: Set<Int>, episodes: [ClosedRange<Int>], hasEpisodeMarker: Bool) {
+        let markers = [
+            #"(?i)\bS(\d{1,3})(?:E\d{1,4})?\b"#,
+            #"(?i)\b(\d{1,3})x\d{1,4}\b"#,
+            #"(?i)\b(?:сезон|season|тв|tv)[-\s]*(\d{1,3})\b"#,
+            #"(?i)\b(\d{1,3})(?:st|nd|rd|th)?\s+(?:сезон|season)\b"#
+        ]
+        let seasons = Set(markers.flatMap { captures(in: title, pattern: $0).compactMap { $0.first ?? nil } })
+        let explicitEpisodes = [
+            #"(?i)\bS\d{1,3}E(\d{1,4})(?:\s*[-–]\s*E?(\d{1,4}))?"#,
+            #"(?i)\b\d{1,3}x(\d{1,4})(?:\s*[-–]\s*(\d{1,4}))?"#
+        ].flatMap { captures(in: title, pattern: $0) }
+        let ranges = explicitEpisodes.isEmpty
+            ? captures(in: title, pattern: #"\[\s*(\d{1,3})\s*[-–]\s*(\d{1,3})\s*\]"#)
+            : explicitEpisodes
+        let episodes = ranges.compactMap { values -> ClosedRange<Int>? in
+            guard let start = values[0] else { return nil }
+            let end = values[1] ?? start
+            return end >= start ? start...end : nil
+        }
+        return (seasons, episodes, !ranges.isEmpty)
+    }
+
     private static func firstNumber(in text: String, pattern: String) -> Int? {
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else { return nil }
-        return Int(text[range])
+        captures(in: text, pattern: pattern).first?.first ?? nil
+    }
+
+    private static func captures(in text: String, pattern: String) -> [[Int?]] {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
+            (1..<match.numberOfRanges).map { index in
+                Range(match.range(at: index), in: text).flatMap { Int(text[$0]) }
+            }
+        }
     }
 
     static func convert(_ entries: [Entry], queries: [String], year: Int?, isSeries: Bool) -> [MediaLink] {
@@ -108,10 +143,15 @@ struct JacRedSource {
                 }
                 return true
             }
+        return links(from: filtered)
+    }
+
+    private static func links(from entries: [Entry]) -> [MediaLink] {
+        let ranked = entries
             .sorted { ($0.sid ?? 0, $0.size ?? 0) > ($1.sid ?? 0, $1.size ?? 0) }
             .prefix(12)
 
-        return filtered.map { entry in
+        return ranked.map { entry in
             let title = entry.title ?? "Раздача"
             let tracker = entry.tracker ?? "JacRed"
             let size = entry.sizeName ?? ""

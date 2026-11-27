@@ -111,6 +111,26 @@ final class PlaybackDiscoveryTests: XCTestCase {
         XCTAssertEqual(FilmixSource.links(from: post, season: nil, episode: nil).count, 1)
     }
 
+    func testJacRedChecksAllDeclaredTitlesAndRejectsTheWrongEpisode() {
+        let item = LibraryItem(id: "fixture", title: "Маршрут", kind: .series, year: 2026,
+                               originalTitle: "Verified title")
+        let target = PlaybackDiscoveryTarget(item: item, local: nil, global: .init(season: 2, number: 3))
+        func rejected(_ title: String) -> PlaybackDiscoveryTarget.Rejection? {
+            let row = JacRedSource.Entry(tracker: nil, title: title, size: nil, sizeName: nil, sid: nil, pir: nil,
+                                        magnet: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+            return JacRedSource.rejection(row, target: target)
+        }
+
+        XCTAssertNil(rejected("Локализованное название / Verified title [02x01-04] (2026) WEBRip"))
+        XCTAssertNil(rejected("Локализованное название (ТВ-2) | Verified title (2nd Season) (2026) [1-4]"))
+        XCTAssertEqual(rejected("Verified title [S02E04] (2026)"), .episode)
+        XCTAssertEqual(rejected("Verified title [02x01-02] (2026)"), .episode)
+        XCTAssertEqual(rejected("Verified title [02x04-01] (2026)"), .episode)
+        XCTAssertEqual(rejected("Verified title [S01] (2026)"), .season)
+        XCTAssertEqual(rejected("Verified title [S01] / Verified title [S02] (2026)"), .season)
+        XCTAssertEqual(rejected("Verified title [S02] (2015)"), .year)
+    }
+
     func testCanonicalIdentityProducesSameSourceSetAcrossCatalogEntryPoints() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [SourceDiscoveryFixture.self]

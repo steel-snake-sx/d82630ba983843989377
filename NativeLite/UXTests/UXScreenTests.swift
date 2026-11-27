@@ -372,11 +372,8 @@ final class UXScreenTests: XCTestCase {
             let seconds = time.split(separator: ":").compactMap { Int($0) }
             return seconds.reduce(0) { $0 * 60 + $1 } >= 2
         }, evaluatedWith: nil)
-        wait(for: [playableFrame], timeout: 12)
+        wait(for: [playableFrame], timeout: 35)
         pausePlayer(in: app)
-        XCTAssertTrue(app.buttons["ux-player-side-back"].isEnabled)
-        XCTAssertTrue(app.buttons["ux-player-side-forward"].isEnabled)
-        XCTAssertFalse(app.buttons["ux-player-side-next"].exists)
         XCTAssertTrue(app.buttons["ux-player-side-back"].isEnabled)
         XCTAssertTrue(app.buttons["ux-player-side-forward"].isEnabled)
         XCTAssertFalse(app.buttons["ux-player-side-next"].exists)

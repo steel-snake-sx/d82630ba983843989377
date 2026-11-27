@@ -212,7 +212,8 @@ final class LiveIntegrationTests: XCTestCase {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }
         let jac = JacRedSource(session: session)
-        let item = LibraryItem(id: "fixture", title: "Фрирен", kind: .series, year: 2023, originalTitle: "Frieren")
+        let item = LibraryItem(id: "fixture", title: "Фрирен", kind: .series, year: 2023,
+                               originalTitle: "Sousou no Frieren", alternateTitles: ["Frieren: Beyond Journey's End"])
         let target = PlaybackDiscoveryTarget(item: item, local: nil, global: .init(season: 1, number: 1))
         let links = await jac.search(target: target)
         XCTAssertFalse(links.isEmpty, "JacRed returned 0 torrents for Frieren")
