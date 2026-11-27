@@ -94,7 +94,8 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             copy.trailer = nil
         }
         if let kodik {
-            copy.kodik = KodikReference(providerID: kodik.providerID, translation: kodik.translation, episodes: [])
+            copy.kodik = KodikReference(providerID: kodik.providerID, translation: kodik.translation, episodes: [],
+                                        imdbID: kodik.imdbID, shikimoriID: kodik.shikimoriID)
         }
         return copy
     }
@@ -563,6 +564,89 @@ struct TMDBCatalog {
         parts.queryItems = [.init(name: "language", value: language)] + query
         parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return try await boundedHTTPSData(session: session, request: authorizedRequest(for: parts), delegate: NoRedirects())
+    }
+
+    struct PlaybackDetails: Decodable, Sendable {
+        struct Titles: Decodable, Sendable {
+            struct Row: Decodable, Sendable { let title: String; let iso_3166_1: String; let type: String? }
+            let titles: [Row]?
+            let results: [Row]?
+        }
+        struct Translations: Decodable, Sendable {
+            struct Row: Decodable, Sendable {
+                struct Fields: Decodable, Sendable { let name: String?; let title: String? }
+                let iso_639_1: String
+                let data: Fields
+            }
+            let translations: [Row]
+        }
+        struct ExternalIDs: Decodable, Sendable { let imdb_id: String?; let tvdb_id: Int? }
+        struct Season: Decodable, Sendable {
+            let season_number: Int
+            let name: String?
+            let air_date: String?
+            let episode_count: Int
+        }
+        let id: Int
+        let name: String?
+        let title: String?
+        let original_name: String?
+        let original_title: String?
+        let first_air_date: String?
+        let release_date: String?
+        let alternative_titles: Titles?
+        let translations: Translations?
+        let external_ids: ExternalIDs?
+        let seasons: [Season]?
+        let original_language: String?
+        let genres: [Genre]?
+
+        struct Genre: Decodable, Sendable { let id: Int }
+
+        var isJapaneseAnimation: Bool {
+            original_language == "ja" && genres?.contains { $0.id == 16 } == true
+        }
+
+        var names: [String] {
+            let localized = translations?.translations.filter { ["ru", "en", "ja"].contains($0.iso_639_1) }
+                .compactMap { $0.data.name ?? $0.data.title } ?? []
+            let aliases = (alternative_titles?.titles ?? alternative_titles?.results ?? []).filter {
+                ["RU", "US", "GB", "JP"].contains($0.iso_3166_1) ||
+                    ($0.type?.localizedCaseInsensitiveContains("roman") == true)
+            }.map(\.title)
+            return [title, name, original_title, original_name].compactMap { $0 } + localized + aliases
+        }
+    }
+
+    func playbackDetails(id: Int, isSeries: Bool) async throws -> PlaybackDetails {
+        guard id > 0 else { throw MediaLocationError.invalidCatalog }
+        let path = isSeries ? "tv" : "movie"
+        var parts = URLComponents(string: "https://api.themoviedb.org/3/\(path)/\(id)")!
+        parts.queryItems = [.init(name: "language", value: "ru-RU"),
+                            .init(name: "append_to_response", value: "external_ids,alternative_titles,translations")]
+        var request = authorizedRequest(for: parts)
+        request.timeoutInterval = 6
+        let data = try await boundedHTTPSData(session: session, request: request, delegate: NoRedirects())
+        let details = try JSONDecoder().decode(PlaybackDetails.self, from: data)
+        guard details.id == id else { throw MediaLocationError.invalidCatalog }
+        return details
+    }
+
+    func playbackID(imdbID: String, isSeries: Bool) async throws -> Int? {
+        guard CatalogIdentity.imdbID(imdbID) else { return nil }
+        struct Results: Decodable {
+            struct Row: Decodable { let id: Int }
+            let movie_results: [Row]
+            let tv_results: [Row]
+        }
+        var parts = URLComponents(string: "https://api.themoviedb.org/3/find/\(imdbID)")!
+        parts.queryItems = [.init(name: "external_source", value: "imdb_id")]
+        var request = authorizedRequest(for: parts)
+        request.timeoutInterval = 6
+        let data = try await boundedHTTPSData(session: session, request: request, delegate: NoRedirects())
+        let result = try JSONDecoder().decode(Results.self, from: data)
+        let candidates = isSeries ? result.tv_results : result.movie_results
+        return candidates.count == 1 ? candidates.first?.id : nil
     }
 
     func externalIMDbID(tmdbID: Int, isSeries: Bool) async -> String? {

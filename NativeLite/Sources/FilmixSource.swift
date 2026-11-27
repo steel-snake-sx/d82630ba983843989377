@@ -38,10 +38,10 @@ struct FilmixSource {
     private static let host = "https://filmixapp.cyou"
     private static let userAgent = "okhttp/3.10.0"
 
-    func search(_ query: String) async -> [SearchEntry] {
+    func search(_ query: String) async throws -> [SearchEntry] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty,
-              await !OnlineSessionCache.shared.shouldSkip(host: "filmixapp.cyou") else { return [] }
+              await !OnlineSessionCache.shared.shouldSkip(host: "filmixapp.cyou") else { throw URLError(.cannotConnectToHost) }
         guard var parts = URLComponents(string: "\(Self.host)/api/v2/search") else { return [] }
         parts.queryItems = authItems() + [.init(name: "story", value: clean)]
         guard let url = parts.url else { return [] }
@@ -50,16 +50,16 @@ struct FilmixSource {
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         do {
             let data = try await boundedHTTPSData(session: session, request: req, limit: 1024 * 1024)
-            return (try? JSONDecoder().decode([SearchEntry].self, from: data)) ?? []
+            return try JSONDecoder().decode([SearchEntry].self, from: data)
         } catch {
             await OnlineSessionCache.shared.recordFailure(host: "filmixapp.cyou", error: error)
-            return []
+            throw error
         }
     }
 
-    func post(id: Int) async -> PostResponse? {
+    func post(id: Int) async throws -> PostResponse? {
         guard await !OnlineSessionCache.shared.shouldSkip(host: "filmixapp.cyou"),
-              var parts = URLComponents(string: "\(Self.host)/api/v2/post/\(id)") else { return nil }
+              var parts = URLComponents(string: "\(Self.host)/api/v2/post/\(id)") else { throw URLError(.cannotConnectToHost) }
         parts.queryItems = authItems()
         guard let url = parts.url else { return nil }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
@@ -67,10 +67,10 @@ struct FilmixSource {
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         do {
             let data = try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024)
-            return try? JSONDecoder().decode(PostResponse.self, from: data)
+            return try JSONDecoder().decode(PostResponse.self, from: data)
         } catch {
             await OnlineSessionCache.shared.recordFailure(host: "filmixapp.cyou", error: error)
-            return nil
+            throw error
         }
     }
 

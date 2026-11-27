@@ -1,0 +1,215 @@
+import XCTest
+@testable import NativeLite
+
+final class PlaybackDiscoveryTests: XCTestCase {
+    func testEpisodeMappingsUseNumberingOfEachCatalogAndRejectAmbiguity() throws {
+        let index = try AnimePlaybackMappings.Index(ids: Data("""
+        [
+          {"anidb_id":1,"mal_id":100,"tvdb_id":10,"themoviedb_id":{"tv":20}},
+          {"anidb_id":2,"mal_id":200,"tvdb_id":10,"themoviedb_id":{"tv":20}},
+          {"anidb_id":3,"mal_id":300,"tvdb_id":10,"themoviedb_id":{"tv":20}}
+        ]
+        """.utf8), episodes: Data("""
+        <anime-list>
+          <anime anidbid="1" tvdbid="10" defaulttvdbseason="1" tmdbtv="20" tmdbseason="1"/>
+          <anime anidbid="2" tvdbid="10" defaulttvdbseason="2" tmdbtv="20" tmdbseason="1" tmdboffset="12">
+            <mapping-list>
+              <mapping anidbseason="1" tvdbseason="2" start="6" end="8" offset="3"/>
+              <mapping anidbseason="1" tvdbseason="2">;6-15;7-0;8-17+18;</mapping>
+              <mapping anidbseason="0" tvdbseason="0">;1-3;</mapping>
+            </mapping-list>
+          </anime>
+          <anime anidbid="3" tvdbid="10" defaulttvdbseason="a"/>
+        </anime-list>
+        """.utf8))
+        let second = try XCTUnwrap(index.byMAL[200]?.first)
+        XCTAssertEqual(index.global(.init(season: 1, number: 2), for: second, order: .tmdb), .init(season: 1, number: 14))
+        XCTAssertEqual(index.global(.init(season: 1, number: 2), for: second, order: .tvdb), .init(season: 2, number: 2))
+        XCTAssertEqual(index.local(.init(season: 1, number: 14), for: second, order: .tmdb, count: 12),
+                       .init(season: 1, number: 2))
+        XCTAssertEqual(index.global(.init(season: 1, number: 6), for: second, order: .tvdb), .init(season: 2, number: 15))
+        XCTAssertNil(index.global(.init(season: 1, number: 7), for: second, order: .tvdb))
+        XCTAssertNil(index.global(.init(season: 1, number: 8), for: second, order: .tvdb))
+        XCTAssertEqual(index.global(.init(season: 0, number: 1), for: second, order: .tvdb), .init(season: 0, number: 3))
+        XCTAssertNil(index.global(.init(season: 1, number: 2), for: try XCTUnwrap(index.byMAL[300]?.first), order: .tvdb))
+    }
+
+    func testExactReleaseIDRecoversRenamedSeasonAndRejectsOtherWorks() {
+        typealias Release = AniLibriaSource.SearchRelease
+        let item = LibraryItem(id: "mal:anime:54918", title: "Tokyo Revengers: Tenjiku Arc", kind: .series,
+                               anime: true, year: 2023, episodeCount: 13)
+        let target = PlaybackDiscoveryTarget(item: item, local: .init(season: 1, number: 2),
+                                              global: .init(season: 3, number: 2))
+        let right = Release(id: 9545, year: 2023, name: .init(main: "Токийские мстители: Поднебесье", english: nil),
+                            type: .init(value: "tv"), episodes_total: 13, is_blocked_by_geo: nil,
+                            is_blocked_by_copyrights: nil, mal: .init(id: 54918, rating: nil))
+        var misleading = Release(id: 9331, year: 2023, name: .init(main: item.title, english: nil),
+                                 type: .init(value: "tv"), episodes_total: 13, is_blocked_by_geo: nil,
+                                 is_blocked_by_copyrights: nil, mal: .init(id: 50608, rating: nil))
+        XCTAssertNil(AniLibriaSource.rejection(right, for: target))
+        XCTAssertEqual(AniLibriaSource.rejection(misleading, for: target), .identity)
+        var seasonTarget = target
+        seasonTarget.adjacentMALIDs = [50608]
+        misleading.mal = .init(id: 50608, rating: nil)
+        XCTAssertEqual(AniLibriaSource.rejection(misleading, for: seasonTarget), .season)
+
+        let frieren = LibraryItem(id: "mal:anime:59978", title: "Sousou no Frieren 2nd Season", kind: .series, year: 2026)
+        let frierenTarget = PlaybackDiscoveryTarget(item: frieren, local: .init(season: 1, number: 1),
+                                                      global: .init(season: 2, number: 1))
+        XCTAssertNil(frierenTarget.rejection(names: ["Sousou no Frieren 2"], year: 2026, kind: .series))
+        XCTAssertEqual(frierenTarget.rejection(names: ["Sousou no Frieren"], year: 2023, kind: .series), .title)
+        let movie = LibraryItem(id: "tmdb:movie:1", title: "Dune", kind: .movie, year: 2021)
+        let film = PlaybackDiscoveryTarget(item: movie, local: nil, global: nil)
+        XCTAssertEqual(film.rejection(names: ["Dune"], year: 1984, kind: .movie), .year)
+        XCTAssertEqual(film.rejection(names: ["Dune"], year: 2021, kind: .series), .kind)
+        XCTAssertEqual(film.rejection(names: ["Dune: Part Two"], year: 2021, kind: .movie), .title)
+        XCTAssertNil(film.rejection(names: ["Dune"], year: 2021, kind: .movie))
+    }
+
+    func testKodikDoesNotBorrowTheSameEpisodeNumberFromAnotherSeason() throws {
+        let items = try KodikSource.decode(Data("""
+        {"results":[{"id":"serial-123","title":"Caminandes","title_orig":"Caminandes",
+          "type":"foreign-serial","year":"2013","shikimori_id":"410","imdb_id":"tt1234567",
+          "seasons":{"1":{"episodes":{"2":"https://kodik.info/serial/123"}},
+                     "3":{"episodes":{"2":"https://kodik.info/serial/125"}}}}]}
+        """.utf8))
+        let row = try XCTUnwrap(items.first)
+        let kodik = try XCTUnwrap(row.kodik)
+        XCTAssertEqual(kodik.shikimoriID, 410)
+        XCTAssertEqual(kodik.imdbID, "tt1234567")
+        XCTAssertEqual(row.year, 2013)
+        XCTAssertEqual(row.originalTitle, "Caminandes")
+        XCTAssertTrue(OnlineResolver.kodikLinks(in: kodik, fallbackSources: row.sources,
+                                               selected: .init(season: 2, number: 2)).isEmpty)
+        XCTAssertEqual(OnlineResolver.kodikLinks(in: kodik, fallbackSources: row.sources,
+                                                selected: .init(season: 3, number: 2)).map(\.url),
+                       ["https://kodik.info/serial/125"])
+    }
+
+    func testCanonicalIdentityProducesSameSourceSetAcrossCatalogEntryPoints() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SourceDiscoveryFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        await OnlineSessionCache.shared.clearAll()
+        var options = OnlineResolver.Configuration()
+        options.cdnVideoHubEnabled = false
+        options.hdRezkaEnabled = false
+        options.anixartKodikEnabled = false
+        options.jacRedEnabled = false
+        options.aniLibriaEnabled = false
+        let resolver = OnlineResolver(session: session, config: options)
+        let cards = [
+            LibraryItem(id: "tmdb:tv:570001", title: "Заголовок в поиске", kind: .series, year: 2024),
+            LibraryItem(id: "tmdb:tv:570001", title: "Другой вариант названия", kind: .series, year: 2023,
+                        originalTitle: "Another rendering", alternateTitles: ["An unrelated user query"]),
+            LibraryItem(id: "stremio:series:tt1234507", title: "Different label on the home shelf", kind: .series,
+                        year: 2023, alternateTitles: ["A misleading synonym"])
+        ]
+        for card in cards {
+            let result = await resolver.resolveStreams(for: card, imdbID: cards.first?.id == card.id ? nil : "tt1234507",
+                                                       season: 2, episode: 3)
+            XCTAssertEqual(Set(result.variants.map(\.sourceName)), ["Filmix"])
+            XCTAssertEqual(result.variants.map(\.link.url), ["https://media.example/confirmed-720.mp4"])
+            XCTAssertTrue(result.warnings.contains { $0.contains("Collaps") })
+        }
+    }
+
+    func testCompletedFastProviderArrivesWhileAnotherProviderIsPending() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [SourceDiscoveryFixture.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        await OnlineSessionCache.shared.clearAll()
+        var options = OnlineResolver.Configuration()
+        options.cdnVideoHubEnabled = false
+        options.hdRezkaEnabled = false
+        options.anixartKodikEnabled = false
+        options.jacRedEnabled = false
+        options.aniLibriaEnabled = false
+        let resolver = OnlineResolver(session: session, config: options)
+        let card = LibraryItem(id: "tmdb:tv:570001", title: "Metadata", kind: .series, year: 2024)
+        var events: [String] = []
+        for await update in resolver.streamResolve(for: card, imdbID: "tt1234508", season: 2, episode: 3) {
+            if !update.links.isEmpty { events.append(update.sourceName) }
+            if update.phase == .finished { events.append("\(update.sourceName)-finished") }
+        }
+        let first = try XCTUnwrap(events.firstIndex(of: "Filmix"))
+        let slow = try XCTUnwrap(events.firstIndex(of: "Collaps-finished"))
+        XCTAssertLessThan(first, slow)
+        XCTAssertTrue(events.contains("Collaps"))
+    }
+
+    func testCollapsAcceptsMixedEpisodeNumberFormatsAndNeverTreatsASeriesAsAMovie() throws {
+        let html = #"""
+        makePlayer({title:"Verified title",seasons:[{"season":2,"episodes":[
+          {"episode":3,"hls":"https://media.example/series-3.m3u8"},
+          {"episode":"4","hls":"https://media.example/series-4.m3u8"},
+          {"episode":"not a number","hls":"https://media.example/invalid.m3u8"}
+        ]}]})
+        """#
+        let parsed = try XCTUnwrap(CollapsSource.parseHTML(html))
+        XCTAssertEqual(parsed.episodes.map(\.episode), [3, 4])
+        XCTAssertNil(parsed.movieHLS)
+        XCTAssertNil(CollapsSource.parseHTML(#"makePlayer({seasons:[{hls:"https://media.example/episode.m3u8"}]})"#))
+    }
+}
+
+private final class SourceDiscoveryFixture: URLProtocol, @unchecked Sendable {
+    private var pending: DispatchWorkItem?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let status: Int
+        let body: String
+        let delay: TimeInterval
+        switch url.host {
+        case "api.themoviedb.org":
+            status = 200
+            delay = 0
+            if url.path.hasPrefix("/3/find/") {
+                body = #"{"movie_results":[],"tv_results":[{"id":570001}]}"#
+            } else {
+                body = #"{"id":570001,"name":"Verified title","first_air_date":"2024-02-01","external_ids":{"imdb_id":"tt1234507"}}"#
+            }
+        case "filmixapp.cyou":
+            status = 200
+            delay = 0
+            if url.path.hasSuffix("/search"),
+               URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(.init(name: "story", value: "Verified title")) == true {
+                body = #"[{"id":1,"title":"Wrong result","year":2024},{"id":2,"title":"Verified title","year":2024}]"#
+            } else if url.path.hasSuffix("/post/2") {
+                body = #"{"id":2,"player_links":{"playlist":{"2":{"Dub":{"3":{"link":"https://media.example/confirmed-%s.mp4","qualities":[720]}}}}}}"#
+            } else {
+                body = "[]"
+            }
+        case "api.nextembed.ws" where url.path.hasSuffix("/tt1234508"):
+            status = 200
+            delay = 0.35
+            body = #"makePlayer({title:"Verified title",seasons:[{"season":2,"episodes":[{"episode":3,"hls":"https://media.example/confirmed.m3u8"}]}]})"#
+        default:
+            status = 503
+            delay = 0.35
+            body = ""
+        }
+        if delay == 0 {
+            send(status: status, body: body, url: url)
+        } else {
+            let work = DispatchWorkItem { [weak self] in self?.send(status: status, body: body, url: url) }
+            pending = work
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    override func stopLoading() { pending?.cancel() }
+
+    private func send(status: Int, body: String, url: URL) {
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

@@ -59,6 +59,7 @@ struct CDNVideoHubPlayerSource {
         ].compactMap { $0 }
 
         for candidate in candidates {
+            try Task.checkCancellation()
             guard await !OnlineSessionCache.shared.shouldSkip(host: "plapi.cdnvideohub.com"),
                   let url = playlistURL(aggr: candidate.aggr, id: candidate.id) else { continue }
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
@@ -66,10 +67,13 @@ struct CDNVideoHubPlayerSource {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             do {
+                SourceDiscoveryLog.current?.attempt(candidate.aggr, candidate.id)
                 let data = try await boundedHTTPSData(session: session, request: request, limit: 4 * 1024 * 1024)
                 let decoded = try JSONDecoder().decode(Playlist.self, from: data)
+                if decoded.items.isEmpty { SourceDiscoveryLog.current?.results(0) }
                 if !decoded.items.isEmpty { return decoded }
             } catch {
+                SourceDiscoveryLog.current?.failure(error)
                 await OnlineSessionCache.shared.recordFailure(host: "plapi.cdnvideohub.com", error: error)
                 continue
             }
@@ -77,19 +81,24 @@ struct CDNVideoHubPlayerSource {
         return nil
     }
 
-    func resolveStreams(for items: [PlaylistItem], maxVoices: Int = 8) async -> [MediaLink] {
+    func resolveStreams(for items: [PlaylistItem], maxVoices: Int = 8,
+                        onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }) async -> [MediaLink] {
         let valid = items.filter { ($0.vkId ?? "").isEmpty == false }.prefix(maxVoices)
         guard !valid.isEmpty else { return [] }
         return await withTaskGroup(of: [MediaLink].self) { group in
-            for entry in valid {
-                guard let vkId = entry.vkId else { continue }
+            var queue = valid.makeIterator()
+            func enqueue() {
+                guard !Task.isCancelled, let entry = queue.next(), let vkId = entry.vkId else { return }
                 group.addTask {
                     await fetchVideoLinks(vkID: vkId, voice: entry.voiceLabel)
                 }
             }
+            for _ in 0..<3 { enqueue() }
             var result: [MediaLink] = []
             for await links in group {
                 result.append(contentsOf: links)
+                if !links.isEmpty, !Task.isCancelled { onLinks(links) }
+                enqueue()
             }
             return result
         }
@@ -101,9 +110,16 @@ struct CDNVideoHubPlayerSource {
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        guard let data = try? await boundedHTTPSData(session: session, request: request, limit: 512 * 1024),
-              let decoded = try? JSONDecoder().decode(VideoResponse.self, from: data),
-              let sources = decoded.sources else { return [] }
+        let decoded: VideoResponse
+        do {
+            SourceDiscoveryLog.current?.attempt("rendition", "video")
+            let data = try await boundedHTTPSData(session: session, request: request, limit: 512 * 1024)
+            decoded = try JSONDecoder().decode(VideoResponse.self, from: data)
+        } catch {
+            SourceDiscoveryLog.current?.failure(error)
+            return []
+        }
+        guard let sources = decoded.sources else { return [] }
 
         var links: [MediaLink] = []
         if let hls = sources.hlsUrl.flatMap(httpsURL) {

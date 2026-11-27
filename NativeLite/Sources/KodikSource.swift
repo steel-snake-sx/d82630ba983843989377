@@ -4,6 +4,8 @@ struct KodikReference: Codable, Equatable {
     let providerID: String
     let translation: KodikTranslation?
     let episodes: [KodikEpisode]
+    var imdbID: String? = nil
+    var shikimoriID: Int? = nil
 }
 
 struct KodikTranslation: Codable, Equatable {
@@ -35,6 +37,16 @@ struct KodikSource {
         return try await load(Self.searchURL(token: token, query: title, withEpisodes: true))
     }
 
+    func search(imdbID: String) async throws -> [LibraryItem] {
+        guard CatalogIdentity.imdbID(imdbID) else { throw MediaLocationError.invalidCatalog }
+        return try await load(Self.requestURL(token: token, criterion: .init(name: "imdb_id", value: imdbID), withEpisodes: true))
+    }
+
+    func search(shikimoriID: Int) async throws -> [LibraryItem] {
+        guard shikimoriID > 0 else { throw MediaLocationError.invalidCatalog }
+        return try await load(Self.requestURL(token: token, criterion: .init(name: "shikimori_id", value: String(shikimoriID)), withEpisodes: true))
+    }
+
     func item(id: String) async throws -> LibraryItem? {
         guard Self.isValidID(id) else { throw MediaLocationError.invalidCatalog }
         let url = Self.requestURL(token: token, criterion: .init(name: "id", value: id), withEpisodes: true)
@@ -43,7 +55,7 @@ struct KodikSource {
 
     private func load(_ url: URL) async throws -> [LibraryItem] {
         // These GET URLs contain an API token; don't serve them from cache or send cookies.
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.httpShouldHandleCookies = false
         do {
@@ -120,7 +132,9 @@ struct KodikSource {
     }
 
     private struct Entry: Decodable {
-        private enum CodingKeys: String, CodingKey { case id, title, link, quality, type, translation, seasons }
+        private enum CodingKeys: String, CodingKey {
+            case id, title, title_orig, other_title, year, imdb_id, shikimori_id, link, quality, type, translation, seasons
+        }
         let id: String?
         let title: String?
         let link: String?
@@ -128,6 +142,11 @@ struct KodikSource {
         let type: String?
         let translation: KodikTranslation?
         let seasons: Seasons?
+        let original: String?
+        let otherTitle: String?
+        let year: Int?
+        let imdbID: String?
+        let shikimoriID: Int?
 
         init(from decoder: Decoder) {
             let fields = try? decoder.container(keyedBy: CodingKeys.self)
@@ -142,6 +161,11 @@ struct KodikSource {
             type = field(.type)
             translation = field(.translation)
             seasons = field(.seasons)
+            original = field(.title_orig)
+            otherTitle = field(.other_title)
+            year = field(.year) ?? (field(.year) as String?).flatMap(Int.init)
+            imdbID = field(.imdb_id)
+            shikimoriID = field(.shikimori_id) ?? (field(.shikimori_id) as String?).flatMap(Int.init)
         }
     }
 
@@ -177,8 +201,13 @@ struct KodikSource {
             // Each API result already represents a translation/release; never join by title or episode number.
             var card = LibraryItem(id: "kodik:\(id)", title: title, sources: link.map { [$0] } ?? [])
             if !episodes.isEmpty || item.type?.hasSuffix("-serial") == true { card.kind = .series }
+            else if item.type?.hasSuffix("-movie") == true || item.type == "movie" { card.kind = .movie }
             if !episodes.isEmpty { card.episodeCount = episodes.count }
-            card.kodik = KodikReference(providerID: id, translation: item.translation, episodes: episodes)
+            card.originalTitle = item.original
+            card.alternateTitles = item.otherTitle.map { [$0] }
+            card.year = item.year
+            card.kodik = KodikReference(providerID: id, translation: item.translation, episodes: episodes,
+                                        imdbID: item.imdbID, shikimoriID: item.shikimoriID)
             return card
         }
     }

@@ -1,0 +1,443 @@
+import Foundation
+
+/// A catalog work and the episode coordinates that are actually known for it.
+/// Display labels, provider-local numbers and franchise numbers are not interchangeable.
+struct PlaybackDiscoveryTarget: Sendable {
+    struct Episode: Hashable, Sendable {
+        let season: Int
+        let number: Int
+    }
+
+    enum Rejection: String, Sendable {
+        case title, year, kind, season, episode, identity, ambiguous, unavailable
+    }
+
+    let item: LibraryItem
+    let titles: [String]
+    let malID: Int?
+    let shikimoriID: Int?
+    let local: Episode?
+    let global: Episode?
+    let releaseScoped: Bool
+    var seasonNames: [String] = []
+    var adjacentMALIDs: Set<Int> = []
+
+    init(item: LibraryItem, titles: [String]? = nil, malID: Int? = nil, shikimoriID: Int? = nil, local: Episode?, global: Episode?,
+         releaseScoped: Bool? = nil) {
+        self.item = item
+        self.titles = titles ?? OnlineResolver.titleCandidates(for: item)
+        self.malID = malID ?? Self.malID(for: item)
+        let prefix = "shiki:"
+        self.shikimoriID = shikimoriID ?? (item.id.hasPrefix(prefix) ? Int(item.id.dropFirst(prefix.count)) : nil)
+        self.local = local
+        self.global = global
+        self.releaseScoped = releaseScoped ?? Self.isReleaseCard(item)
+    }
+
+    static func malID(for item: LibraryItem) -> Int? {
+        let prefix = "mal:anime:"
+        guard item.id.hasPrefix(prefix), let id = Int(item.id.dropFirst(prefix.count)), id > 0 else { return nil }
+        return id
+    }
+
+    static func isReleaseCard(_ item: LibraryItem) -> Bool {
+        malID(for: item) != nil || item.id.hasPrefix("shiki:") || item.id.hasPrefix("anilibria:")
+    }
+
+    static func names(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.compactMap { value in
+            guard let clean = CatalogIdentity.nonblank(value), clean.count <= 120,
+                  !CatalogTitleSearch.tokens(clean).isEmpty,
+                  seen.insert(clean.lowercased()).inserted else { return nil }
+            return clean
+        }
+    }
+
+    func queries(limit: Int) -> [String] {
+        // Russian, Romaji and English are useful first in the current
+        // integrations. Keep Japanese for APIs that need it after aliases.
+        let unicodeJapanese = { (title: String) in
+            title.unicodeScalars.contains { (0x3040...0x30FF).contains($0.value) || (0x4E00...0x9FFF).contains($0.value) }
+        }
+        let ordered = titles.filter { !unicodeJapanese($0) } + titles.filter(unicodeJapanese)
+        var candidates = ordered
+        if !releaseScoped, let season = global?.season, season > 1 {
+            let named = seasonNames.filter {
+                let words = CatalogTitleSearch.tokens($0)
+                return words.contains { !$0.allSatisfy(\.isNumber) && !["season", "сезон"].contains($0) }
+            }
+            let bases = Array(ordered.prefix(2))
+            let qualified = bases.map { title in
+                let isCyrillic = title.unicodeScalars.contains { (0x0400...0x052F).contains($0.value) }
+                return isCyrillic ? "\(title) \(season) сезон" : "\(title) Season \(season)"
+            }
+            // Base names are still needed for providers storing the whole show.
+            candidates = Array(bases.prefix(1)) + named + qualified + ordered
+        }
+        return Array(Self.names(candidates).prefix(limit))
+    }
+
+    /// Exact normalized titles retain numerals and subtitles. A match by
+    /// provider ID still has to agree with the type and selected coordinates.
+    func rejection(names: [String], year: Int?, kind: MediaKind?, identified: Bool = false,
+                   expectedEpisodeCount: Int? = nil, candidateEpisodeCount: Int? = nil) -> Rejection? {
+        if let expected = item.kind, let kind, expected != kind { return .kind }
+        if identified { return nil }
+        let keys = Set(titles.map(CatalogTitleSearch.tokens))
+        let exact = names.contains { keys.contains(CatalogTitleSearch.tokens($0)) }
+        let sameNumberedRelease = releaseScoped && item.year != nil && item.year == year &&
+            titles.contains { title in
+                guard let season = TitleMatching.extractedSeason(from: title) else { return false }
+                let base = CatalogTitleSearch.tokens(TitleMatching.withoutSeasonSuffix(title))
+                return !base.isEmpty && names.contains { name in
+                    TitleMatching.extractedSeason(from: name) == season &&
+                        CatalogTitleSearch.tokens(TitleMatching.withoutSeasonSuffix(name)) == base
+                }
+            }
+        guard exact || sameNumberedRelease else { return .title }
+        if let expected = item.year, let year, !Self.yearsAgree(expected, year) { return .year }
+        let yearMatches = item.year != nil && item.year == year
+        let countMatches = expectedEpisodeCount.map { $0 > 0 && $0 == candidateEpisodeCount } ?? false
+        guard yearMatches || countMatches ||
+                (kind != nil && kind == item.kind && item.year != nil && year != nil) else { return .identity }
+        return nil
+    }
+
+    static func yearsAgree(_ expected: Int, _ actual: Int) -> Bool {
+        (1...9999).contains(expected) && (1...9999).contains(actual) && abs(expected - actual) <= 1
+    }
+
+    /// Bare sequel numbers are useful as queries but are never evidence that
+    /// season 1 of a different work is the selected episode.
+    static func explicitSeason(_ names: [String]) -> Int? {
+        let values = Set(names.compactMap(TitleMatching.extractedSeason))
+        return values.count == 1 ? values.first : nil
+    }
+}
+
+struct PlaybackDiscoveryWork: Sendable {
+    let release: Task<PlaybackDiscoveryTarget?, Never>
+    let plan: Task<PlaybackDiscoveryPlan, Never>
+
+    init(item: LibraryItem, imdbID: String?, local: PlaybackDiscoveryTarget.Episode?,
+         displayed: PlaybackDiscoveryTarget.Episode?, tmdbOrder: Bool, session: URLSession,
+         tmdbToken: String, runID: UUID) {
+        let (updates, output) = AsyncStream<PlaybackDiscoveryTarget>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        release = Task {
+            var iterator = updates.makeAsyncIterator()
+            return await iterator.next()
+        }
+        plan = Task {
+            defer { output.finish() }
+            return await PlaybackDiscoveryPlan.load(item: item, imdbID: imdbID, local: local, displayed: displayed,
+                                                    tmdbOrder: tmdbOrder, session: session, tmdbToken: tmdbToken,
+                                                    runID: runID) { known in
+                if let known { output.yield(known) }
+                output.finish()
+            }
+        }
+    }
+
+    func cancel() {
+        release.cancel()
+        plan.cancel()
+    }
+}
+
+struct PlaybackDiscoveryPlan: Sendable {
+    var target: PlaybackDiscoveryTarget
+    var release: PlaybackDiscoveryTarget?
+    var imdbID: String?
+    var kitsuID: Int?
+
+    static func load(item: LibraryItem, imdbID: String?, local: PlaybackDiscoveryTarget.Episode?,
+                     displayed: PlaybackDiscoveryTarget.Episode?, tmdbOrder: Bool, session: URLSession,
+                     tmdbToken: String, runID: UUID,
+                     onCanonicalRelease: @Sendable (PlaybackDiscoveryTarget?) -> Void) async -> Self {
+        let suppliedID = imdbID.flatMap { CatalogIdentity.imdbID($0) ? $0 : nil }
+        let raw = PlaybackDiscoveryTarget(item: item, local: local, global: displayed)
+        var plan = Self(target: raw, release: raw.releaseScoped ? raw : nil, imdbID: suppliedID)
+        let metadataLog = SourceDiscoveryLog(id: runID, provider: "Метаданные", item: item,
+                                             season: displayed?.season, episode: displayed?.number)
+        defer { _ = metadataLog.finish() }
+        let tmdb = TMDBCatalog(session: session, token: tmdbToken)
+        let cache = OnlineSessionCache.shared
+        let idParts = item.id.split(separator: ":")
+        let directTMDB = item.catalogTMDBID ?? (idParts.count == 3 && idParts[0] == "tmdb" ? Int(idParts[2]) : nil)
+        let isSeries = item.kind == .series
+
+        @Sendable func tmdbID() async -> Int? {
+            if let directTMDB { return directTMDB }
+            guard let suppliedID, !raw.releaseScoped, item.kind == .series || item.kind == .movie else { return nil }
+            let key = "\(isSeries):\(suppliedID)"
+            if let cached = await cache.getPlaybackID(key: key) { return cached.value }
+            metadataLog.attempt("imdb_to_tmdb", suppliedID)
+            do {
+                let id = try await tmdb.playbackID(imdbID: suppliedID, isSeries: isSeries)
+                await cache.setPlaybackID(id, key: key)
+                return id
+            } catch { metadataLog.failure(error); return nil }
+        }
+
+        @Sendable func details(_ id: Int?, isSeries: Bool) async -> TMDBCatalog.PlaybackDetails? {
+            guard let id, id > 0, !Task.isCancelled else { return nil }
+            let key = "\(isSeries):\(id)"
+            if let saved = await cache.getPlaybackTMDB(key: key) { return saved }
+            metadataLog.attempt("tmdb", key)
+            do {
+                let value = try await tmdb.playbackDetails(id: id, isSeries: isSeries)
+                await cache.setPlaybackTMDB(value, key: key)
+                metadataLog.results(1)
+                return value
+            } catch { metadataLog.failure(error); return nil }
+        }
+
+        @Sendable func works(_ ids: [Int]) async -> [Int: ShikimoriCatalog.PlaybackWork] {
+            let ids = Array(Set(ids)).sorted()
+            guard !ids.isEmpty, ids.count <= 24, !Task.isCancelled else { return [:] }
+            var found: [Int: ShikimoriCatalog.PlaybackWork] = [:]
+            var missing: [Int] = []
+            for id in ids {
+                if let saved = await cache.getPlaybackAnime(id: id) { found[id] = saved }
+                else { missing.append(id) }
+            }
+            if !missing.isEmpty {
+                metadataLog.attempt("mal", missing.map(String.init).joined(separator: ","))
+                do {
+                    let fetched = try await ShikimoriCatalog(session: session).playbackWorks(ids: missing)
+                    metadataLog.results(fetched.count)
+                    for row in fetched {
+                        guard let id = row.id.isEmpty ? nil : Int(row.id), missing.contains(id) else { continue }
+                        found[id] = row
+                        await cache.setPlaybackAnime(row, id: id)
+                    }
+                } catch { metadataLog.failure(error) }
+            }
+            return found
+        }
+
+        async let originalWork = works([raw.shikimoriID ?? raw.malID].compactMap { $0 })
+        let cardTMDB = await tmdbID()
+        let catalog = await details(cardTMDB, isSeries: isSeries)
+        let origin = await originalWork
+        let work = (raw.shikimoriID ?? raw.malID).flatMap { origin[$0] }
+        if catalog != nil || work != nil { metadataLog.confirmedMetadata() }
+        let season = catalog?.seasons?.first { $0.season_number == displayed?.season }
+        var updated = item
+        if let work, work.mediaKind == item.kind {
+            updated.year = work.airedOn?.year ?? item.year
+            updated.episodeCount = work.episodeCount ?? item.episodeCount
+        }
+        let canonical = work?.titles ?? catalog?.names ?? []
+        let names = PlaybackDiscoveryTarget.names(canonical.isEmpty ? raw.titles : canonical)
+        let catalogIMDb = catalog?.external_ids?.imdb_id.flatMap { CatalogIdentity.imdbID($0) ? $0 : nil }
+        let anime = catalog.map(\.isJapaneseAnimation) ?? (item.anime == true)
+        let requiresMapping = tmdbOrder && anime && item.kind == .series
+        if !raw.releaseScoped {
+            updated.year = (catalog?.first_air_date ?? catalog?.release_date).flatMap { Int($0.prefix(4)) } ?? item.year
+            updated.anime = anime
+            var target = PlaybackDiscoveryTarget(item: updated, titles: names, local: local,
+                                                  global: requiresMapping ? nil : displayed)
+            target.seasonNames = [season?.name].compactMap { $0 }
+            plan = .init(target: target, imdbID: requiresMapping ? nil : (suppliedID ?? catalogIMDb))
+        } else {
+            var exact = PlaybackDiscoveryTarget(item: updated, titles: names, malID: work?.malId.flatMap(Int.init),
+                                                 shikimoriID: work.flatMap { Int($0.id) }, local: local, global: displayed)
+            exact.adjacentMALIDs = adjacentIDs(work)
+            plan = .init(target: exact, release: exact, imdbID: item.kind == .series ? nil : suppliedID)
+        }
+        // Release-local APIs can start using these IDs and names immediately.
+        // They do not need to wait for franchise episode maps to download.
+        onCanonicalRelease(plan.release)
+
+        let animeMappingNeeded = plan.release?.malID != nil || (anime && cardTMDB != nil)
+        guard animeMappingNeeded, !Task.isCancelled else { return plan }
+        let index: AnimePlaybackMappings.Index
+        do {
+            index = try await AnimePlaybackMappings.shared.index(session: session)
+        } catch {
+            metadataLog.failure(error)
+            return plan
+        }
+        if let mal = plan.release?.malID {
+            guard let rows = index.byMAL[mal], rows.count == 1, let ids = rows.first else { return plan }
+            plan.kitsuID = ids.kitsu_id
+            if item.kind == .movie {
+                let imdb = Set((ids.imdb_id ?? []).filter(CatalogIdentity.imdbID))
+                if ids.themoviedb_id?.movie?.count == 1, imdb.count == 1, let candidate = imdb.first,
+                   let verified = await details(ids.themoviedb_id?.movie?.first, isSeries: false),
+                   verified.external_ids?.imdb_id == candidate {
+                    plan.imdbID = candidate
+                    plan = .init(target: .init(item: updated, titles: PlaybackDiscoveryTarget.names(names + verified.names),
+                                               local: nil, global: nil),
+                                 release: plan.release, imdbID: candidate, kitsuID: plan.kitsuID)
+                }
+            } else if let local, let global = index.global(local, for: ids, order: .tvdb),
+                      let franchise = await details(ids.themoviedb_id?.tv, isSeries: true),
+                      franchise.external_ids?.tvdb_id == ids.tvdb_id,
+                      let imdb = franchise.external_ids?.imdb_id, CatalogIdentity.imdbID(imdb) {
+                var franchiseItem = item
+                franchiseItem.year = franchise.first_air_date.flatMap { Int($0.prefix(4)) }
+                let target = PlaybackDiscoveryTarget(item: franchiseItem, titles: PlaybackDiscoveryTarget.names(franchise.names),
+                                                     local: local, global: global, releaseScoped: false)
+                plan = .init(target: target, release: plan.release, imdbID: imdb, kitsuID: plan.kitsuID)
+                metadataLog.attempt("mapped_tvdb", "\(ids.tvdb_id ?? 0):\(global.season):\(global.number)")
+            }
+            return plan
+        }
+
+        guard let cardTMDB else { return plan }
+        let order: AnimePlaybackMappings.Index.Order = tmdbOrder ? .tmdb : .tvdb
+        let seriesIDs = tmdbOrder ? index.byTMDBSeries[cardTMDB] : catalog?.external_ids?.tvdb_id.flatMap { index.byTVDB[$0] }
+        let candidates = item.kind == .movie ? index.byTMDBMovie[cardTMDB] : seriesIDs
+        guard let candidates, candidates.count <= 24 else { return plan }
+        let mapped = await works(candidates.compactMap(\.mal_id))
+        let releases = candidates.compactMap { ids -> (AnimePlaybackMappings.IDs, ShikimoriCatalog.PlaybackWork, PlaybackDiscoveryTarget.Episode?)? in
+            guard let mal = ids.mal_id, let work = mapped[mal], work.malId.flatMap(Int.init) == mal else { return nil }
+            if item.kind == .movie {
+                guard work.mediaKind == .movie, ids.themoviedb_id?.movie?.count == 1 else { return nil }
+                return (ids, work, nil)
+            }
+            guard let displayed, let count = work.episodeCount,
+                  let exact = index.local(displayed, for: ids, order: order, count: count) else { return nil }
+            return (ids, work, exact)
+        }
+        guard releases.count == 1, let (ids, work, exact) = releases.first else {
+            if releases.count > 1 { metadataLog.reject(.ambiguous) }
+            if tmdbOrder, item.kind == .series {
+                plan.imdbID = nil
+            }
+            return plan
+        }
+        var releaseItem = item
+        releaseItem.year = work.airedOn?.year
+        releaseItem.episodeCount = work.episodeCount
+        releaseItem.kind = work.mediaKind ?? item.kind
+        releaseItem.aniLibriaIDs = nil
+        var release = PlaybackDiscoveryTarget(item: releaseItem, titles: PlaybackDiscoveryTarget.names(work.titles),
+                                               malID: ids.mal_id, shikimoriID: Int(work.id),
+                                               local: exact, global: displayed, releaseScoped: true)
+        release.adjacentMALIDs = adjacentIDs(work)
+        plan.release = release
+        plan.kitsuID = ids.kitsu_id
+        if let exact, let global = index.global(exact, for: ids, order: .tvdb) {
+            plan = .init(target: .init(item: updated, titles: names, local: local, global: global, releaseScoped: false),
+                         release: release, imdbID: suppliedID ?? catalogIMDb, kitsuID: plan.kitsuID)
+        } else if tmdbOrder, item.kind == .series {
+            plan.imdbID = nil
+        }
+        if let name = CatalogIdentity.nonblank(season?.name) { plan.target.seasonNames = [name] }
+        return plan
+    }
+
+    private static func adjacentIDs(_ work: ShikimoriCatalog.PlaybackWork?) -> Set<Int> {
+        Set((work?.related ?? []).filter { ["prequel", "sequel"].contains($0.relationKind) }
+            .compactMap { $0.anime?.malId.flatMap(Int.init) })
+    }
+}
+
+/// Correlates bounded provider attempts without including credentials, stream
+/// URLs, headers or URLSession's token-bearing error descriptions.
+final class SourceDiscoveryLog: @unchecked Sendable {
+    @TaskLocal static var current: SourceDiscoveryLog?
+
+    private let id: UUID
+    private let provider: String
+    private let started = ContinuousClock.now
+    private let lock = NSLock()
+    private var requests = 0
+    private var received = 0
+    private var rejected = 0
+    private var delivered = 0
+    private var problem: Outcome?
+    private var reasons: Set<String> = []
+    private var completedSearch = false
+
+    enum Outcome: String {
+        case found, confirmed, notFound, wrongSeason, wrongEpisode, rejected, noPlayableLinks
+        case unavailable, timeout, apiError, cancelled, missingIdentity, notApplicable
+    }
+
+    init(id: UUID, provider: String, item: LibraryItem, season: Int?, episode: Int?) {
+        self.id = id
+        self.provider = provider
+        write("event=started item=\(Self.value(item.id)) season=\(season.map(String.init) ?? "-") episode=\(episode.map(String.init) ?? "-")")
+    }
+
+    func attempt(_ key: String, _ value: String) {
+        lock.withLock { requests += 1 }
+        write("event=request \(key)=\(Self.value(value))")
+    }
+
+    func results(_ count: Int) {
+        lock.withLock { received += count; completedSearch = true }
+        write("event=response candidates=\(count)")
+    }
+
+    func reject(_ reason: PlaybackDiscoveryTarget.Rejection, candidate: String? = nil) {
+        let shouldLog = lock.withLock {
+            rejected += 1
+            reasons.insert(reason.rawValue)
+            return rejected <= 20
+        }
+        if shouldLog {
+            write("event=rejected reason=\(reason.rawValue) candidate=\(Self.value(candidate ?? "-"))")
+        }
+    }
+
+    func failure(_ error: Error) {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+        let status: Int? = if case MediaLocationError.http(let status) = error { status } else { nil }
+        let kind = NetworkFailureKind.classify(error)
+        let outcome: Outcome
+        switch kind {
+        case .timeout, .tlsTimeout: outcome = .timeout
+        case .dnsBlocked, .connectionReset, .antiBotOrGeo: outcome = .unavailable
+        default:
+            if let status, [401, 403, 429, 451, 502, 503, 504].contains(status) { outcome = .unavailable }
+            else if let urlError = error as? URLError,
+                    [.cannotConnectToHost, .notConnectedToInternet, .cannotFindHost].contains(urlError.code) {
+                outcome = .unavailable
+            } else { outcome = .apiError }
+        }
+        lock.withLock { problem = outcome }
+        write("event=error outcome=\(outcome.rawValue) code=\(status ?? (error as? URLError)?.errorCode ?? 0)")
+    }
+
+    func addLinks(_ count: Int) { lock.withLock { delivered += count } }
+    func confirmedMetadata() { lock.withLock { problem = .confirmed } }
+    func missingIdentity() { lock.withLock { problem = .missingIdentity } }
+    func notApplicable() { lock.withLock { problem = .notApplicable } }
+
+    func finish() -> Outcome {
+        let (outcome, counts) = lock.withLock {
+            let outcome: Outcome
+            if Task.isCancelled { outcome = .cancelled }
+            else if delivered > 0 { outcome = .found }
+            else if let problem { outcome = problem }
+            else if reasons.contains(PlaybackDiscoveryTarget.Rejection.episode.rawValue) { outcome = .wrongEpisode }
+            else if reasons.contains(PlaybackDiscoveryTarget.Rejection.season.rawValue) { outcome = .wrongSeason }
+            else if reasons.contains(PlaybackDiscoveryTarget.Rejection.unavailable.rawValue) { outcome = .unavailable }
+            else if rejected > 0 { outcome = .rejected }
+            else if received > 0 { outcome = .noPlayableLinks }
+            else if completedSearch { outcome = .notFound }
+            else { outcome = .unavailable }
+            return (outcome, "requests=\(requests) candidates=\(received) rejected=\(rejected) links=\(delivered)")
+        }
+        write("event=finished outcome=\(outcome.rawValue) \(counts)")
+        return outcome
+    }
+
+    private func write(_ message: String) {
+        #if DEBUG
+        let span = started.duration(to: .now).components
+        let elapsed = span.seconds * 1_000 + span.attoseconds / 1_000_000_000_000_000
+        DebugDiagnosticsStore.log("Поиск источников", "id=\(id.uuidString) provider=\(Self.value(provider)) elapsed_ms=\(elapsed) \(message)")
+        #endif
+    }
+
+    private static func value(_ text: String) -> String {
+        String(text.prefix(140)).debugDescription
+    }
+}

@@ -184,7 +184,7 @@ struct MediaDetailScreen: View {
 
     private var requiresEpisode: Bool {
         !navigation.tracks.isEmpty || item.kodik?.episodes.isEmpty == false || item.stremio?.type == "series"
-            || (item.kind == .series && item.sources.isEmpty)
+            || (item.kind == .series && item.sources.isEmpty) || (item.kind == .special && (item.episodeCount ?? 0) > 1)
     }
 
     private var matchingPersonalConnection: PersonalConnection? {
@@ -1457,7 +1457,8 @@ struct MediaDetailScreen: View {
         var results = unique((warmed?.variants ?? []) + (previous?.variants ?? []))
         var entries = unique(localVariants(for: request) + results)
         var seenResults = Set(results)
-        var seenEntries = Set(entries)
+        var seenEntries: [DetailSourceGroup: Set<MediaLink>] = [:]
+        entries = entries.filter { seenEntries[$0.group, default: []].insert($0.link).inserted }
         var problems: [String] = previous?.warnings ?? []
         var pendingSources = Set<DetailSourceGroup>()
         defer {
@@ -1489,7 +1490,7 @@ struct MediaDetailScreen: View {
                 }
                 for variant in update.variants {
                     if seenResults.insert(variant).inserted { results.append(variant) }
-                    if seenEntries.insert(variant).inserted { entries.append(variant) }
+                    if seenEntries[variant.group, default: []].insert(variant.link).inserted { entries.append(variant) }
                 }
                 if let warning = update.warning, !problems.contains(warning) { problems.append(warning) }
             }
@@ -1515,7 +1516,7 @@ struct MediaDetailScreen: View {
         let completed = Resolution(request: request, variants: results, combined: entries,
                                    warnings: problems, pending: [], completed: true)
         resolution = completed
-        if !results.isEmpty {
+        if !results.isEmpty, problems.isEmpty {
             cachedResolutions = Array(([completed] + cachedResolutions.filter { $0.request != request }).prefix(6))
         }
         continuePlayback(for: request, resolved: results)
@@ -1533,12 +1534,14 @@ struct MediaDetailScreen: View {
 
     private func resolutionUpdates(for request: Lookup, onlySource: PlaybackVariantPreference.Source? = nil,
                                    excludingSource: PlaybackVariantPreference.Source? = nil) -> AsyncStream<ResolutionUpdate> {
+        let episodeRequired = requiresEpisode
         let stremioTarget: (ref: StremioReference, videoID: String?)? = {
             if let reference = item.stremio, let stremioID = request.stremioID {
                 return (reference,
                          request.episodeID == nil ? nil : stremioID)
             }
-            if let imdb = request.imdbID {
+            if let imdb = request.imdbID, !PlaybackDiscoveryTarget.isReleaseCard(item),
+               !(request.episodeID.map { if case .catalog = $0.track { true } else { false } } == true) {
                 let type = requiresEpisode ? "series" : "movie"
                 let ep = request.episodeID.flatMap(navigation.episode)
                 let videoID: String? = ep.flatMap {
@@ -1557,13 +1560,30 @@ struct MediaDetailScreen: View {
         let seasonNum = selectedEpisode.flatMap { $0.season.flatMap(Int.init) ?? 1 }
         let providerSeason = selectedEpisode?.providerSeason.flatMap(Int.init) ?? seasonNum
         let episodeNum = selectedEpisode.flatMap { $0.number.flatMap(Int.init) }
+        let tmdbOrder: Bool = {
+            guard let track = selectedEpisode?.id.track, case .catalog = track else { return false }
+            return !PlaybackDiscoveryTarget.isReleaseCard(item) && (item.catalogTMDBID != nil || Self.extractTMDBID(from: item.id) != nil)
+        }()
         let onlineSource: String? = if case .online(let name) = onlySource { name } else { nil }
         let excludedOnline: String? = if case .online(let name) = excludingSource { name } else { nil }
         let runOnline = (onlySource == nil || onlineSource != nil) && (!requiresEpisode || episodeNum != nil)
         let torrentOnly = !runOnline && onlySource == nil && request.onlineConfig.jacRedEnabled
+        let runID = UUID()
+        let canMapAddons = (stremioTarget == nil || stremioTarget?.ref.isGlobal == true) && !endpoints.isEmpty &&
+            (onlySource == nil || { if case .addon = onlySource { return true }; return false }()) &&
+            (PlaybackDiscoveryTarget.isReleaseCard(item) || request.imdbID != nil ||
+             item.catalogTMDBID != nil || Self.extractTMDBID(from: item.id) != nil) &&
+            (!requiresEpisode || episodeNum != nil)
 
         return AsyncStream { continuation in
             let worker = Task {
+                let local = episodeNum.map { PlaybackDiscoveryTarget.Episode(season: providerSeason ?? 1, number: $0) }
+                let global = episodeNum.map { PlaybackDiscoveryTarget.Episode(season: seasonNum ?? 1, number: $0) }
+                let discovery = (runOnline || torrentOnly || canMapAddons) ? PlaybackDiscoveryWork(
+                    item: item, imdbID: request.imdbID, local: local, displayed: global, tmdbOrder: tmdbOrder,
+                    session: session, tmdbToken: tmdbToken, runID: runID
+                ) : nil
+                defer { discovery?.cancel() }
                 await withTaskGroup(of: Void.self) { group in
                     if request.catalog, let resolveCatalogLinks, excludingSource != .catalog,
                        onlySource == nil || onlySource == .catalog {
@@ -1601,9 +1621,9 @@ struct MediaDetailScreen: View {
                         }
                     }
 
-                    if let target = stremioTarget {
-                        let streamReference = StremioReference(type: target.ref.type, itemID: target.videoID ?? target.ref.itemID)
-                        for endpoint in target.ref.allowedEndpoints(endpoints) {
+                    if stremioTarget != nil || canMapAddons {
+                        let allowed = stremioTarget.map { $0.ref.allowedEndpoints(endpoints) } ?? endpoints
+                        for endpoint in allowed {
                             let host = endpoint.manifest.host ?? "Stremio"
                             let provider = VariantSource.addon(manifestDigest: endpoint.identity, name: host)
                             guard excludingSource != provider.identity, onlySource == nil || onlySource == provider.identity else { continue }
@@ -1612,17 +1632,55 @@ struct MediaDetailScreen: View {
                                 defer { continuation.yield(.init(source: provider, phase: .finished)) }
                                 guard !Task.isCancelled else { return }
                                 let source = StremioSource(session: session, endpoint: endpoint)
+                                let trace = SourceDiscoveryLog(id: runID, provider: host, item: item,
+                                                               season: seasonNum, episode: episodeNum)
+                                defer { _ = trace.finish() }
                                 do {
                                     let manifest = try await source.manifest()
-                                    if manifest.provides("stream", item: streamReference) {
-                                        let links = try await source.streams(target.ref, videoID: target.videoID)
-                                        let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                                        let label = name.isEmpty ? host : String(name.prefix(120))
-                                        let actual = VariantSource.addon(manifestDigest: endpoint.identity, name: label)
-                                        continuation.yield(.init(source: actual, phase: .result,
-                                                                 variants: links.map { Variant(source: actual, link: $0) }))
+                                    var targets: [(ref: StremioReference, videoID: String?)] = []
+                                    if let stremioTarget { targets.append(stremioTarget) }
+                                    let type = episodeRequired ? "series" : "movie"
+                                    let supportsKitsu = manifest.providesExplicitPrefix("kitsu", type: type)
+                                    var attemptedIDs = Set<String>()
+                                    func tryTargets() async -> Bool {
+                                        for target in targets {
+                                            let streamID = target.videoID ?? target.ref.itemID
+                                            let reference = StremioReference(type: target.ref.type, itemID: streamID)
+                                            guard manifest.provides("stream", item: reference), attemptedIDs.insert(streamID).inserted,
+                                                  !Task.isCancelled else { continue }
+                                            trace.attempt("video", streamID)
+                                            let links: [MediaLink]
+                                            do { links = try await source.streams(target.ref, videoID: target.videoID) }
+                                            catch { trace.failure(error); continue }
+                                            trace.results(links.count)
+                                            trace.addLinks(links.count)
+                                            if !links.isEmpty {
+                                                let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                let label = name.isEmpty ? host : String(name.prefix(120))
+                                                let actual = VariantSource.addon(manifestDigest: endpoint.identity, name: label)
+                                                continuation.yield(.init(source: actual, phase: .result,
+                                                                         variants: links.map { Variant(source: actual, link: $0) }))
+                                                return true
+                                            }
+                                        }
+                                        return false
                                     }
+                                    if await tryTargets() { return }
+                                    if canMapAddons, (stremioTarget == nil || supportsKitsu), let plan = await discovery?.plan.value {
+                                        if let imdb = plan.imdbID, !episodeRequired || plan.target.global != nil {
+                                            let video = plan.target.global.map { "\(imdb):\($0.season):\($0.number)" }
+                                            targets.append((.init(type: type, itemID: imdb), video))
+                                        }
+                                        if supportsKitsu, let kitsu = plan.kitsuID, !episodeRequired || plan.release?.local != nil {
+                                            let id = "kitsu:\(kitsu)"
+                                            let video = plan.release?.local.map { "\(id):\($0.number)" }
+                                            targets.append((.init(type: type, itemID: id), video))
+                                        }
+                                        _ = await tryTargets()
+                                    }
+                                    if targets.isEmpty { trace.missingIdentity() }
                                 } catch {
+                                    trace.failure(error)
                                     continuation.yield(.init(source: provider, phase: .result, warning: "\(host): источник недоступен."))
                                 }
                             }
@@ -1645,14 +1703,17 @@ struct MediaDetailScreen: View {
                     }
 
                     if runOnline || torrentOnly {
-                        let resolver = OnlineResolver(session: session, config: request.onlineConfig)
+                        var config = request.onlineConfig
+                        config.tmdbToken = tmdbToken
+                        let resolver = OnlineResolver(session: session, config: config)
                         let currentItem = item
                         let imdbID = request.imdbID
                         group.addTask {
                             for await entry in resolver.streamResolve(for: currentItem, imdbID: imdbID, season: providerSeason,
                                                                       episode: episodeNum,
                                                                       onlySource: torrentOnly ? "JacRed (Торренты)" : onlineSource,
-                                                                       displayedSeason: seasonNum, excludingSource: excludedOnline) {
+                                                                       displayedSeason: seasonNum, excludingSource: excludedOnline,
+                                                                       tmdbOrder: tmdbOrder, discovery: discovery, runID: runID) {
                                 if Task.isCancelled { break }
                                 let source = VariantSource.online(name: entry.sourceName)
                                 continuation.yield(.init(source: source, phase: entry.phase,

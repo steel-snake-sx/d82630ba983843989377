@@ -219,8 +219,9 @@ struct HDRezkaSource {
 
     // MARK: - Search & Page Parsing
 
-    func search(_ query: String, accepting: ([SearchResult]) -> Bool = { !$0.isEmpty }) async throws -> [SearchResult] {
-        let variants = Array(Self.queryVariants(for: query).prefix(4))
+    func search(_ query: String, maxVariants: Int = 4,
+                accepting: ([SearchResult]) -> Bool = { !$0.isEmpty }) async throws -> [SearchResult] {
+        let variants = Array(Self.queryVariants(for: query).prefix(maxVariants))
         var combined: [SearchResult] = []
         var seenURLs = Set<URL>()
 
@@ -229,6 +230,7 @@ struct HDRezkaSource {
         for q in variants {
             try Task.checkCancellation()
             do {
+                SourceDiscoveryLog.current?.attempt("suggestion", q)
                 let ajaxResults = try await ajaxSearch(q)
                 DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") query='\(q)' -> \(ajaxResults.count) items")
                 for r in ajaxResults where seenURLs.insert(r.url).inserted {
@@ -237,6 +239,7 @@ struct HDRezkaSource {
                 if accepting(combined) { return combined }
             } catch {
                 try Task.checkCancellation()
+                SourceDiscoveryLog.current?.failure(error)
                 if Self.stopsSearchOnMirror(error) { throw error }
                 lastError = error
                 break // The full-search endpoint can still work on this mirror.
@@ -255,6 +258,7 @@ struct HDRezkaSource {
             ]
             if let url = parts.url {
                 do {
+                    SourceDiscoveryLog.current?.attempt("search", q)
                     let html = try await fetchHTML(url: url, referer: mirror.absoluteString + "/")
                     let parsed = Self.parseSearchHTML(html, mirror: mirror)
                     DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' -> \(parsed.count) items (HTML \(html.count)B)")
@@ -264,6 +268,7 @@ struct HDRezkaSource {
                     if accepting(combined) { return combined }
                 } catch {
                     try Task.checkCancellation()
+                    SourceDiscoveryLog.current?.failure(error)
                     if Self.stopsSearchOnMirror(error) { throw error }
                     lastError = error
                     DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' error=\(NetworkFailureKind.classify(error).shortLabel)")
@@ -353,6 +358,7 @@ struct HDRezkaSource {
         chronologicalSeason: Int? = nil,
         chronologicalEpisode: Int? = nil,
         standaloneSeason: Bool = false,
+        requiresAdvertisedEpisode: Bool = false,
         onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in }
     ) async -> (links: [MediaLink], authRequired: Bool) {
         guard !translators.isEmpty else { return ([], false) }
@@ -392,9 +398,12 @@ struct HDRezkaSource {
                         // If the page already shows IDs different from displayed
                         // numbering, get this translation's own mapping first.
                         let nonCanonical = chronologicalSeason.map(String.init) != season || displayedEpisode.map(String.init) != episode
-                        if chronologicalSeason != nil, nonCanonical, let exact = await episodeForVoice() {
-                            let stream = await resolve(exact.season, exact.episode)
-                            return (stream.links, stream.authRequired)
+                        if chronologicalSeason != nil, nonCanonical || requiresAdvertisedEpisode {
+                            if let exact = await episodeForVoice() {
+                                let stream = await resolve(exact.season, exact.episode)
+                                return (stream.links, stream.authRequired)
+                            }
+                            if requiresAdvertisedEpisode { return ([], false) }
                         }
                         let primary = await resolve(season, episode)
                         if primary.canLookUpEpisode, !nonCanonical, let exact = await episodeForVoice(),
@@ -480,11 +489,15 @@ struct HDRezkaSource {
         guard let seasonID = named ?? (known.contains(String(season)) ? String(season) : nil)
             ?? (standalone && known.count == 1 ? known.first : nil) else { return nil }
         let candidates = lineup.episodes.filter { $0.season == seasonID }
-        let labelled = candidates.filter { ep in
-            firstCapture(#"(?i)^(?:серия|эпизод|episode)\s*(\d+)\b"#, in: ep.title).flatMap(Int.init) == episode
+        let labelled = candidates.compactMap { ep -> (EpisodeItem, Int)? in
+            firstCapture(#"(?i)^(?:серия|эпизод|episode)\s*(\d+)\b"#, in: ep.title)
+                .flatMap(Int.init).map { (ep, $0) }
         }
-        if labelled.count == 1 { return labelled.first }
-        return candidates.first { Int($0.episode) == episode }
+        let exact = labelled.filter { $0.1 == episode }
+        if !exact.isEmpty { return exact.count == 1 ? exact[0].0 : nil }
+        return candidates.first { candidate in
+            Int(candidate.episode) == episode && !labelled.contains(where: { $0.0.episode == candidate.episode })
+        }
     }
 
     func resolveMovieStreams(details: PageDetails, translator: Translator) async -> [MediaLink] {

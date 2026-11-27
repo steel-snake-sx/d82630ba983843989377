@@ -38,6 +38,7 @@ struct CollapsSource {
 
         for path in paths {
             for host in Self.hosts {
+                if Task.isCancelled { return nil }
                 guard await !OnlineSessionCache.shared.shouldSkip(host: host),
                       let url = URL(string: "https://\(host)/embed/\(path)") else { continue }
                 var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
@@ -46,12 +47,15 @@ struct CollapsSource {
                 req.setValue("https://\(host)/", forHTTPHeaderField: "Referer")
 
                 do {
+                    SourceDiscoveryLog.current?.attempt("lookup", path)
                     let data = try await boundedHTTPSData(session: session, request: req, limit: 2 * 1024 * 1024)
                     if let html = String(data: data, encoding: .utf8),
                        let parsed = Self.parseHTML(html) {
                         return parsed
                     }
+                    SourceDiscoveryLog.current?.failure(MediaLocationError.invalidCatalog)
                 } catch {
+                    SourceDiscoveryLog.current?.failure(error)
                     await OnlineSessionCache.shared.recordFailure(host: host, error: error)
                     continue
                 }
@@ -81,8 +85,8 @@ struct CollapsSource {
                     var episodes: [EpisodeEntry] = []
                     for s in seasons {
                         for ep in s.episodes ?? [] {
-                            guard let rawHLS = ep.hls, let hls = httpsURL(rawHLS)?.absoluteString else { continue }
-                            let epNum = Int(ep.episode ?? "") ?? 0
+                            guard let rawHLS = ep.hls, let hls = httpsURL(rawHLS)?.absoluteString,
+                                  let epNum = ep.number, epNum >= 0 else { continue }
                             let subs = (ep.cc ?? []).compactMap { sub -> ExternalSubtitle? in
                                 guard let u = sub.url.flatMap(httpsURL)?.absoluteString,
                                       let name = sub.name, !name.isEmpty else { return nil }
@@ -92,7 +96,7 @@ struct CollapsSource {
                             episodes.append(EpisodeEntry(
                                 season: s.season,
                                 episode: epNum,
-                                title: ep.title ?? "Серия \(ep.episode ?? "")",
+                                title: ep.title ?? "Серия \(epNum)",
                                 hlsURL: hls,
                                 audioNames: names,
                                 subtitles: subs
@@ -104,6 +108,7 @@ struct CollapsSource {
                     }
                 }
             }
+            return nil
         }
 
         // Movie source
@@ -120,11 +125,22 @@ struct CollapsSource {
         struct RawAudio: Decodable { let names: [String]? }
         struct RawCC: Decodable { let url: String?; let name: String? }
         struct RawEpisode: Decodable {
-            let episode: String?
+            enum CodingKeys: CodingKey { case episode, title, hls, audio, cc }
+            let number: Int?
             let title: String?
             let hls: String?
             let audio: RawAudio?
             let cc: [RawCC]?
+
+            init(from decoder: Decoder) throws {
+                let data = try decoder.container(keyedBy: CodingKeys.self)
+                number = (try? data.decode(Int.self, forKey: .episode))
+                    ?? (try? data.decode(String.self, forKey: .episode)).flatMap(Int.init)
+                title = try? data.decode(String.self, forKey: .title)
+                hls = try? data.decode(String.self, forKey: .hls)
+                audio = try? data.decode(RawAudio.self, forKey: .audio)
+                cc = try? data.decode([RawCC].self, forKey: .cc)
+            }
         }
         let season: Int
         let episodes: [RawEpisode]?

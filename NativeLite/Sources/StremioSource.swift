@@ -136,6 +136,19 @@ struct StremioManifest: Decodable {
                 && (prefixes?.contains(where: { item.itemID.hasPrefix($0) }) ?? true)
         }
     }
+
+    func providesExplicitPrefix(_ prefix: String, type: String) -> Bool {
+        resources.contains { entry in
+            switch entry {
+            case .name(let name):
+                return name == "stream" && (types?.contains(type) ?? true) &&
+                    (idPrefixes?.contains { $0 == prefix || $0 == "\(prefix):" } ?? false)
+            case .rules(let rules):
+                return rules.name == "stream" && ((rules.types ?? types)?.contains(type) ?? true) &&
+                    ((rules.idPrefixes ?? idPrefixes)?.contains { $0 == prefix || $0 == "\(prefix):" } ?? false)
+            }
+        }
+    }
 }
 
 struct StremioVideo: Decodable, Hashable {

@@ -116,6 +116,50 @@ struct ShikimoriCatalog {
         return request
     }
 
+    struct PlaybackWork: Decodable, Sendable {
+        struct AirDate: Decodable, Sendable { let year: Int? }
+        struct Relation: Decodable, Sendable {
+            struct Work: Decodable, Sendable { let malId: String? }
+            let relationKind: String
+            let anime: Work?
+        }
+        let id: String
+        let malId: String?
+        let name: String
+        let russian: String?
+        let english: String?
+        let japanese: String?
+        let synonyms: [String]?
+        let kind: String?
+        let episodes: Int?
+        let episodesAired: Int?
+        let airedOn: AirDate?
+        let related: [Relation]?
+
+        var titles: [String] { [russian, name, english, japanese].compactMap { $0 } + (synonyms ?? []) }
+        var mediaKind: MediaKind? { animeKind(kind) }
+        var episodeCount: Int? {
+            [episodes, episodesAired].compactMap { $0 }.filter { $0 > 0 }.max()
+        }
+    }
+
+    func playbackWorks(ids: [Int]) async throws -> [PlaybackWork] {
+        guard !ids.isEmpty, ids.count <= 24, ids.allSatisfy({ $0 > 0 }) else { return [] }
+        struct Payload: Decodable { let animes: [PlaybackWork] }
+        struct Envelope: Decodable { let data: Payload }
+        var request = try Self.graphQL("""
+            query PlaybackWorks($ids: String!) {
+                animes(ids: $ids, limit: 24) {
+                    id malId name russian english japanese synonyms episodes episodesAired kind airedOn { year }
+                    related { relationKind anime { malId } }
+                }
+            }
+            """, variables: ["ids": ids.map(String.init).joined(separator: ",")])
+        request.timeoutInterval = 6
+        let result = try JSONDecoder().decode(Envelope.self, from: await boundedHTTPSData(session: session, request: request))
+        return result.data.animes
+    }
+
     static func request(query: String = "", shelf: Shelf? = nil, year: Int? = nil,
                         facets: Set<CatalogFacet.ID> = [], rating: String? = nil, censored: Bool = true) throws -> URLRequest {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,7 +185,7 @@ struct ShikimoriCatalog {
                                    $genre: String, $rating: RatingString, $censored: Boolean) {
                     animes(search: $search, order: $order, season: $season, genre: $genre, rating: $rating,
                            limit: 24, censored: $censored) {
-                        id malId name russian english japanese synonyms kind description episodes score rating status
+                         id malId name russian english japanese synonyms kind description episodes episodesAired score rating status
                         airedOn { year } poster { mainUrl }
                         genres { id name russian kind }
                         videos { kind url }
@@ -166,6 +210,7 @@ struct ShikimoriCatalog {
             let kind: String?
             let description: String?
             let episodes: Int?
+            let episodesAired: Int?
             let score: Double?
             let rating: CatalogClassification.Field<String>?
             let status: CatalogClassification.Field<String>?
@@ -202,7 +247,9 @@ struct ShikimoriCatalog {
                                 title: title, overview: MetadataTextCleaner.clean(row.description),
                                 poster: row.poster?.mainUrl.flatMap(httpsURL)?.absoluteString, trailer: trailer,
                                 kind: kind, anime: true, year: row.airedOn?.year,
-                                rating: row.score, episodeCount: row.episodes, originalTitle: original,
+                                rating: row.score,
+                                episodeCount: [row.episodes, row.episodesAired].compactMap { $0 }.filter { $0 > 0 }.max(),
+                                originalTitle: original,
                                 genres: row.genres?.filter { $0.kind == "genre" }.compactMap {
                                     CatalogIdentity.nonblank($0.russian) ?? CatalogIdentity.nonblank($0.name)
                                    }, alternateTitles: ([row.russian, row.english, row.name, row.japanese]
@@ -264,6 +311,7 @@ struct AniLibriaSource {
         let is_blocked_by_geo: Bool?
         let is_blocked_by_copyrights: Bool?
         var mal: MAL? = nil
+        var mediaKind: MediaKind? { animeKind(type?.value) }
     }
 
     func load(query: String) async throws -> [LibraryItem] {
@@ -297,10 +345,17 @@ struct AniLibriaSource {
     }
 
     func searchReleases(query: String) async -> [SearchRelease] {
+        (try? await fetchReleaseMatches(query: query))?.filter {
+            $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true
+        } ?? []
+    }
+
+    func fetchReleaseMatches(query: String) async throws -> [SearchRelease] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
+        var lastError: Error = URLError(.cannotConnectToHost)
         for base in await orderedRoots() {
-            if Task.isCancelled { return [] }
+            try Task.checkCancellation()
             guard let host = URL(string: base)?.host,
                   await !OnlineSessionCache.shared.shouldSkip(host: host) else { continue }
             var parts = URLComponents(string: "\(base)/api/v1/app/search/releases")!
@@ -311,20 +366,21 @@ struct AniLibriaSource {
             req.httpShouldHandleCookies = false
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             do {
+                SourceDiscoveryLog.current?.attempt("title", text)
                 let data = try await boundedHTTPSData(session: session, request: req)
                 let releases = try JSONDecoder().decode([SearchRelease].self, from: data)
-                let allowed = releases.filter { $0.is_blocked_by_geo != true && $0.is_blocked_by_copyrights != true }
-                DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(host) query='\(text)' -> \(allowed.count) releases")
+                SourceDiscoveryLog.current?.results(releases.count)
                 await rememberAPIHost(host)
                 // Both domains expose the same catalog. A valid empty result
                 // is a title miss, not a reason to repeat it on a mirror.
-                return allowed
+                return releases
             } catch {
+                lastError = error
                 await OnlineSessionCache.shared.recordFailure(host: host, error: error)
                 DebugDiagnosticsStore.log("AniLibria", "stage=search domain=\(host) query='\(text)' err=\(NetworkFailureKind.classify(error).shortLabel)")
             }
         }
-        return []
+        throw lastError
     }
 
     func findBestRelease(queries: [String], year: Int?, season: Int?, kind: MediaKind?) async -> SearchRelease? {
@@ -339,6 +395,20 @@ struct AniLibriaSource {
             }
         }
         return nil
+    }
+
+    static func rejection(_ row: SearchRelease, for target: PlaybackDiscoveryTarget) -> PlaybackDiscoveryTarget.Rejection? {
+        guard row.id > 0 else { return .identity }
+        if row.is_blocked_by_geo == true || row.is_blocked_by_copyrights == true { return .unavailable }
+        let matchedID = target.malID != nil && target.malID == row.mal?.id
+        if target.malID != nil, let other = row.mal?.id, !matchedID {
+            return target.adjacentMALIDs.contains(other) ? .season : .identity
+        }
+        if !target.releaseScoped, let selected = target.global,
+           (PlaybackDiscoveryTarget.explicitSeason(row.name.titles) ?? 1) != selected.season { return .season }
+        return target.rejection(names: row.name.titles, year: row.year, kind: row.mediaKind, identified: matchedID,
+                                expectedEpisodeCount: target.releaseScoped ? target.item.episodeCount : nil,
+                                candidateEpisodeCount: row.episodes_total)
     }
 
     static func pickBestRelease(from releases: [SearchRelease], queries: [String], year: Int?,

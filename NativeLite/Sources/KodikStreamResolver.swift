@@ -187,19 +187,8 @@ struct AnixartSource {
     func search(queries: [String], season: Int? = nil, kind: MediaKind? = nil) async -> Release? {
         for raw in queries.prefix(3) {
             guard !Task.isCancelled else { return nil }
-            let clean = raw
-                .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)"#, with: " ", options: .regularExpression)
-                .replacingOccurrences(of: "-", with: " ")
-                .replacingOccurrences(of: "_", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, let body = try? JSONSerialization.data(withJSONObject: ["query": clean, "searchBy": 0])
-            else { continue }
-
-            struct Response: Decodable { let content: [Release]? }
             do {
-                let decoded = try await api(Response.self, path: "search/releases/0", body: body)
-                guard let releases = decoded.content, !releases.isEmpty else { continue }
-
+                let releases = try await searchReleases(raw)
                 if let picked = Self.pickBestRelease(from: releases, queries: queries, season: season, kind: kind) {
                     DebugDiagnosticsStore.log("Anixart", "matched '\(picked.title_ru ?? picked.title_original ?? "\(picked.id)")' (id=\(picked.id), season=\(season ?? 1))")
                     return picked
@@ -209,6 +198,17 @@ struct AnixartSource {
             }
         }
         return nil
+    }
+
+    func searchReleases(_ query: String) async throws -> [Release] {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return [] }
+        struct Response: Decodable { let content: [Release] }
+        let body = try JSONSerialization.data(withJSONObject: ["query": clean, "searchBy": 0])
+        SourceDiscoveryLog.current?.attempt("title", clean)
+        let value = try await api(Response.self, path: "search/releases/0", body: body)
+        SourceDiscoveryLog.current?.results(value.content.count)
+        return value.content
     }
 
     private func api<Value: Decodable>(_ type: Value.Type, path: String, body: Data? = nil) async throws -> Value {
@@ -280,8 +280,13 @@ struct AnixartSource {
                         onLinks: @escaping @Sendable ([MediaLink]) -> Void = { _ in },
                         onRegionDenial: @escaping @Sendable () -> Void = {}) async -> [MediaLink] {
         struct TypesResp: Decodable { let types: [Dubber]? }
-        guard let response = try? await api(TypesResp.self, path: "episode/\(releaseID)"),
-              let types = response.types else { return [] }
+        let types: [Dubber]
+        do {
+            types = try await api(TypesResp.self, path: "episode/\(releaseID)").types ?? []
+        } catch {
+            SourceDiscoveryLog.current?.failure(error)
+            return []
+        }
 
         let dubbers = types
             .sorted { a, b in
@@ -300,15 +305,19 @@ struct AnixartSource {
             .prefix(6)
 
         return await withTaskGroup(of: [MediaLink].self) { group in
-            for dubber in dubbers {
+            var queue = dubbers.makeIterator()
+            func enqueue() {
+                guard !Task.isCancelled, let dubber = queue.next() else { return }
                 group.addTask {
                     await resolveDubber(releaseID: releaseID, dubber: dubber, episode: episode, onRegionDenial: onRegionDenial)
                 }
             }
+            for _ in 0..<2 { enqueue() }
             var all: [MediaLink] = []
             for await batch in group {
                 all.append(contentsOf: batch)
                 if !batch.isEmpty, !Task.isCancelled { onLinks(batch) }
+                enqueue()
             }
             return all
         }
@@ -320,13 +329,18 @@ struct AnixartSource {
         struct EpisodesResp: Decodable { let episodes: [EpisodeEntry]? }
 
         let path = "episode/\(releaseID)/\(dubber.id)"
-        guard let sourceResponse = try? await api(SourcesResp.self, path: path),
-              let sources = sourceResponse.sources,
-              let kodikSrc = sources.first(where: { $0.name.localizedCaseInsensitiveContains("kodik") }) ?? sources.first,
-              let episodeResponse = try? await api(EpisodesResp.self, path: "\(path)/\(kodikSrc.id)"),
-              let episodes = episodeResponse.episodes else { return [] }
+        let episodes: [EpisodeEntry]
+        do {
+            guard let sources = try await api(SourcesResp.self, path: path).sources,
+                  let kodikSrc = sources.first(where: { $0.name.localizedCaseInsensitiveContains("kodik") }) else { return [] }
+            episodes = try await api(EpisodesResp.self, path: "\(path)/\(kodikSrc.id)").episodes ?? []
+        } catch {
+            SourceDiscoveryLog.current?.failure(error)
+            return []
+        }
 
         let epObj = Self.episode(in: episodes, number: episode)
+        if epObj == nil { SourceDiscoveryLog.current?.reject(.episode, candidate: String(releaseID)) }
         guard let rawURL = epObj?.url,
               let embedURL = httpsURL(rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL),
               let host = embedURL.host, KodikStreamResolver.isPlayerHost(host) else { return [] }
@@ -335,11 +349,9 @@ struct AnixartSource {
     }
 
     static func episode(in episodes: [EpisodeEntry], number: Int) -> EpisodeEntry? {
-        guard number > 0 else { return episodes.first { $0.position == number } }
-        if episodes.allSatisfy({ $0.position == nil }) {
-            return episodes.indices.contains(number - 1) ? episodes[number - 1] : nil
-        }
         let zeroBased = episodes.enumerated().allSatisfy { $0.element.position == $0.offset }
-        return episodes.first { $0.position == (zeroBased ? number - 1 : number) }
+        let position = zeroBased && number > 0 ? number - 1 : number
+        let matches = episodes.filter { $0.position == position }
+        return matches.count == 1 ? matches.first : nil
     }
 }

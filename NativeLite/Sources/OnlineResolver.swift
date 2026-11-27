@@ -61,7 +61,7 @@ enum TitleMatching {
     /// into their true chronological season number (`2`) for multi-season sources.
     static func effectiveSeason(for item: LibraryItem, selectedSeason: Int?) -> Int? {
         guard let selectedSeason else { return nil }
-        guard item.kind != .movie else { return selectedSeason }
+        guard item.kind != .movie, PlaybackDiscoveryTarget.isReleaseCard(item) || item.kodik != nil else { return selectedSeason }
         if selectedSeason == 1, let inferred = inferredTitleSeason(for: item), inferred >= 2 {
             return inferred
         }
@@ -126,6 +126,9 @@ actor OnlineSessionCache {
     private var anixartReleases: [String: CachedEntry<Int>] = [:]
     private var filmixPosts: [String: CachedEntry<FilmixSource.PostResponse>] = [:]
     private var jacRedResults: [String: CachedEntry<[MediaLink]>] = [:]
+    private var playbackTMDB: [String: CachedEntry<TMDBCatalog.PlaybackDetails>] = [:]
+    private var playbackAnime: [String: CachedEntry<ShikimoriCatalog.PlaybackWork>] = [:]
+    private var playbackIDs: [String: CachedEntry<Int?>] = [:]
 
     func shouldSkip(host: String) -> Bool {
         let key = host.lowercased()
@@ -166,6 +169,9 @@ actor OnlineSessionCache {
         anixartReleases.removeAll()
         filmixPosts.removeAll()
         jacRedResults.removeAll()
+        playbackTMDB.removeAll()
+        playbackAnime.removeAll()
+        playbackIDs.removeAll()
     }
 
     private func fresh<V>(_ map: inout [String: CachedEntry<V>], key: String) -> V? {
@@ -202,6 +208,17 @@ actor OnlineSessionCache {
 
     func getJacRed(key: String) -> [MediaLink]? { fresh(&jacRedResults, key: key) }
     func setJacRed(_ value: [MediaLink], key: String) { store(&jacRedResults, key: key, value: value) }
+
+    func getPlaybackTMDB(key: String) -> TMDBCatalog.PlaybackDetails? { fresh(&playbackTMDB, key: key) }
+    func setPlaybackTMDB(_ value: TMDBCatalog.PlaybackDetails, key: String) { store(&playbackTMDB, key: key, value: value) }
+    func getPlaybackAnime(id: Int) -> ShikimoriCatalog.PlaybackWork? { fresh(&playbackAnime, key: String(id)) }
+    func setPlaybackAnime(_ value: ShikimoriCatalog.PlaybackWork, id: Int) { store(&playbackAnime, key: String(id), value: value) }
+    func getPlaybackID(key: String) -> CachedEntry<Int?>? {
+        let entry = playbackIDs[key]
+        guard let entry, Date().timeIntervalSince(entry.storedAt) < cacheTTL else { return nil }
+        return entry
+    }
+    func setPlaybackID(_ value: Int?, key: String) { store(&playbackIDs, key: key, value: value) }
 }
 
 /// Unified native stream & episode resolver across CDNVideoHub, Collaps,
@@ -219,6 +236,7 @@ struct OnlineResolver {
         var aniLibriaEnabled: Bool = true
         var kodikToken: String = ""
         var jacRedEnabled: Bool = true
+        var tmdbToken: String = ""
     }
 
     struct ResolvedResult: Sendable {
@@ -258,6 +276,9 @@ struct OnlineResolver {
         let phase: Phase
     }
 
+    private typealias ProviderResult = (String, [MediaLink], String?)
+    private typealias DeliverLinks = @Sendable ([MediaLink]) -> Void
+
     /// Streams providers independently, including incremental voice results
     /// and silent completion. Batch callers can request only one provider.
     func streamResolve(
@@ -267,96 +288,153 @@ struct OnlineResolver {
         episode: Int?,
         onlySource: String? = nil,
         displayedSeason: Int? = nil,
-        excludingSource: String? = nil
+        excludingSource: String? = nil,
+        tmdbOrder: Bool = false,
+        discovery: PlaybackDiscoveryWork? = nil,
+        runID: UUID = UUID()
     ) -> AsyncStream<SourceUpdate> {
-        let titleCandidates = Self.titleCandidates(for: item)
         let isAnime = Self.isAnimeLike(item)
+        let canIdentifyAnime = isAnime || imdbID != nil || item.catalogTMDBID != nil || item.id.hasPrefix("tmdb:")
         let effectiveSeason = displayedSeason ?? TitleMatching.effectiveSeason(for: item, selectedSeason: season)
+        let local = episode.map { PlaybackDiscoveryTarget.Episode(season: season ?? 1, number: $0) }
+        let displayed = episode.map { PlaybackDiscoveryTarget.Episode(season: effectiveSeason ?? 1, number: $0) }
 
         return AsyncStream { continuation in
             let worker = Task {
-                await withTaskGroup(of: (String, (String, [MediaLink], String?)).self) { group in
+                let work = discovery ?? PlaybackDiscoveryWork(item: item, imdbID: imdbID, local: local, displayed: displayed,
+                                                               tmdbOrder: tmdbOrder, session: session, tmdbToken: config.tmdbToken,
+                                                               runID: runID)
+                let metadata = work.plan
+                defer { if discovery == nil { work.cancel() } }
+                await withTaskGroup(of: (String, ProviderResult, SourceDiscoveryLog.Outcome).self) { group in
                     var inFlight: [String: Int] = [:]
-                    var jobs: [(name: String, work: @Sendable () async -> (String, [MediaLink], String?))] = []
-                    func add(_ name: String, _ work: @escaping @Sendable () async -> (String, [MediaLink], String?)) {
+                    var jobs: [(name: String, work: @Sendable () async -> (String, ProviderResult, SourceDiscoveryLog.Outcome))] = []
+                    var providerStates: [String: [SourceDiscoveryLog.Outcome]] = [:]
+                    func add(_ name: String, strategy: String? = nil,
+                             _ work: @escaping @Sendable (@escaping DeliverLinks) async -> ProviderResult) {
                         guard name != excludingSource, onlySource == nil || onlySource == name else { return }
-                        jobs.append((name, work))
+                        jobs.append((name, {
+                            let trace = SourceDiscoveryLog(id: runID, provider: strategy ?? name, item: item,
+                                                           season: effectiveSeason, episode: episode)
+                            let result = await SourceDiscoveryLog.$current.withValue(trace) {
+                                await work { links in
+                                    guard !Task.isCancelled, !links.isEmpty else { return }
+                                    trace.addLinks(links.count)
+                                    continuation.yield(.init(sourceName: name, links: links, phase: .result))
+                                }
+                            }
+                            trace.addLinks(result.1.count)
+                            return (name, result, trace.finish())
+                        }))
                     }
 
-                    // 1. CDN VideoHub
-                    if config.cdnVideoHubEnabled, let imdbID {
-                        add("CDN VideoHub") {
-                            await resolveCDNVideoHub(imdbID: imdbID, season: effectiveSeason, episode: episode)
+                    let directIMDb = !PlaybackDiscoveryTarget.isReleaseCard(item) && !tmdbOrder
+                        ? imdbID.flatMap { CatalogIdentity.imdbID($0) ? $0 : nil } : nil
+                    if config.cdnVideoHubEnabled {
+                        add("CDN VideoHub") { emit in
+                            if let directIMDb {
+                                return await resolveCDNVideoHub(imdbID: directIMDb, season: displayed?.season, episode: episode, onLinks: emit)
+                            }
+                            let plan = await metadata.value
+                            guard let imdbID = plan.imdbID else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("CDN VideoHub", [], nil)
+                            }
+                            return await resolveCDNVideoHub(imdbID: imdbID, season: plan.target.global?.season,
+                                                            episode: plan.target.global?.number, onLinks: emit)
                         }
                     }
 
-                    // 2. Collaps
-                    if config.collapsEnabled, let imdbID {
-                        add("Collaps") {
-                            await resolveCollaps(imdbID: imdbID, season: effectiveSeason, episode: episode)
+                    if config.collapsEnabled {
+                        add("Collaps") { _ in
+                            if let directIMDb {
+                                return await resolveCollaps(imdbID: directIMDb, season: displayed?.season, episode: episode)
+                            }
+                            let plan = await metadata.value
+                            guard let imdbID = plan.imdbID else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("Collaps", [], nil)
+                            }
+                            return await resolveCollaps(imdbID: imdbID, season: plan.target.global?.season,
+                                                         episode: plan.target.global?.number)
                         }
                     }
 
-                    // 3. HDRezka
-                    if config.hdRezkaEnabled, !titleCandidates.isEmpty {
-                        add("HDRezka") {
-                            await resolveHDRezkaWithFallback(
-                                item: item,
-                                titles: titleCandidates,
-                                effectiveSeason: effectiveSeason,
-                                episode: episode,
-                                onLinks: { continuation.yield(.init(sourceName: "HDRezka", links: $0, phase: .result)) }
-                            )
+                    if config.hdRezkaEnabled {
+                        add("HDRezka") { emit in
+                            let plan = await metadata.value
+                            return await resolveHDRezkaWithFallback(target: plan.target, release: plan.release, onLinks: emit)
                         }
                     }
 
-                    // 4. Filmix
-                    if config.filmixEnabled, !titleCandidates.isEmpty {
-                        add("Filmix") {
-                            await resolveFilmix(item: item, titles: titleCandidates, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode)
+                    if config.filmixEnabled {
+                        add("Filmix") { _ in
+                            let plan = await metadata.value
+                            return await resolveFilmix(target: plan.target, release: plan.release)
                         }
                     }
 
-                    // 5. AniLibria
-                    // General TV catalogs do not always classify an anime as
-                    // animation. Let AniLibria's title/type/season matcher
-                    // decide instead of excluding those cards up front.
-                    if config.aniLibriaEnabled, (isAnime || item.kind == .series), !titleCandidates.isEmpty {
-                        let targetEp = episode ?? 1
-                        add("AniLibria") {
-                            await resolveAniLibria(item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp)
+                    if config.aniLibriaEnabled, canIdentifyAnime || item.kind == .series {
+                        add("AniLibria") { _ in
+                            if let release = await work.release.value { return await resolveAniLibria(target: release) }
+                            let plan = await metadata.value
+                            let target = plan.release ?? plan.target
+                            guard target.releaseScoped || target.item.anime == true || target.item.kind == .series else {
+                                SourceDiscoveryLog.current?.notApplicable()
+                                return ("AniLibria", [], nil)
+                            }
+                            return await resolveAniLibria(target: target)
                         }
                     }
 
-                    // 6. Anixart + Kodik
-                    if config.anixartKodikEnabled, isAnime, !titleCandidates.isEmpty {
-                        let targetEp = episode ?? 1
-                        add("Kodik") {
-                            await resolveAnixartKodik(
-                                item: item, titles: titleCandidates, season: effectiveSeason, episode: targetEp,
-                                onLinks: { continuation.yield(.init(sourceName: "Kodik", links: $0, phase: .result)) },
+                    if config.anixartKodikEnabled, canIdentifyAnime {
+                        add("Kodik", strategy: "Kodik / Anixart") { emit in
+                            let target: PlaybackDiscoveryTarget
+                            if let release = await work.release.value { target = release }
+                            else {
+                                let plan = await metadata.value
+                                target = plan.release ?? plan.target
+                            }
+                            guard target.releaseScoped || target.item.anime == true else {
+                                SourceDiscoveryLog.current?.notApplicable()
+                                return ("Kodik", [], nil)
+                            }
+                            return await resolveAnixartKodik(target: target, onLinks: emit,
                                 onRegionDenial: { continuation.yield(.init(sourceName: "Kodik", warning: KodikStreamResolver.regionWarning, phase: .result)) }
                             )
                         }
                     }
 
-                    // 7. Kodik API search (when token is configured)
                     let token = config.kodikToken.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !token.isEmpty, (isAnime || item.kodik != nil), !titleCandidates.isEmpty {
-                        add("Kodik") {
-                            await resolveKodikAPI(
-                                token: token, titles: titleCandidates, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode,
+                    if !token.isEmpty {
+                        add("Kodik", strategy: "Kodik / API") { emit in
+                            let plan = await metadata.value
+                            return await resolveKodikAPI(token: token, plan: plan, onLinks: emit,
                                 onRegionDenial: { continuation.yield(.init(sourceName: "Kodik", warning: KodikStreamResolver.regionWarning, phase: .result)) }
                             )
                         }
                     }
 
-                    // Embedded Kodik links on catalog item
+                    if config.jacRedEnabled {
+                        add("JacRed (Торренты)") { _ in
+                            let plan = await metadata.value
+                            let target = plan.release ?? plan.target
+                            let cacheKey = "\(item.id)|\(effectiveSeason ?? -1)|\(episode ?? -1)"
+                            if let cached = await OnlineSessionCache.shared.getJacRed(key: cacheKey) {
+                                return ("JacRed (Торренты)", cached, nil)
+                            }
+                            let links = await JacRedSource(session: session).search(target: target)
+                            if !links.isEmpty { await OnlineSessionCache.shared.setJacRed(links, key: cacheKey) }
+                            return ("JacRed (Торренты)", links, nil)
+                        }
+                    }
+
                     if let kodik = item.kodik {
-                        let targetLinks = Self.kodikLinks(in: kodik, fallbackSources: item.sources, uiSeason: season, effectiveSeason: effectiveSeason, episode: episode)
+                        let targetLinks = Self.kodikLinks(in: kodik, fallbackSources: item.sources, selected: local)
                         for embed in targetLinks.prefix(4) {
                             if let url = httpsURL(embed.url) {
-                                add("Kodik") {
+                                add("Kodik", strategy: "Kodik / карточка") { _ in
+                                    SourceDiscoveryLog.current?.attempt("kodik", kodik.providerID)
                                     let resolved = await KodikStreamResolver.resolve(embedURL: url, voice: embed.voice, session: session) {
                                         continuation.yield(.init(sourceName: "Kodik", warning: KodikStreamResolver.regionWarning, phase: .result))
                                     }
@@ -366,40 +444,34 @@ struct OnlineResolver {
                         }
                     }
 
-                    // 8. JacRed built-in torrents
-                    if config.jacRedEnabled, !titleCandidates.isEmpty {
-                        add("JacRed (Торренты)") {
-                            let cacheKey = "\(item.id)|\(effectiveSeason ?? 0)|\(item.kind?.rawValue ?? "")"
-                            if let cached = await OnlineSessionCache.shared.getJacRed(key: cacheKey) {
-                                return ("JacRed (Торренты)", cached, nil)
-                            }
-                            let jac = JacRedSource(session: session)
-                            let links = await jac.search(
-                                queries: titleCandidates,
-                                year: item.year,
-                                isSeries: item.kind == .series || effectiveSeason != nil
-                            )
-                            if !links.isEmpty {
-                                await OnlineSessionCache.shared.setJacRed(links, key: cacheKey)
-                            }
-                            return ("JacRed (Торренты)", links, nil)
-                        }
-                    }
-
-                    for (name, work) in jobs {
+                    for (name, _) in jobs {
                         if inFlight[name] == nil {
                             continuation.yield(.init(sourceName: name, phase: .started))
                         }
                         inFlight[name, default: 0] += 1
-                        group.addTask { (name, await work()) }
                     }
-                    for await (name, result) in group {
+                    var queue = jobs.makeIterator()
+                    for _ in 0..<8 {
+                        if let (_, work) = queue.next() { group.addTask(operation: work) }
+                    }
+                    for await (name, result, outcome) in group {
                         if Task.isCancelled { break }
+                        if let (_, work) = queue.next() { group.addTask(operation: work) }
+                        providerStates[name, default: []].append(outcome)
                         if !result.1.isEmpty || result.2 != nil {
                             continuation.yield(.init(sourceName: result.0, links: result.1, warning: result.2, phase: .result))
                         }
                         inFlight[name, default: 1] -= 1
-                        if inFlight[name] == 0 { continuation.yield(.init(sourceName: name, phase: .finished)) }
+                        if inFlight[name] == 0 {
+                            let states = providerStates[name] ?? []
+                            let warning: String?
+                            if states.contains(.found) { warning = nil }
+                            else if states.contains(.timeout) { warning = "\(name): истекло время поиска." }
+                            else if states.contains(.apiError) || states.contains(.unavailable) {
+                                warning = "\(name): не удалось проверить источник."
+                            } else { warning = nil }
+                            continuation.yield(.init(sourceName: name, warning: warning, phase: .finished))
+                        }
                     }
                 }
                 continuation.finish()
@@ -429,15 +501,24 @@ struct OnlineResolver {
 
     // MARK: - Per-Source Resolvers
 
-    private func resolveCDNVideoHub(imdbID: String, season: Int?, episode: Int?) async -> (String, [MediaLink], String?) {
+    private func resolveCDNVideoHub(imdbID: String, season: Int?, episode: Int?, onLinks: @escaping DeliverLinks) async -> ProviderResult {
         let source = CDNVideoHubPlayerSource(session: session)
         let playlist: CDNVideoHubPlayerSource.Playlist
         if let cached = await OnlineSessionCache.shared.getCDNPlaylist(imdbID: imdbID) {
             playlist = cached
-        } else if let fetched = try? await source.playlist(imdbID: imdbID) {
-            await OnlineSessionCache.shared.setCDNPlaylist(fetched, imdbID: imdbID)
-            playlist = fetched
         } else {
+            do {
+                guard let fetched = try await source.playlist(imdbID: imdbID) else { return ("CDN VideoHub", [], nil) }
+                playlist = fetched
+                await OnlineSessionCache.shared.setCDNPlaylist(playlist, imdbID: imdbID)
+            } catch {
+                SourceDiscoveryLog.current?.failure(error)
+                return ("CDN VideoHub", [], nil)
+            }
+        }
+        SourceDiscoveryLog.current?.results(playlist.items.count)
+        if let isSerial = playlist.isSerial, isSerial != (episode != nil) {
+            SourceDiscoveryLog.current?.reject(.kind)
             return ("CDN VideoHub", [], nil)
         }
         let matching: [CDNVideoHubPlayerSource.PlaylistItem]
@@ -446,8 +527,12 @@ struct OnlineResolver {
         } else {
             matching = playlist.items.filter { $0.season == nil }
         }
-        let links = await source.resolveStreams(for: matching)
-        return ("CDN VideoHub", links, nil)
+        if matching.isEmpty, !playlist.items.isEmpty {
+            let hasSeason = playlist.items.contains { $0.season == season }
+            SourceDiscoveryLog.current?.reject(hasSeason ? .episode : .season)
+        }
+        _ = await source.resolveStreams(for: matching, onLinks: onLinks)
+        return ("CDN VideoHub", [], nil)
     }
 
     private func resolveCollaps(imdbID: String, season: Int?, episode: Int?) async -> (String, [MediaLink], String?) {
@@ -455,12 +540,12 @@ struct OnlineResolver {
         let res: CollapsSource.Result
         if let cached = await OnlineSessionCache.shared.getCollaps(imdbID: imdbID) {
             res = cached
-        } else if let fetched = await source.fetch(imdbID: imdbID) {
+        } else {
+            guard let fetched = await source.fetch(imdbID: imdbID) else { return ("Collaps", [], nil) }
             await OnlineSessionCache.shared.setCollaps(fetched, imdbID: imdbID)
             res = fetched
-        } else {
-            return ("Collaps", [], nil)
         }
+        SourceDiscoveryLog.current?.results(res.episodes.count + (res.movieHLS == nil ? 0 : 1))
         if let season, let episode {
             let links = res.episodes
                 .filter { $0.season == season && $0.episode == episode }
@@ -474,6 +559,9 @@ struct OnlineResolver {
                         externalSubtitles: ep.subtitles.isEmpty ? nil : ep.subtitles
                     )
                 }
+            if links.isEmpty, !res.episodes.isEmpty {
+                SourceDiscoveryLog.current?.reject(res.episodes.contains { $0.season == season } ? .episode : .season)
+            }
             return ("Collaps", links, nil)
         } else if let hls = res.movieHLS {
             let voice = res.movieAudioNames.prefix(3).joined(separator: ", ")
@@ -489,147 +577,239 @@ struct OnlineResolver {
         return ("Collaps", [], nil)
     }
 
-    private func resolveFilmix(item: LibraryItem, titles: [String], uiSeason: Int?, effectiveSeason: Int?, episode: Int?) async -> (String, [MediaLink], String?) {
+    private func resolveFilmix(target: PlaybackDiscoveryTarget, release: PlaybackDiscoveryTarget?) async -> ProviderResult {
         let source = FilmixSource(session: session, userToken: config.filmixToken)
-        let cacheKey = "\(item.id)|\(effectiveSeason ?? 0)"
-        if let post = await OnlineSessionCache.shared.getFilmix(key: cacheKey) {
-            let links = Self.filmixLinks(from: post, uiSeason: uiSeason, effectiveSeason: effectiveSeason, episode: episode)
-            if !links.isEmpty { return ("Filmix", links, nil) }
-        }
-        for query in titles.prefix(2) {
-            let results = await source.search(query)
-            let picked = results.first { entry in
-                if let year = item.year, let ey = entry.year, abs(year - ey) > 1 { return false }
-                return true
-            } ?? results.first
-            if let picked, let post = await source.post(id: picked.id) {
-                await OnlineSessionCache.shared.setFilmix(post, key: cacheKey)
-                let links = Self.filmixLinks(from: post, uiSeason: uiSeason, effectiveSeason: effectiveSeason, episode: episode)
+        var queries = Set<String>()
+        var loaded: [Int: FilmixSource.PostResponse] = [:]
+        var posts = 0
+        for scope in Self.scopes(target, release) {
+            let selected = scope.releaseScoped ? scope.local : scope.global
+            if scope.item.kind == .series, selected == nil { continue }
+            let cacheKey = "\(scope.item.id)|\(scope.malID ?? 0)|\(selected?.season ?? -1)|\(scope.releaseScoped)"
+            if let post = await OnlineSessionCache.shared.getFilmix(key: cacheKey) {
+                let links = FilmixSource.links(from: post, season: selected?.season, episode: selected?.number)
                 if !links.isEmpty { return ("Filmix", links, nil) }
+                loaded[post.id] = post
+            }
+            for query in scope.queries(limit: 4) {
+                guard !Task.isCancelled else { return ("Filmix", [], nil) }
+                let trace = SourceDiscoveryLog.current
+                // The same query can yield valid franchise and release pages.
+                // Budget it once per scope and carry only parsed posts forward.
+                guard queries.insert("\(scope.releaseScoped)|\(query)").inserted else { continue }
+                do {
+                    trace?.attempt("title", query)
+                    let results = try await source.search(query)
+                    trace?.results(results.count)
+                    for entry in results.prefix(12) {
+                        let names = [entry.title, entry.original_title].compactMap { $0 }
+                        if let reason = scope.rejection(names: names, year: entry.year, kind: nil) {
+                            trace?.reject(reason, candidate: String(entry.id))
+                            continue
+                        }
+                        let post: FilmixSource.PostResponse
+                        if let cached = loaded[entry.id] { post = cached }
+                        else {
+                            guard posts < 5 else { break }
+                            posts += 1
+                            trace?.attempt("filmix", String(entry.id))
+                            guard let fetched = try await source.post(id: entry.id), fetched.id == entry.id else { continue }
+                            loaded[entry.id] = fetched
+                            post = fetched
+                        }
+                        let links = FilmixSource.links(from: post, season: selected?.season, episode: selected?.number)
+                        if !links.isEmpty {
+                            await OnlineSessionCache.shared.setFilmix(post, key: cacheKey)
+                            return ("Filmix", links, nil)
+                        }
+                        let hasSeason = selected.map { post.player_links?.playlist?[String($0.season)] != nil } ?? false
+                        trace?.reject(hasSeason ? .episode : .season, candidate: String(entry.id))
+                    }
+                } catch {
+                    trace?.failure(error)
+                    if Task.isCancelled || (error as? URLError)?.code == .cannotConnectToHost { break }
+                }
             }
         }
         return ("Filmix", [], nil)
     }
 
-    private static func filmixLinks(from post: FilmixSource.PostResponse, uiSeason: Int?, effectiveSeason: Int?, episode: Int?) -> [MediaLink] {
-        let primary = FilmixSource.links(from: post, season: effectiveSeason, episode: episode)
-        if !primary.isEmpty { return primary }
-        if let uiSeason, uiSeason != effectiveSeason {
-            return FilmixSource.links(from: post, season: uiSeason, episode: episode)
-        }
-        return []
+    private static func scopes(_ target: PlaybackDiscoveryTarget, _ release: PlaybackDiscoveryTarget?) -> [PlaybackDiscoveryTarget] {
+        guard let release, !target.releaseScoped else { return [target] }
+        return [release, target]
     }
 
-    private func resolveAniLibria(item: LibraryItem, titles: [String], season: Int?, episode: Int) async -> (String, [MediaLink], String?) {
+    private func resolveAniLibria(target: PlaybackDiscoveryTarget) async -> ProviderResult {
         let al = AniLibriaSource(session: session)
-        let cacheKey = "\(item.id)|\(season ?? 0)"
+        let item = target.item
+        let trace = SourceDiscoveryLog.current
+        let selected = target.releaseScoped ? target.local : target.global
+        let cacheKey = "\(item.id)|\(target.malID ?? 0)|\(selected?.season ?? -1)"
         func links(in episodes: [AniLibriaSource.Episode]) -> [MediaLink] {
-            (episodes.first { $0.ordinal == Double(episode) }
-                ?? (episodes.count == 1 && item.kind == .movie ? episodes.first : nil))?.links ?? []
+            if let selected { return episodes.first { $0.ordinal == Double(selected.number) }?.links ?? [] }
+            return item.kind != .series && episodes.count == 1 ? episodes[0].links : []
         }
         if let cached = await OnlineSessionCache.shared.getAniLibria(key: cacheKey), !links(in: cached).isEmpty {
             return ("AniLibria", links(in: cached), nil)
         }
-        // A single catalog-linked release is already an exact identity for
-        // that card's own season, not for every season of a merged TV series.
-        let direct = item.aniLibriaIDs ?? []
-        let ownSeason = TitleMatching.inferredTitleSeason(for: item) ?? 1
-        let directID = direct.count == 1 && ownSeason == (season ?? 1) ? direct.first : nil
-        if let directID, let eps = try? await al.episodes(for: directID), !links(in: eps).isEmpty {
-            await OnlineSessionCache.shared.setAniLibria(eps, key: cacheKey)
-            return ("AniLibria", links(in: eps), nil)
+        guard item.kind != .series || selected != nil else { return ("AniLibria", [], nil) }
+        var seen = Set<Int>()
+        func check(_ id: Int) async -> [MediaLink] {
+            guard seen.insert(id).inserted, seen.count <= 5 else { return [] }
+            trace?.attempt("anilibria", String(id))
+            do {
+                let episodes = try await al.episodes(for: id)
+                let found = links(in: episodes)
+                if found.isEmpty { trace?.reject(.episode, candidate: String(id)) }
+                else { await OnlineSessionCache.shared.setAniLibria(episodes, key: cacheKey) }
+                return found
+            } catch { trace?.failure(error); return [] }
         }
-        if let matched = await al.findBestRelease(queries: titles, year: item.year, season: season, kind: item.kind),
-           matched.id != directID, let eps = try? await al.episodes(for: matched.id) {
-            let found = links(in: eps)
-            if !found.isEmpty {
-                await OnlineSessionCache.shared.setAniLibria(eps, key: cacheKey)
-                return ("AniLibria", found, nil)
+        if target.releaseScoped || selected == nil, let direct = item.aniLibriaIDs, direct.count == 1, let id = direct.first {
+            let found = await check(id)
+            if !found.isEmpty { return ("AniLibria", found, nil) }
+        }
+        for query in target.queries(limit: 4) {
+            do {
+                let rows = try await al.fetchReleaseMatches(query: query)
+                var matches: [AniLibriaSource.SearchRelease] = []
+                for row in rows {
+                    if let reason = AniLibriaSource.rejection(row, for: target) {
+                        trace?.reject(reason, candidate: String(row.id))
+                        continue
+                    }
+                    matches.append(row)
+                }
+                let confirmed = matches.filter { target.malID != nil && target.malID == $0.mal?.id }
+                if confirmed.isEmpty, Set(matches.map(\.id)).count > 1 { trace?.reject(.ambiguous); continue }
+                for row in (confirmed.isEmpty ? matches : confirmed).prefix(2) {
+                    let found = await check(row.id)
+                    if !found.isEmpty { return ("AniLibria", found, nil) }
+                }
+            } catch {
+                trace?.failure(error)
+                if Task.isCancelled || (error as? URLError)?.code == .cannotConnectToHost { break }
             }
         }
         return ("AniLibria", [], nil)
     }
 
-    private func resolveAnixartKodik(item: LibraryItem, titles: [String], season: Int?, episode: Int,
-                                    onLinks: @escaping @Sendable ([MediaLink]) -> Void,
-                                    onRegionDenial: @escaping @Sendable () -> Void) async -> (String, [MediaLink], String?) {
+    private func resolveAnixartKodik(target: PlaybackDiscoveryTarget,
+                                     onLinks: @escaping @Sendable ([MediaLink]) -> Void,
+                                     onRegionDenial: @escaping @Sendable () -> Void) async -> (String, [MediaLink], String?) {
         let anixart = AnixartSource(session: session)
-        let cacheKey = "\(item.id)|\(season ?? 0)"
-        let releaseID: Int
+        let trace = SourceDiscoveryLog.current
+        let episode = (target.releaseScoped ? target.local : target.global)?.number ?? 1
+        let cacheKey = "\(target.item.id)|\(target.malID ?? 0)|\(target.global?.season ?? -1)"
+        var seen = Set<Int>()
         if let cached = await OnlineSessionCache.shared.getAnixart(key: cacheKey) {
-            releaseID = cached
-        } else if let release = await anixart.search(queries: titles, season: season, kind: item.kind) {
-            await OnlineSessionCache.shared.setAnixart(release.id, key: cacheKey)
-            releaseID = release.id
-        } else {
-            return ("Kodik", [], nil)
+            seen.insert(cached)
+            let links = await anixart.resolveStreams(releaseID: cached, episode: episode, onLinks: onLinks, onRegionDenial: onRegionDenial)
+            if !links.isEmpty { return ("Kodik", [], nil) }
         }
-        _ = await anixart.resolveStreams(releaseID: releaseID, episode: episode, onLinks: onLinks, onRegionDenial: onRegionDenial)
+        for query in target.queries(limit: 4) {
+            do {
+                let rows = try await anixart.searchReleases(query)
+                let matches = rows.filter { row in
+                    let names = [row.title_ru, row.title_original].compactMap { $0 }
+                    let id = String(row.id)
+                    if !target.releaseScoped, let season = target.global?.season,
+                       (PlaybackDiscoveryTarget.explicitSeason(names) ?? 1) != season {
+                        trace?.reject(.season, candidate: id)
+                        return false
+                    }
+                    let kind: MediaKind? = (row.episodes_total ?? 0) > 1 ? .series : nil
+                    let reason = target.rejection(names: names, year: row.year.flatMap(Int.init), kind: kind,
+                                                  expectedEpisodeCount: target.releaseScoped ? target.item.episodeCount : nil,
+                                                  candidateEpisodeCount: row.episodes_total)
+                    if let reason { trace?.reject(reason, candidate: id); return false }
+                    return true
+                }
+                if Set(matches.map(\.id)).count > 1 { trace?.reject(.ambiguous); continue }
+                guard let release = matches.first, seen.insert(release.id).inserted, seen.count <= 3 else { continue }
+                trace?.attempt("anixart", String(release.id))
+                let links = await anixart.resolveStreams(releaseID: release.id, episode: episode, onLinks: onLinks, onRegionDenial: onRegionDenial)
+                if !links.isEmpty {
+                    await OnlineSessionCache.shared.setAnixart(release.id, key: cacheKey)
+                    return ("Kodik", [], nil)
+                }
+            } catch {
+                trace?.failure(error)
+                break
+            }
+        }
         return ("Kodik", [], nil)
     }
 
-    private func resolveKodikAPI(token: String, titles: [String], uiSeason: Int?, effectiveSeason: Int?, episode: Int?,
+    private func resolveKodikAPI(token: String, plan: PlaybackDiscoveryPlan, onLinks: DeliverLinks,
                                  onRegionDenial: @Sendable () -> Void) async -> (String, [MediaLink], String?) {
         let source = KodikSource(session: session, token: token)
-        var resolved: [MediaLink] = []
-        for q in titles.prefix(2) {
-            guard let items = try? await source.search(q), !items.isEmpty else { continue }
-            let filtered = items.filter {
-                TitleMatching.similarityScore(candidate: $0.title, queries: titles) >= 0.65
-                    || TitleMatching.similarityScore(candidate: $0.originalTitle ?? "", queries: titles) >= 0.65
-            }
-            let candidates = (filtered.isEmpty ? items : filtered).sorted { a, b in
-                let target = effectiveSeason ?? uiSeason ?? 1
-                let sa = TitleMatching.extractedSeason(from: a.title) ?? 1
-                let sb = TitleMatching.extractedSeason(from: b.title) ?? 1
-                return (sa == target ? 1 : 0) > (sb == target ? 1 : 0)
-            }.prefix(4)
-
-            for kItem in candidates {
-                let targetLinks: [MediaLink]
-                if let kodik = kItem.kodik, let episode {
-                    let sPrimary = effectiveSeason ?? uiSeason
-                    let primaryMatches = kodik.episodes
-                        .filter { ($0.season == String(sPrimary ?? 1)) && Int($0.episode) == episode }
-                        .map(\.link)
-                    if !primaryMatches.isEmpty {
-                        targetLinks = primaryMatches
-                    } else if let uiSeason, uiSeason != sPrimary {
-                        targetLinks = kodik.episodes
-                            .filter { Int($0.season) == uiSeason && Int($0.episode) == episode }
-                            .map(\.link)
-                    } else {
-                        targetLinks = kodik.episodes
-                            .filter { Int($0.episode) == episode }
-                            .map(\.link)
-                    }
-                } else {
-                    targetLinks = kItem.sources
+        let trace = SourceDiscoveryLog.current
+        var checked = Set<String>()
+        func check(_ rows: [LibraryItem], target: PlaybackDiscoveryTarget, imdb: String? = nil, mal: Int? = nil) async -> Bool {
+            trace?.results(rows.count)
+            var found = false
+            for row in rows {
+                guard !Task.isCancelled, checked.count < 8, let kodik = row.kodik else { break }
+                let id = kodik.providerID
+                let names = [row.title, row.originalTitle].compactMap { $0 } + (row.alternateTitles ?? [])
+                if let mal, kodik.shikimoriID != mal { trace?.reject(.identity, candidate: id); continue }
+                if let imdb, kodik.imdbID != imdb { trace?.reject(.identity, candidate: id); continue }
+                if target.releaseScoped, let expected = target.malID, let actual = kodik.shikimoriID, expected != actual {
+                    trace?.reject(.identity, candidate: id)
+                    continue
                 }
-                for embed in targetLinks.prefix(2) {
-                    if let url = httpsURL(embed.url) {
-                        let batch = await KodikStreamResolver.resolve(
-                            embedURL: url, voice: kItem.kodik?.translation?.label ?? embed.voice,
-                            session: session, onRegionDenial: onRegionDenial
-                        )
-                        resolved.append(contentsOf: batch)
-                    }
+                if let reason = target.rejection(names: names, year: row.year, kind: row.kind, identified: mal != nil || imdb != nil) {
+                    trace?.reject(reason, candidate: id)
+                    continue
+                }
+                let selected = target.releaseScoped ? target.local : target.global
+                if target.item.kind == .series, selected == nil { trace?.reject(.episode, candidate: id); continue }
+                let links = Self.kodikLinks(in: kodik, fallbackSources: row.sources, selected: selected)
+                if links.isEmpty {
+                    let hasSeason = selected.map { selected in kodik.episodes.contains { Int($0.season) == selected.season } } ?? false
+                    trace?.reject(hasSeason ? .episode : .season, candidate: id)
+                }
+                for embed in links {
+                    guard let url = httpsURL(embed.url), checked.count < 8,
+                          checked.insert(embed.url).inserted else { continue }
+                    let batch = await KodikStreamResolver.resolve(embedURL: url, voice: kodik.translation?.label ?? embed.voice,
+                                                                  session: session, onRegionDenial: onRegionDenial)
+                    if !batch.isEmpty { onLinks(batch); found = true }
                 }
             }
-            if !resolved.isEmpty { break }
+            return found
         }
-        return ("Kodik", resolved, nil)
+        func query(_ key: String, _ value: String, target: PlaybackDiscoveryTarget,
+                   imdb: String? = nil, mal: Int? = nil, fetch: () async throws -> [LibraryItem]) async -> Bool {
+            guard !Task.isCancelled else { return false }
+            trace?.attempt(key, value)
+            do { return await check(try await fetch(), target: target, imdb: imdb, mal: mal) }
+            catch { trace?.failure(error); return false }
+        }
+        if let release = plan.release, let mal = release.shikimoriID,
+           await query("shikimori", String(mal), target: release, mal: mal, fetch: { try await source.search(shikimoriID: mal) }) {
+            return ("Kodik", [], nil)
+        }
+        if let imdb = plan.imdbID,
+           await query("imdb", imdb, target: plan.target, imdb: imdb, fetch: { try await source.search(imdbID: imdb) }) {
+            return ("Kodik", [], nil)
+        }
+        for scope in Self.scopes(plan.target, plan.release) {
+            for name in scope.queries(limit: 4) {
+                if await query("title", name, target: scope, fetch: { try await source.search(name) }) { return ("Kodik", [], nil) }
+                if Task.isCancelled { return ("Kodik", [], nil) }
+            }
+        }
+        return ("Kodik", [], nil)
     }
 
-    private static func kodikLinks(in kodik: KodikReference, fallbackSources: [MediaLink], uiSeason: Int?, effectiveSeason: Int?, episode: Int?) -> [MediaLink] {
-        if let episode {
-            let seasons = [effectiveSeason, uiSeason].compactMap { $0 }
-            for s in seasons {
-                let matches = kodik.episodes.filter { Int($0.season) == s && Int($0.episode) == episode }.map(\.link)
-                if !matches.isEmpty { return matches }
-            }
-            return kodik.episodes.filter { Int($0.episode) == episode }.map(\.link)
+    static func kodikLinks(in kodik: KodikReference, fallbackSources: [MediaLink],
+                           selected: PlaybackDiscoveryTarget.Episode?) -> [MediaLink] {
+        if let selected {
+            return kodik.episodes.filter { Int($0.season) == selected.season && Int($0.episode) == selected.number }.map(\.link)
         }
+        guard kodik.episodes.isEmpty else { return [] }
         return fallbackSources.filter { link in
             guard let host = httpsURL(link.url)?.host else { return false }
             return KodikStreamResolver.isPlayerHost(host)
@@ -639,15 +819,29 @@ struct OnlineResolver {
     // MARK: - HDRezka Resolution & Caching
 
     private func resolveHDRezkaWithFallback(
-        item: LibraryItem,
-        titles: [String],
-        effectiveSeason: Int?,
-        episode: Int?,
-        onLinks: @escaping @Sendable ([MediaLink]) -> Void
+        target: PlaybackDiscoveryTarget,
+        release: PlaybackDiscoveryTarget?,
+        onLinks: @escaping DeliverLinks
     ) async -> (String, [MediaLink], String?) {
+        var warning: String?
+        for scope in Self.scopes(target, release) {
+            let result = await resolveRezkaScope(scope, onLinks: onLinks)
+            warning = result.warning ?? warning
+            if result.found { return ("HDRezka", [], warning) }
+        }
+        return ("HDRezka", [], warning)
+    }
+
+    private func resolveRezkaScope(_ target: PlaybackDiscoveryTarget, onLinks: @escaping DeliverLinks) async -> (found: Bool, warning: String?) {
+        let selected = target.releaseScoped ? target.local : target.global
+        let item = target.item
+        let effectiveSeason = selected?.season
+        let episode = selected?.number
         let targetSeason = effectiveSeason ?? 1
         let isLikelySeries = item.kind == .series || effectiveSeason != nil
-        let cacheKey = "\(item.id)|s\(targetSeason)|m\(config.hdRezkaMirror)|auth\(!config.hdRezkaCookies.isEmpty)"
+        if isLikelySeries, selected == nil { return (false, nil) }
+        let trace = SourceDiscoveryLog.current
+        let cacheKey = "\(item.id)|\(target.malID ?? 0)|s\(targetSeason)|\(target.releaseScoped)|m\(config.hdRezkaMirror)|auth\(!config.hdRezkaCookies.isEmpty)"
         let configuredMirror = HDRezkaSource(session: session, mirrorString: config.hdRezkaMirror).mirror
         func sourceForMirror(_ mirror: String) -> HDRezkaSource {
             let anonymous = HDRezkaSource(session: session, mirrorString: mirror)
@@ -662,7 +856,7 @@ struct OnlineResolver {
                 matchSeason: cached.matchSeason,
                 targetSeason: targetSeason, episode: episode, onLinks: onLinks
             )
-            if !result.links.isEmpty { return ("HDRezka", [], Self.rezkaAuthWarning(result.authRequired)) }
+            if !result.links.isEmpty { return (true, Self.rezkaAuthWarning(result.authRequired)) }
         }
 
         var mirrorCandidates = [configuredMirror.absoluteString]
@@ -672,7 +866,7 @@ struct OnlineResolver {
         mirrorCandidates += HDRezkaSource.fallbackMirrors.map(\.absoluteString)
 
         var seenMirrors = Set<String>()
-        let orderedMirrors = mirrorCandidates.filter { seenMirrors.insert($0.lowercased()).inserted }
+        let orderedMirrors = mirrorCandidates.filter { seenMirrors.insert($0.lowercased()).inserted }.prefix(3)
 
         var lastWarning: String?
         for mirrorStr in orderedMirrors {
@@ -682,40 +876,55 @@ struct OnlineResolver {
                 continue
             }
             do {
-                guard let match = try await findRezkaMatch(
-                    source: source, titles: titles, year: item.year, season: effectiveSeason, isSeries: isLikelySeries
-                ) else {
-                    continue
-                }
-                guard let initial = try await source.fetchDetails(pageURL: match.url) else { continue }
-                guard !initial.isBlocked else {
-                    lastWarning = "HDRezka: страница недоступна для текущего региона или аккаунта."
-                    continue
-                }
-                let details = isLikelySeries ? await source.resolvePartForSeason(details: initial, season: targetSeason) : initial
-                guard !details.isBlocked, details.isSeries == isLikelySeries else { continue }
-                let matchSeason = details.pageURL == initial.pageURL
-                    ? TitleMatching.extractedSeason(from: match.title) : targetSeason
-                let result = await resolveHDRezkaEpisodeOrMovie(
-                    source: source, details: details, matchSeason: matchSeason,
-                    targetSeason: targetSeason, episode: episode, onLinks: onLinks
-                )
-                lastWarning = Self.rezkaAuthWarning(result.authRequired) ?? lastWarning
-                if !result.links.isEmpty {
-                    await OnlineSessionCache.shared.setHDRezka(
-                        .init(mirror: mirrorStr, match: match, details: details, matchSeason: matchSeason), key: cacheKey
-                    )
-                    if let host = source.mirror.host {
-                        await OnlineSessionCache.shared.recordSuccess(host: host)
-                        await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
+                var seen = Set<URL>()
+                for query in target.queries(limit: 4) {
+                    try Task.checkCancellation()
+                    let rows = try await source.search(query, maxVariants: 1) { rows in
+                        rows.contains { Self.rezkaRejection($0, target: target, isSeries: isLikelySeries) == nil }
                     }
-                    return ("HDRezka", [], Self.rezkaAuthWarning(result.authRequired))
+                    trace?.results(rows.count)
+                    let matches = rows.filter { match in
+                        if let reason = Self.rezkaRejection(match, target: target, isSeries: isLikelySeries) {
+                            trace?.reject(reason, candidate: HDRezkaSource.extractFilmID(from: match.url))
+                            return false
+                        }
+                        return true
+                    }
+                    // Alternative search routes are merged by HDRezkaSource.
+                    // Multiple remaining pages need stronger identity evidence.
+                    if Set(matches.map(\.url)).count > 1 { trace?.reject(.ambiguous); continue }
+                    guard let match = matches.first, seen.count < 3, seen.insert(match.url).inserted,
+                          let initial = try await source.fetchDetails(pageURL: match.url) else { continue }
+                    guard !initial.isBlocked else {
+                        trace?.reject(.unavailable, candidate: initial.filmID)
+                        lastWarning = "HDRezka: страница недоступна для текущего региона или аккаунта."
+                        continue
+                    }
+                    guard initial.isSeries == isLikelySeries else { trace?.reject(.kind, candidate: initial.filmID); continue }
+                    let matchSeason = target.releaseScoped ? targetSeason : nil
+                    let result = await resolveHDRezkaEpisodeOrMovie(
+                        source: source, details: initial, matchSeason: matchSeason,
+                        targetSeason: targetSeason, episode: episode, onLinks: onLinks
+                    )
+                    lastWarning = Self.rezkaAuthWarning(result.authRequired) ?? lastWarning
+                    if !result.links.isEmpty {
+                        await OnlineSessionCache.shared.setHDRezka(
+                            .init(mirror: mirrorStr, match: match, details: initial, matchSeason: matchSeason), key: cacheKey
+                        )
+                        if let host = source.mirror.host {
+                            await OnlineSessionCache.shared.recordSuccess(host: host)
+                            await MainActor.run { NetworkManager.shared.rememberWorkingHost(host, for: "HDRezka") }
+                        }
+                        return (true, Self.rezkaAuthWarning(result.authRequired))
+                    }
                 }
             } catch let err as HDRezkaSource.AuthError {
+                trace?.reject(.unavailable)
                 lastWarning = lastWarning ?? err.localizedDescription
                 DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") AuthError=\(err.localizedDescription)")
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { break }
+                trace?.failure(error)
                 if case MediaLocationError.http(let status) = error {
                     let note = status == 403 && source.cookieHeader.isEmpty
                         ? " Для этого адреса нет сохранённой сессии." : ""
@@ -727,7 +936,14 @@ struct OnlineResolver {
                 DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") error=\(NetworkFailureKind.classify(error).shortLabel)")
             }
         }
-        return ("HDRezka", [], lastWarning)
+        return (false, lastWarning)
+    }
+
+    private static func rezkaRejection(_ match: HDRezkaSource.SearchResult, target: PlaybackDiscoveryTarget,
+                                       isSeries: Bool) -> PlaybackDiscoveryTarget.Rejection? {
+        let category = match.url.pathComponents.dropFirst().first
+        if (isSeries && category == "films") || (!isSeries && category == "series") { return .kind }
+        return target.rejection(names: [match.title, match.originalTitle].compactMap { $0 }, year: match.year, kind: nil)
     }
 
     private func resolveHDRezkaEpisodeOrMovie(
@@ -749,43 +965,19 @@ struct OnlineResolver {
         let listed = details.isSeries ? HDRezkaSource.advertisedEpisode(
             lineup: (details.seasons, details.episodes), season: targetSeason, episode: ordinal, standalone: matchSeason == targetSeason
         ) : nil
+        if details.isSeries, listed == nil {
+            SourceDiscoveryLog.current?.reject(known.contains(seasonID) ? .episode : .season, candidate: details.filmID)
+        }
         return await source.probeTranslators(
             details.translators, filmID: details.filmID, pageURL: details.pageURL, favs: details.favs,
             isSeries: details.isSeries, season: listed?.season ?? seasonID, episode: listed?.episode ?? String(ordinal),
             chronologicalSeason: targetSeason, chronologicalEpisode: ordinal,
-            standaloneSeason: matchSeason == targetSeason, onLinks: onLinks
+            standaloneSeason: matchSeason == targetSeason, requiresAdvertisedEpisode: listed == nil, onLinks: onLinks
         )
     }
 
     private static func rezkaAuthWarning(_ required: Bool) -> String? {
         required ? "HDRezka: часть вариантов недоступна для текущей сессии." : nil
-    }
-
-    private func findRezkaMatch(source: HDRezkaSource, titles: [String], year: Int?, season: Int?, isSeries: Bool) async throws -> HDRezkaSource.SearchResult? {
-        var combined: [HDRezkaSource.SearchResult] = []
-        var seen = Set<URL>()
-        var lastError: Error?
-        for q in titles.prefix(3) {
-            try Task.checkCancellation()
-            do {
-                let found = try await source.search(q) { results in
-                    Self.pickRezkaMatch(from: results, titles: titles, year: year, season: season, isSeries: isSeries,
-                                       exactSeasonOnly: true) != nil
-                }
-                if let exact = Self.pickRezkaMatch(from: found, titles: titles, year: year, season: season, isSeries: isSeries,
-                                                  exactSeasonOnly: true) { return exact }
-                combined.append(contentsOf: found.filter { seen.insert($0.url).inserted })
-            } catch {
-                try Task.checkCancellation()
-                lastError = error
-                if HDRezkaSource.stopsSearchOnMirror(error) { throw error }
-            }
-        }
-        if let best = Self.pickRezkaMatch(from: combined, titles: titles, year: year, season: season, isSeries: isSeries) {
-            return best
-        }
-        if combined.isEmpty, let lastError { throw lastError }
-        return nil
     }
 
     static func pickRezkaMatch(from results: [HDRezkaSource.SearchResult], titles: [String], year: Int?, season: Int?,
@@ -840,11 +1032,7 @@ struct OnlineResolver {
         }
         add(item.title)
         add(item.originalTitle)
-        if item.kind != .movie {
-            for base in [item.title, item.originalTitle].compactMap({ $0 }) {
-                add(TitleMatching.withoutSeasonSuffix(base))
-            }
-        }
-        return candidates
+        for title in item.alternateTitles ?? [] { add(title) }
+        return PlaybackDiscoveryTarget.names(candidates)
     }
 }
