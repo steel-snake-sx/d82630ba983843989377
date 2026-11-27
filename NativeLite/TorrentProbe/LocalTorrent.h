@@ -22,6 +22,7 @@ void lite_torrent_close(lite_torrent *torrent);
 int32_t lite_torrent_file_count(lite_torrent *torrent);
 // Snapshot of native discovery, without reporting tracker links or peer addresses.
 int32_t lite_torrent_peer_count(lite_torrent *torrent);
+int32_t lite_torrent_known_peer_count(lite_torrent *torrent);
 // Copy verified metainfo (no trackers/web seeds), or return the required buffer size.
 int32_t lite_torrent_copy_metadata(lite_torrent *torrent, void *out, size_t capacity);
 // Returns 1 for an eligible A/V file, 0 for an unsupported file, or -1 on error.

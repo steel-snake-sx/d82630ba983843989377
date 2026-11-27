@@ -8,28 +8,33 @@ struct TorrentPicker: View {
     @State private var engine: TorrentResourceLoader?
     @State private var files: [TorrentResourceLoader.File] = []
     @State private var selecting: Int32?
-    @State private var connectedPeers: Int32 = 0
+    @State private var status: TorrentResourceLoader.StartupStatus?
     @State private var problem: String?
     @State private var handedOff = false
     @State private var attempt = 0
+    @State private var trace: PlaybackStartupTrace?
 
     let url: URL
     let preferredIndex: Int?
     let session: URLSession
-    let start: (URL, @escaping () -> Void) -> Void
+    let peerWaitSeconds: Int
+    let initialTrace: PlaybackStartupTrace
+    let start: (URL, PlaybackStartupTrace, @escaping () -> Void) -> Void
 
     var body: some View {
         DetailSheet(title: "Файлы раздачи") {
             if let problem {
                 UXLibraryEmpty("Не удалось открыть раздачу", subtitle: problem, symbol: "exclamationmark.triangle")
-            } else if selecting != nil {
-                ProgressView("Подготавливаем видео…")
-            } else if files.isEmpty {
+            } else if selecting != nil || files.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     ProgressView(discoveryLabel)
-                    if connectedPeers > 0 {
-                        Text("Подключено пиров: \(connectedPeers)")
+                    if let status {
+                        Text("Осталось: \(status.seconds) с · Найдено: \(status.known) · Подключено: \(status.connected)")
                             .font(.footnote).foregroundStyle(UXColor.muted)
+                        if status.phase == .video, status.bytes > 0 {
+                            Text("Получено: \(status.bytes.formatted(.byteCount(style: .file)))")
+                                .font(.footnote).foregroundStyle(UXColor.muted)
+                        }
                     }
                 }
             }
@@ -56,29 +61,35 @@ struct TorrentPicker: View {
                     problem = nil
                     selecting = nil
                     files = []
-                    connectedPeers = 0
+                    status = nil
                     attempt += 1
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 8)
+                Button("Выбрать другой источник") { dismiss() }
+                    .padding(.bottom, 8)
             }
         }
         .sensoryFeedback(.selection, trigger: selecting)
         .task(id: attempt) {
             let generation = attempt
+            let currentTrace = generation == 0 ? initialTrace : PlaybackStartupTrace()
+            if generation != 0 { currentTrace.mark(.selected) }
+            trace = currentTrace
             var opened: TorrentResourceLoader?
             do {
-                let loader = try await TorrentResourceLoader.open(url, session: session)
+                let loader = try await TorrentResourceLoader.open(url, session: session, trace: currentTrace)
                 opened = loader
                 guard !Task.isCancelled, attempt == generation else { loader.close(); return }
                 engine = loader
-                let choices = try await loader.files { peers in
-                    if attempt == generation, engine === loader, connectedPeers != peers {
-                        connectedPeers = peers
+                let choices = try await loader.files(peerWaitSeconds: peerWaitSeconds) { progress in
+                    if attempt == generation, engine === loader {
+                        status = progress
                     }
                 }
                 try Task.checkCancellation()
                 guard attempt == generation, engine === loader else { loader.close(); return }
+                status = nil
                 // A Stremio fileIdx is a real file index, including files the
                 // player cannot open. Never silently play another episode.
                 if let preferredIndex {
@@ -96,22 +107,30 @@ struct TorrentPicker: View {
                 opened?.close()
                 guard attempt == generation else { return }
                 if let opened, engine === opened { engine = nil }
-                if !Task.isCancelled { problem = torrentMessage(error) }
+                if !Task.isCancelled {
+                    currentTrace.mark(.routeFailed)
+                    problem = torrentMessage(error)
+                }
             }
         }
         .task(id: selecting) {
-            guard let id = selecting, let file = files.first(where: { $0.id == id }), let engine else { return }
+            guard let id = selecting, let file = files.first(where: { $0.id == id }), let engine, let trace else { return }
             var openedServer: TorrentHTTPServer?
             do {
                 let selected = try await engine.selectFile(file)
                 try Task.checkCancellation()
-                let server = TorrentHTTPServer(loader: engine, fileSize: selected.file.bytes, fileExtension: selected.ext)
+                let server = TorrentHTTPServer(loader: engine, fileSize: selected.file.bytes, fileExtension: selected.ext,
+                                               trace: trace)
                 openedServer = server
-                let localURL = try await server.start()
+                async let address = server.start()
+                try await engine.waitForVideo(file: selected.file, seconds: peerWaitSeconds) { progress in
+                    if self.engine === engine { status = progress }
+                }
+                let localURL = try await address
                 try Task.checkCancellation()
                 guard self.engine === engine, !handedOff else { server.stop(); engine.close(); return }
                 handedOff = true
-                start(localURL) {
+                start(localURL, trace) {
                     server.stop()
                     engine.close()
                 }
@@ -121,10 +140,18 @@ struct TorrentPicker: View {
                 engine.close()
                 guard self.engine === engine else { return }
                 self.engine = nil
-                if !Task.isCancelled { problem = torrentMessage(error) }
+                if !Task.isCancelled {
+                    trace.mark(.routeFailed)
+                    problem = torrentMessage(error)
+                }
             }
         }
-        .onDisappear { if !handedOff { engine?.close() } }
+        .onDisappear {
+            if !handedOff {
+                if problem == nil { trace?.mark(.cancelled) }
+                engine?.close()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background, !handedOff {
                 engine?.close()
@@ -134,8 +161,14 @@ struct TorrentPicker: View {
     }
 
     private var discoveryLabel: String {
-        if url.isFileURL { return "Читаем файл раздачи…" }
-        return connectedPeers > 0 ? "Получаем список файлов…" : "Подключаемся к пирам…"
+        switch status?.phase {
+        case .discovery: return "Ищем пиры и подключаемся…"
+        case .metadata: return "Получаем список файлов…"
+        case .video: return "Получаем первые данные видео…"
+        case nil:
+            if selecting != nil { return "Подготавливаем видео…" }
+            return url.isFileURL ? "Читаем файл раздачи…" : "Открываем раздачу…"
+        }
     }
 
     private func torrentMessage(_ error: Error) -> String {

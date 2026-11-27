@@ -244,6 +244,14 @@ extern "C" int32_t lite_torrent_peer_count(lite_torrent *torrent)
     } catch (...) { return -1; }
 }
 
+extern "C" int32_t lite_torrent_known_peer_count(lite_torrent *torrent)
+{
+    try {
+        if (!torrent || torrent->failed || torrent->cancelled) return -1;
+        return torrent->handle.status({}).list_peers;
+    } catch (...) { return -1; }
+}
+
 extern "C" int32_t lite_torrent_copy_metadata(lite_torrent *torrent, void *out, size_t capacity)
 {
     try {

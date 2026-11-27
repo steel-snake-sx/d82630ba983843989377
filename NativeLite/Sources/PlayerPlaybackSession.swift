@@ -131,6 +131,7 @@ struct PlayerLaunchItem: Identifiable {
     var currentSource: String? = nil
     var container: PlaybackContainer? = nil
     var skipMetadata: MediaSkipMetadata? = nil
+    var startupTrace: PlaybackStartupTrace? = nil
 
     var isOffline: Bool { url.isFileURL }
 
@@ -201,12 +202,14 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private final class Route {
         let url: URL
         let headers: [String: String]
+        let trace: PlaybackStartupTrace
         var stop: (() -> Void)?
 
-        init(url: URL, headers: [String: String], stop: (() -> Void)? = nil) {
+        init(url: URL, headers: [String: String], stop: (() -> Void)? = nil, trace: PlaybackStartupTrace) {
             self.url = url
             self.headers = headers
             self.stop = stop
+            self.trace = trace
         }
 
         func close() {
@@ -245,9 +248,12 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let position: Double
         let selection: TrackSelection
         let signpostID: OSSignpostID
+        let options: LaneOptions
         let openedAt = ProcessInfo.processInfo.systemUptime
         var lastMetricsAt = 0.0
         var sawDisplay = false
+        var stableFrom: Double?
+        var reportedStable = false
         var bufferingSince: TimeInterval?
         var ready = false
         var hasRead = false
@@ -258,7 +264,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         var skipMetadata: MediaSkipMetadata?
 
         @MainActor init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int,
-                        position: Double, selection: TrackSelection) {
+                         position: Double, selection: TrackSelection, options: LaneOptions) {
             self.layer = layer
             self.route = route
             self.variant = variant
@@ -266,6 +272,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             self.attempt = attempt
             self.position = position
             self.selection = selection
+            self.options = options
             skipMetadata = variant.skipMetadata
             signpostID = PlayerPlaybackSession.playbackTrace.makeSignpostID()
         }
@@ -350,8 +357,11 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     func start() {
         guard !didStart, !didClose else { return }
         didStart = true
+        let trace = item.startupTrace ?? PlaybackStartupTrace()
+        if item.startupTrace == nil { trace.mark(.selected); trace.mark(.routeReady) }
         let route = Route(url: item.url, headers: variant.headers.isEmpty
-                          ? NetworkManager.playbackHeaders(for: variant.url, hint: variant.title) : variant.headers, stop: item.stop)
+                          ? NetworkManager.playbackHeaders(for: variant.url, hint: variant.title) : variant.headers,
+                          stop: item.stop, trace: trace)
         install(route: route, variant: variant, ffmpeg: Self.prefersFFmpeg(item.url, container: variant.container),
                 at: times.current, selection: trackSelection)
     }
@@ -366,6 +376,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         seekID = UUID()
         let closingCandidate = candidate
         let closingActive = active
+        if let closingActive, !closingActive.reportedStable { closingActive.route.trace.mark(.cancelled) }
         candidate = nil
         active = nil
         videoView = nil
@@ -627,10 +638,12 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         isSwitching = true
         switchID = UUID()
         let id = switchID
+        let trace = PlaybackStartupTrace()
+        trace.mark(.selected)
         let selection = trackSelection
         openTask = Task { @MainActor [weak self] in
-            let route = await Self.openRoute(for: alternative)
-            guard let self, !Task.isCancelled, switchID == id else { route?.close(); return }
+            let route = await Self.openRoute(for: alternative, trace: trace)
+            guard let self, !Task.isCancelled, switchID == id else { trace.mark(.cancelled); route?.close(); return }
             guard let route else { failSwitch(); return }
             let lane = makeLane(route: route, variant: alternative,
                                 ffmpeg: Self.prefersFFmpeg(route.url, container: alternative.container), attempt: 0,
@@ -642,6 +655,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             do { try await Task.sleep(for: .seconds(35)) } catch { return }
             guard let self, !Task.isCancelled, isSwitching, switchID == id else { return }
             let phase = candidate.map { preparationPhase(in: $0) } ?? "route"
+            trace.mark(.engineFailed, count: URLError.timedOut.rawValue)
             DebugDiagnosticsStore.log("Плеер", "switch=timeout phase=\(phase)")
             failSwitch()
         }
@@ -752,10 +766,11 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         options.formatContextOptions["reconnect_delay_max"] = 5
         options.formatContextOptions["rw_timeout"] = 15_000_000
         if route.url.isFileURL { options.formatContextOptions["protocol_whitelist"] = "file,crypto,data" }
+        route.trace.mark(.engineOpen, count: ffmpeg ? 1 : 0)
         let layer = KSPlayerLayer(url: route.url, isAutoPlay: false, options: options, delegate: self)
         DebugDiagnosticsStore.log("Плеер", "engine=\(ffmpeg ? "KSMEPlayer" : "KSAVPlayer") urlHost=\(route.url.host ?? "file") ext=\(route.url.pathExtension)")
         let lane = Lane(layer: layer, route: route, variant: variant, ffmpeg: ffmpeg,
-                        attempt: attempt, position: position, selection: selection)
+                        attempt: attempt, position: position, selection: selection, options: options)
         if lane.skipMetadata == nil {
             let candidates = item.alternatives + (item.context?.liveAlternatives?.playerOptions ?? [])
             lane.skipMetadata = MediaSkipMetadata.shared(for: variant.url.absoluteString, among: candidates.compactMap(\.skipMetadata))
@@ -940,6 +955,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             let operation = candidate === lane ? "switch" : "open"
             let phase = preparationPhase(in: lane)
             DebugDiagnosticsStore.log("Плеер", "\(operation)=timeout phase=\(phase) engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
+            lane.route.trace.mark(.engineFailed, count: URLError.timedOut.rawValue)
             failPreparation(in: lane)
         }
     }
@@ -958,12 +974,14 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     private func handleLaneFailure(_ lane: Lane, error: Error?) {
+        lane.route.trace.mark(.engineFailed, count: (error as NSError?)?.code)
         if let error = error as NSError? {
             DebugDiagnosticsStore.log("Плеер", "engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer") error=\(error.domain):\(error.code)")
         }
         // An HTTP/transport error or a silent timeout will affect either
         // engine. Try the alternate only for an identified media error.
         let alternate = lane.attempt == 0 && error.map(Self.isMediaEngineError) == true
+        if alternate { lane.route.trace.mark(.engineRetry) }
         if candidate === lane {
             guard alternate else { failSwitch(); return }
             let replacement = makeLane(route: lane.route, variant: lane.variant, ffmpeg: !lane.ffmpeg,
@@ -1083,7 +1101,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         }
     }
 
-    private static func openRoute(for alternative: PlaybackAlternative) async -> Route? {
+    private static func openRoute(for alternative: PlaybackAlternative, trace: PlaybackStartupTrace) async -> Route? {
+        trace.mark(.routeStarted)
         let url = alternative.url
         let hint = alternative.sourceName
         let headers = alternative.headers.isEmpty ? NetworkManager.playbackHeaders(for: url, hint: hint) : alternative.headers
@@ -1091,14 +1110,17 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             do {
                 let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: hint,
                                                               container: alternative.container)
-                return Route(url: proxy.localMasterURL, headers: headers, stop: { proxy.stop() })
+                trace.mark(.routeReady)
+                return Route(url: proxy.localMasterURL, headers: headers, stop: { proxy.stop() }, trace: trace)
             } catch {
                 // Do not bypass a selected network route when a staged stream
                 // fails to obtain its loopback proxy.
+                trace.mark(.routeFailed, count: (error as NSError).code)
                 return nil
             }
         }
-        return Route(url: url, headers: headers)
+        trace.mark(.routeReady)
+        return Route(url: url, headers: headers, trace: trace)
     }
 
     private static func isLoopback(_ url: URL) -> Bool {
@@ -1154,15 +1176,29 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     private func samplePlayback(_ lane: Lane, times: Times) {
         let trace = Self.playbackTrace
-        guard !lane.sawDisplay || trace.isEnabled else { return }
+        guard !lane.reportedStable || trace.isEnabled else { return }
         let player = lane.layer.player
         let av = player as? KSAVPlayer
         let info = player.dynamicInfo
         if !lane.sawDisplay && (av?.playerLayer.isReadyForDisplay == true || (info?.displayFPS ?? 0) > 0) {
             lane.sawDisplay = true
+            lane.route.trace.mark(.firstFrame)
+            if lane.ffmpeg { recordFFmpegStartup(lane) }
             let milliseconds = Int((ProcessInfo.processInfo.systemUptime - lane.openedAt) * 1_000)
             DebugDiagnosticsStore.log("Плеер", "first_frame_ms=\(milliseconds) engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
             trace.emitEvent("Display observed", id: lane.signpostID)
+        }
+        if !lane.reportedStable {
+            if lane.sawDisplay, player.isPlaying, player.loadState == .playable {
+                if let from = lane.stableFrom, times.current >= from, times.current - from >= 0.75 {
+                    lane.reportedStable = true
+                    lane.route.trace.mark(.stablePlayback)
+                } else if lane.stableFrom == nil || times.current < (lane.stableFrom ?? 0) {
+                    lane.stableFrom = times.current
+                }
+            } else {
+                lane.stableFrom = nil
+            }
         }
         guard trace.isEnabled else { return }
         let now = ProcessInfo.processInfo.systemUptime
@@ -1177,6 +1213,23 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                             "buffer=\(ahead) bytes=\(event.numberOfBytesTransferred) observedBitrate=\(event.observedBitrate) droppedVideo=\(event.numberOfDroppedVideoFrames) stalls=\(event.numberOfStalls)")
         }
     }
+
+    private func recordFFmpegStartup(_ lane: Lane) {
+        #if DEBUG
+        let options = lane.options
+        let phases: [(PlaybackStartupTrace.Stage, Double, Double)] = [
+            (.dns, options.dnsStartTime, options.tcpStartTime),
+            (.tcp, options.tcpStartTime, options.tcpConnectedTime),
+            (.demuxOpen, options.tcpConnectedTime, options.openTime),
+            (.streamInfo, options.openTime, options.findTime),
+            (.readVideo, options.readyTime, options.readVideoTime),
+            (.decodeVideo, options.readVideoTime, options.decodeVideoTime)
+        ]
+        for (stage, start, end) in phases where start > 0 && end >= start {
+            lane.route.trace.mark(stage, count: Int((end - start) * 1_000))
+        }
+        #endif
+    }
 }
 
 extension PlayerPlaybackSession: KSPlayerLayerDelegate {
@@ -1188,6 +1241,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
             if let candidate, candidate.layer === layer {
                 if state == .readyToPlay && !candidate.ready {
                     candidate.ready = true
+                    candidate.route.trace.mark(.engineReady)
                     advancePreparation(in: candidate)
                 }
                 return
@@ -1196,6 +1250,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
             switch state {
             case .readyToPlay where !active.ready:
                 active.ready = true
+                active.route.trace.mark(.engineReady)
                 let milliseconds = Int((ProcessInfo.processInfo.systemUptime - active.openedAt) * 1_000)
                 DebugDiagnosticsStore.log("Плеер", "metadata_ms=\(milliseconds) engine=\(active.ffmpeg ? "FFmpeg" : "AVPlayer")")
                 if active.position > 0 {
@@ -1280,6 +1335,7 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
         guard let lane = active?.layer === layer ? active : candidate,
               lane.layer === layer else { return }
         Self.playbackTrace.emitEvent("Buffer ready", id: lane.signpostID, "count=\(bufferedCount) elapsed=\(consumeTime)")
+        if bufferedCount == 0 { lane.route.trace.mark(.bufferReady, count: Int(consumeTime * 1_000)) }
         if lane.ffmpeg && !lane.hasRead {
             lane.hasRead = true
             Task { @MainActor [weak self, weak lane] in

@@ -12,8 +12,17 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
         let bytes: Int64
     }
 
+    struct StartupStatus: Equatable, Sendable {
+        enum Phase: Equatable, Sendable { case discovery, metadata, video }
+        let phase: Phase
+        let seconds: Int
+        let connected: Int32
+        let known: Int32
+        var bytes: Int64 = 0
+    }
+
     enum Failure: LocalizedError {
-        case invalid, noMetadata, noPeers, unsupported, space, noData
+        case invalid, noMetadata, noPeers, unsupported, space, noData, peerWaitExpired
 
         var errorDescription: String? {
             switch self {
@@ -23,6 +32,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             case .unsupported: return "Не найден выбранный видеофайл в раздаче."
             case .space: return "Недостаточно места для временных данных раздачи."
             case .noData: return "Пиры не успели передать запрошенную часть видео."
+            case .peerWaitExpired: return "Пиры не передали достаточно данных для запуска видео. Повторите попытку или выберите другой источник."
             }
         }
     }
@@ -41,6 +51,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
 
     private let scratch: URL
     private let metadataKey: String?
+    let startupTrace: PlaybackStartupTrace
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent", qos: .userInitiated)
     // Only the queue uses/deletes the C handle. The lock lets `close` signal
     // the C atomic cancellation flag from another thread without a use-after-free.
@@ -57,11 +68,13 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
     // requests (for example, a demuxer reading a header and tail together).
     private var httpReads: [(transfer: UUID, offset: Int64)] = []
     private var recordedTransfer = false
+    private var sawPeer = false
 
-    private init(handle: OpaquePointer, scratch: URL, metadataKey: String?) {
+    private init(handle: OpaquePointer, scratch: URL, metadataKey: String?, trace: PlaybackStartupTrace) {
         self.handle = handle
         self.scratch = scratch
         self.metadataKey = metadataKey
+        startupTrace = trace
     }
 
     deinit {
@@ -69,7 +82,8 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
         TorrentScratchSpace.shared.remove(scratch)
     }
 
-    static func open(_ url: URL, session: URLSession) async throws -> TorrentResourceLoader {
+    static func open(_ url: URL, session: URLSession, trace: PlaybackStartupTrace) async throws -> TorrentResourceLoader {
+        trace.mark(.routeStarted)
         let metadata: Data?
         let magnet: String?
         let metadataKey: String?
@@ -113,12 +127,13 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                 TorrentScratchSpace.shared.remove(scratch)
                 throw Failure.invalid
             }
-            return TorrentResourceLoader(handle: handle, scratch: scratch, metadataKey: metadataKey)
+            return TorrentResourceLoader(handle: handle, scratch: scratch, metadataKey: metadataKey, trace: trace)
         }
         if Task.isCancelled {
             loader.close()
             throw CancellationError()
         }
+        trace.mark(.torrentEngine)
         return loader
     }
 
@@ -130,33 +145,32 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
         }
     }
 
-    func files(onPeers: (@MainActor (Int32) -> Void)? = nil) async throws -> [File] {
-        let end = ContinuousClock.now.advanced(by: .seconds(25))
-        let started = ContinuousClock.now
-        var reachedPeer = false
-        var reportedPeers: Int32 = -1
-        while ContinuousClock.now < end {
+    func files(peerWaitSeconds: Int, onProgress: @MainActor (StartupStatus) -> Void) async throws -> [File] {
+        var deadline = TorrentPeerWait(seconds: peerWaitSeconds)
+        var waitingForMetadata = false
+        var last: StartupStatus?
+        while deadline.remaining() > 0 {
             try Task.checkCancellation()
             let snapshot = try await discoverySnapshot()
             if let result = snapshot.files {
-                let duration = started.duration(to: .now)
-                let milliseconds = duration.components.seconds * 1_000 + duration.components.attoseconds / 1_000_000_000_000_000
-                DebugDiagnosticsStore.log("Торренты", "metadata=ready metadata_ms=\(milliseconds) playableFiles=\(result.count)")
+                startupTrace.mark(.torrentMetadata, count: result.count)
                 return result
             }
-            reachedPeer = reachedPeer || snapshot.peers > 0
-            if snapshot.peers != reportedPeers {
-                reportedPeers = snapshot.peers
-                if let onPeers { await onPeers(max(0, snapshot.peers)) }
+            if !waitingForMetadata, snapshot.connected > 0 {
+                waitingForMetadata = true
+                deadline = TorrentPeerWait(seconds: 25)
             }
-            try await Task.sleep(for: .milliseconds(300))
+            let status = StartupStatus(phase: waitingForMetadata ? .metadata : .discovery, seconds: deadline.remaining(),
+                                       connected: snapshot.connected, known: snapshot.known)
+            if status != last { last = status; await onProgress(status) }
+            try await Task.sleep(until: min(deadline.deadline, .now.advanced(by: .milliseconds(250))), clock: .continuous)
         }
-        DebugDiagnosticsStore.log("Торренты", "metadata=timeout connectedPeer=\(reachedPeer)")
         if let metadataKey { TorrentAvailability.record(metadataKey, transferred: false) }
-        throw reachedPeer ? Failure.noMetadata : Failure.noPeers
+        startupTrace.mark(waitingForMetadata ? .routeFailed : .peerWaitExpired)
+        throw waitingForMetadata ? Failure.noMetadata : Failure.noPeers
     }
 
-    private func discoverySnapshot() async throws -> (files: [File]?, peers: Int32) {
+    private func discoverySnapshot() async throws -> (files: [File]?, connected: Int32, known: Int32) {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 guard let handle = self.activeHandle else {
@@ -168,8 +182,9 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                     continuation.resume(throwing: Failure.invalid)
                     return
                 }
+                let peers = self.peerCounts(handle)
                 guard count > 0 else {
-                    continuation.resume(returning: (nil, lite_torrent_peer_count(handle)))
+                    continuation.resume(returning: (nil, peers.connected, peers.known))
                     return
                 }
                 let files: [File] = (0..<count).compactMap { index in
@@ -191,9 +206,18 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                         }
                     }
                 }
-                continuation.resume(returning: (files, 0))
+                continuation.resume(returning: (files, peers.connected, peers.known))
             }
         }
+    }
+
+    private func peerCounts(_ handle: OpaquePointer) -> (connected: Int32, known: Int32) {
+        let connected = max(0, lite_torrent_peer_count(handle))
+        if !sawPeer, connected > 0 {
+            sawPeer = true
+            startupTrace.mark(.firstPeer, count: Int(connected))
+        }
+        return (connected, max(connected, lite_torrent_known_peer_count(handle)))
     }
 
     private static let metadataDirectory = StoragePaths.torrentCacheRoot
@@ -249,7 +273,48 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                 let ext = (file.name as NSString).pathExtension.lowercased()
                 self.file = file
                 self.buffer = Data(count: 256 * 1024)
+                self.startupTrace.mark(.fileSelected)
                 continuation.resume(returning: (file, ext.isEmpty ? "mkv" : ext))
+            }
+        }
+    }
+
+    /// Prioritize and verify only the first small span of the selected file.
+    /// The normal read cache reuses these pieces when the demuxer opens.
+    func waitForVideo(file: File, seconds: Int, onProgress: @MainActor (StartupStatus) -> Void) async throws {
+        let wait = TorrentPeerWait(seconds: seconds)
+        let target = min(file.bytes, TorrentPeerWait.startupBytes)
+        let transfer = UUID()
+        defer { endRead(transfer) }
+        var received: Int64 = 0
+        var last: StartupStatus?
+        while wait.remaining() > 0 {
+            try Task.checkCancellation()
+            let status = await startupStatus(received: received, wait: wait)
+            if status != last { last = status; await onProgress(status) }
+            switch await readChunk(offset: received, length: Int32(target - received), transfer: transfer) {
+            case .data(let bytes):
+                if received == 0 { startupTrace.mark(.firstUsefulBytes, count: bytes.count) }
+                received += Int64(bytes.count)
+                if received == target { startupTrace.mark(.torrentStartupData, count: Int(received)); return }
+            case .pending:
+                try await Task.sleep(until: min(wait.deadline, .now.advanced(by: .milliseconds(100))), clock: .continuous)
+            case .failed(-3): throw CancellationError()
+            case .failed, .eof: throw Failure.noData
+            }
+        }
+        try Task.checkCancellation()
+        startupTrace.mark(.peerWaitExpired, count: Int(received))
+        throw Failure.peerWaitExpired
+    }
+
+    private func startupStatus(received: Int64, wait: TorrentPeerWait) async -> StartupStatus {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let peers = self.activeHandle.map { self.peerCounts($0) }
+                continuation.resume(returning: StartupStatus(phase: .video, seconds: wait.remaining(),
+                                                              connected: peers?.connected ?? 0, known: peers?.known ?? 0,
+                                                              bytes: received))
             }
         }
     }

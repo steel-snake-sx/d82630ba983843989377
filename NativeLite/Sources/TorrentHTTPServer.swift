@@ -20,6 +20,7 @@ final class TorrentHTTPServer: @unchecked Sendable {
     private let loader: any TorrentChunkSource
     private let fileSize: Int64
     private let fileExtension: String
+    private let trace: PlaybackStartupTrace?
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent.http", qos: .userInitiated)
     // Listener, continuation and connection bookkeeping are confined to queue.
     private var listener: NWListener?
@@ -27,11 +28,13 @@ final class TorrentHTTPServer: @unchecked Sendable {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var transfers: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stopped = false
+    private var sawRange = false
 
-    init(loader: any TorrentChunkSource, fileSize: Int64, fileExtension: String) {
+    init(loader: any TorrentChunkSource, fileSize: Int64, fileExtension: String, trace: PlaybackStartupTrace? = nil) {
         self.loader = loader
         self.fileSize = fileSize
         self.fileExtension = fileExtension
+        self.trace = trace
     }
 
     deinit {
@@ -78,6 +81,7 @@ final class TorrentHTTPServer: @unchecked Sendable {
                         return
                     }
                     self.finishStartup(.success(url))
+                    self.trace?.mark(.routeReady)
                 case .failed(let error):
                     self.stopOnQueue(error: error)
                 case .cancelled:
@@ -217,14 +221,19 @@ final class TorrentHTTPServer: @unchecked Sendable {
                 return
             }
             let loader = self.loader
+            let trace = self.trace
+            if !self.sawRange {
+                self.sawRange = true
+                trace?.mark(.firstRange)
+            }
             self.transfers[id] = Task {
-                await Self.streamBytes(from: lower, through: upper, on: connection, loader: loader)
+                await Self.streamBytes(from: lower, through: upper, on: connection, loader: loader, trace: trace)
             }
         })
     }
 
     private static func streamBytes(from start: Int64, through end: Int64, on connection: NWConnection,
-                                    loader: any TorrentChunkSource) async {
+                                    loader: any TorrentChunkSource, trace: PlaybackStartupTrace?) async {
         let transfer = UUID()
         defer { loader.endRead(transfer) }
         var cursor = start
@@ -260,6 +269,7 @@ final class TorrentHTTPServer: @unchecked Sendable {
                 if sentChunk { break }
             }
             if !sentChunk {
+                if !Task.isCancelled { trace?.mark(.rangeTimedOut) }
                 connection.cancel()
                 return
             }

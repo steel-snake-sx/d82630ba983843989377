@@ -2,6 +2,14 @@ import XCTest
 @testable import NativeLite
 
 final class TorrentStorageTests: XCTestCase {
+    func testPeerWaitUsesMonotonicDeadlineAndRoundsRemainingUp() {
+        let start = ContinuousClock.now
+        let wait = TorrentPeerWait(seconds: 15, now: start)
+        XCTAssertEqual(wait.remaining(at: start), 15)
+        XCTAssertEqual(wait.remaining(at: start.advanced(by: .milliseconds(14_999))), 1)
+        XCTAssertEqual(wait.remaining(at: wait.deadline), 0)
+        XCTAssertEqual(TorrentPeerWait(seconds: 0, now: start).remaining(at: start), 60)
+    }
     func testMagnetNormalizationPreservesEncodedTrackerTokens() throws {
         let hash = String(repeating: "A", count: 40)
         let tracker = "http%3A%2F%2Ftracker.example%2Fannounce%3Fpass%3DFixture%252BToken"

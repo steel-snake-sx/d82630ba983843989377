@@ -43,6 +43,11 @@ private struct LibraryScreen: View {
     @AppStorage("catalog-provider-filters-v1") private var storedCatalogFilters = Data()
     @AppStorage("search-provider-filters-v1") private var storedSearchFilters = Data()
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
+    #if NATIVE_TORRENT
+    @AppStorage(TorrentPeerWait.key) private var torrentPeerWait = TorrentPeerWait.defaultSeconds
+    @State private var customPeerWait = ""
+    @State private var editingPeerWait = false
+    #endif
     @AppStorage("shikimori-enabled") private var shikimoriEnabled = true
     @AppStorage("anilibria-enabled") private var aniLibriaEnabled = true
     @AppStorage("cinemeta-enabled") private var cinemetaEnabled = true
@@ -342,7 +347,8 @@ private struct LibraryScreen: View {
             playback = queuedTorrentPlayback
             queuedTorrentPlayback = nil
         }) { request in
-            TorrentPicker(url: request.url, preferredIndex: request.index, session: Self.session) { localURL, stop in
+            TorrentPicker(url: request.url, preferredIndex: request.index, session: Self.session,
+                          peerWaitSeconds: torrentPeerWait, initialTrace: request.trace) { localURL, trace, stop in
                 queuedTorrentPlayback = PlayerLaunchItem(
                     url: localURL,
                     title: request.context?.item.title ?? "Торрент",
@@ -350,7 +356,8 @@ private struct LibraryScreen: View {
                     position: request.position,
                     context: request.context,
                     subtitles: request.subtitles,
-                    stop: stop
+                    stop: stop,
+                    startupTrace: trace
                 )
             }
         }
@@ -551,6 +558,20 @@ private struct LibraryScreen: View {
                 sourceSettingsLink("Filmix", isOn: $filmixEnabled, color: .orange) { filmixSettings }
             }
             UXSettingsSection("Торренты и субтитры") {
+                #if NATIVE_TORRENT
+                Menu {
+                    ForEach(TorrentPeerWait.presets, id: \.self) { seconds in
+                        Button("\(seconds) с") { torrentPeerWait = seconds }
+                    }
+                    Button("Другое значение…") {
+                        customPeerWait = String(torrentPeerWait)
+                        editingPeerWait = true
+                    }
+                } label: {
+                    UXRowLabel(title: "Время ожидания пиров", subtitle: "\(torrentPeerWait) с", icon: "timer", chevron: true)
+                }.accessibilityIdentifier("torrentPeerWait")
+                UXRule()
+                #endif
                 settingsLink("Torrentio", "Stremio-дополнение", "arrow.down.to.line", .teal) {
                     presetSettings("Torrentio", presetIndex: 0)
                 }
@@ -581,6 +602,17 @@ private struct LibraryScreen: View {
                 }
             }
         }.uxSubnavigation("Источники", back: "Настройки")
+        #if NATIVE_TORRENT
+        .alert("Время ожидания пиров", isPresented: $editingPeerWait) {
+            TextField("Секунды", text: $customPeerWait).keyboardType(.numberPad)
+            Button("Отмена", role: .cancel) {}
+            Button("Сохранить") {
+                if let value = Int(customPeerWait), TorrentPeerWait.customRange.contains(value) { torrentPeerWait = value }
+            }.disabled(Int(customPeerWait).map(TorrentPeerWait.customRange.contains) != true)
+        } message: {
+            Text("Введите от 1 до 600 секунд.")
+        }
+        #endif
     }
 
     private func uxTabLabel(_ text: String, _ symbol: String) -> some View {
@@ -1494,9 +1526,12 @@ private struct LibraryScreen: View {
         streamLaunchTask = nil
         let record = context.flatMap { matchingHistory(for: $0.item, episodeID: $0.episodeID) }
         let position = record.flatMap { $0.canResume ? $0.seconds : nil } ?? 0
+        let trace = PlaybackStartupTrace()
+        trace.mark(.selected)
         do {
             switch try PlaybackLocation(link.url) {
             case .stream(let url):
+                trace.mark(.routeStarted)
                 // Voice identifies a dub, not the service delivering it.
                 let sourceHint = context?.playerVariantMetadata[link]?.source ?? link.sourceName ?? link.title
                 let launchHeaders = NetworkManager.playbackHeaders(for: url, hint: sourceHint)
@@ -1518,7 +1553,8 @@ private struct LibraryScreen: View {
                     )
                 }
                 func launch(_ playbackURL: URL, stop: (() -> Void)? = nil) {
-                    guard episodeRequest?.isCancelled != true else { stop?(); return }
+                    guard episodeRequest?.isCancelled != true else { trace.mark(.cancelled); stop?(); return }
+                    trace.mark(.routeReady)
                     episodeRequest?.finish()
                     var playerContext = context
                     playerContext?.episodeRequest = nil
@@ -1527,7 +1563,8 @@ private struct LibraryScreen: View {
                         position: position, context: playerContext, subtitles: link.nativeSubtitles,
                         alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
                         headers: launchHeaders, stop: stop, originalURL: url,
-                        currentSource: sourceHint, container: link.playbackContainer, skipMetadata: link.skipMetadata
+                        currentSource: sourceHint, container: link.playbackContainer, skipMetadata: link.skipMetadata,
+                        startupTrace: trace
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
@@ -1535,10 +1572,11 @@ private struct LibraryScreen: View {
                         do {
                             let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: sourceHint,
                                                                           container: link.playbackContainer)
-                            guard !Task.isCancelled else { proxy.stop(); return }
+                            guard !Task.isCancelled else { trace.mark(.cancelled); proxy.stop(); return }
                             launch(proxy.localMasterURL, stop: { proxy.stop() })
                         } catch {
-                            guard !Task.isCancelled else { return }
+                            guard !Task.isCancelled else { trace.mark(.cancelled); return }
+                            trace.mark(.routeFailed, count: (error as NSError).code)
                             DebugDiagnosticsStore.log("Плеер", "StreamProxy startup code=\((error as NSError).code)")
                             reportPlaybackLaunchFailure("Не удалось открыть поток по выбранному маршруту.", request: episodeRequest)
                         }
@@ -1551,14 +1589,17 @@ private struct LibraryScreen: View {
                 #if NATIVE_TORRENT
                 torrentRequest = TorrentRequest(url: url, index: link.torrentFileIndex,
                                                 position: position, context: context,
-                                                subtitles: link.nativeSubtitles)
+                                                 subtitles: link.nativeSubtitles, trace: trace)
                 #else
                 _ = url
                 throw MediaLocationError.torrentNeedsEngine
                 #endif
             }
         }
-        catch { reportPlaybackLaunchFailure(error.localizedDescription, request: episodeRequest) }
+        catch {
+            trace.mark(.routeFailed, count: (error as NSError).code)
+            reportPlaybackLaunchFailure(error.localizedDescription, request: episodeRequest)
+        }
     }
 
     private func reportPlaybackLaunchFailure(_ message: String, request: PlayerEpisodeRequest?) {
@@ -1847,5 +1888,6 @@ private struct TorrentRequest: Identifiable {
     let position: Double
     let context: WatchContext?
     var subtitles: [ExternalSubtitle] = []
+    var trace = PlaybackStartupTrace()
 }
 #endif
