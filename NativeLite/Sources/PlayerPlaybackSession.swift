@@ -193,6 +193,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var awaitingResumeTick: Double?
     private var wantsPlayback = true
     private var didStart = false
+    private var didClose = false
     private var preserveSubtitles = false
     private var pip: AVPictureInPictureController?
     private var pipObservation: NSKeyValueObservation?
@@ -216,12 +217,12 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
     var requiresForeground: Bool {
         guard let route = active?.route, route.stop != nil else { return false }
-        return Self.isLoopback(route.url) && route.url.pathExtension.lowercased() != "m3u8"
+        return Self.isTorrentRoute(route.url)
     }
     var isUsingOrStartingPiP: Bool { isPiPActive || startingPiP || pip?.isPictureInPictureActive == true }
 
     func start() {
-        guard !didStart else { return }
+        guard !didStart, !didClose else { return }
         didStart = true
         let route = Route(url: item.url, headers: variant.headers.isEmpty
                           ? NetworkManager.playbackHeaders(for: variant.url, hint: variant.title) : variant.headers, stop: item.stop)
@@ -230,8 +231,23 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func close() {
-        guard didStart else { return }
+        guard !didClose else { return }
+        didClose = true
         captureProgress()
+        onProgress = nil
+        onEnded = nil
+        switchID = UUID()
+        seekID = UUID()
+        let closingCandidate = candidate
+        let closingActive = active
+        candidate = nil
+        active = nil
+        videoView = nil
+        isReady = false
+        isSwitching = false
+        isPlaying = false
+        isBuffering = false
+        canSeek = false
         openTask?.cancel()
         readyTask?.cancel()
         resumeTimeout?.cancel()
@@ -239,13 +255,11 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         switchTimeout?.cancel()
         subtitleTask?.cancel()
         detachPiP()
-        seekID = UUID()
-        retire(candidate, staged: true)
-        retire(active)
-        candidate = nil
-        active = nil
-        onProgress = nil
-        onEnded = nil
+        subtitleModel.selectedSubtitleInfo = nil
+        subtitleModel.url = nil
+        retire(closingCandidate, staged: true)
+        retire(closingActive)
+        if !didStart { item.stop?() }
     }
 
     func retry() {
@@ -704,7 +718,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         if StreamProxyServer.shouldProxy(url: url, sourceHint: hint) {
             let routedSession = RoutedNetworkCore.shared.playbackSession(for: url, sourceHint: hint)
             do {
-                let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: hint, session: routedSession)
+                let proxy = try await StreamProxyServer.start(streamURL: url, sourceHint: hint, session: routedSession,
+                                                              container: alternative.container)
                 return Route(url: proxy.localMasterURL, headers: headers, stop: { proxy.stop() })
             } catch {
                 // Do not bypass a selected network route when a staged stream
@@ -719,9 +734,13 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         url.host == "127.0.0.1" || url.host == "localhost"
     }
 
+    private static func isTorrentRoute(_ url: URL) -> Bool {
+        isLoopback(url) && url.deletingPathExtension().lastPathComponent == "video"
+    }
+
     static func prefersFFmpeg(_ url: URL, container: PlaybackContainer? = nil) -> Bool {
         let ext = url.pathExtension.lowercased()
-        if isLoopback(url) && ext != "m3u8" || url.isFileURL && ext == "m3u8" { return true }
+        if url.isFileURL && ext == "m3u8" || isTorrentRoute(url) { return true }
         if container != nil { return false }
         return !["m3u8", "mp4", "m4v", "mov"].contains(ext)
     }

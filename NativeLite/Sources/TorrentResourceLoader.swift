@@ -53,6 +53,9 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
     private var pending: [Read] = []
     private var pumping = false
     private var buffer = Data()
+    // Most recently started range first, but keep deadlines for older live
+    // requests (for example, a demuxer reading a header and tail together).
+    private var httpReads: [(transfer: UUID, offset: Int64)] = []
 
     private init(handle: OpaquePointer, scratch: URL, metadataKey: String?) {
         self.handle = handle
@@ -248,7 +251,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
         case failed(Int32)
     }
 
-    func readChunk(offset: Int64, length: Int32, lookAheadOffsets: [Int64] = []) async -> ReadChunkResult {
+    func readChunk(offset: Int64, length: Int32, transfer: UUID) async -> ReadChunkResult {
         await withCheckedContinuation { continuation in
             queue.async {
                 guard let handle = self.activeHandle, let file = self.file else {
@@ -259,11 +262,12 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     continuation.resume(returning: .eof)
                     return
                 }
-                var offsets = [offset] + lookAheadOffsets
-                if offsets.count > 16 { offsets = Array(offsets.prefix(16)) }
-                let prio = offsets.withUnsafeBufferPointer {
-                    lite_torrent_prioritize(handle, $0.baseAddress, $0.count)
+                if let index = self.httpReads.firstIndex(where: { $0.transfer == transfer }) {
+                    self.httpReads[index].offset = offset
+                } else {
+                    self.httpReads.insert((transfer, offset), at: 0)
                 }
+                let prio = self.prioritizeHTTPReads(handle)
                 if prio < 0 {
                     continuation.resume(returning: .failed(prio))
                     return
@@ -272,7 +276,9 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                 let bytes = self.buffer.withUnsafeMutableBytes {
                     lite_torrent_read(handle, offset, $0.baseAddress, cap)
                 }
-                if bytes > 0, bytes <= cap {
+                if self.activeHandle == nil {
+                    continuation.resume(returning: .failed(-3))
+                } else if bytes > 0, bytes <= cap {
                     let chunk = self.buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: Int(bytes)) }
                     continuation.resume(returning: .data(chunk))
                 } else if bytes == 0 {
@@ -283,6 +289,20 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                     continuation.resume(returning: .failed(bytes))
                 }
             }
+        }
+    }
+
+    func endRead(_ transfer: UUID) {
+        queue.async {
+            self.httpReads.removeAll { $0.transfer == transfer }
+            if let handle = self.activeHandle { _ = self.prioritizeHTTPReads(handle) }
+        }
+    }
+
+    private func prioritizeHTTPReads(_ handle: OpaquePointer) -> Int32 {
+        let offsets = httpReads.prefix(16).map(\.offset)
+        return offsets.withUnsafeBufferPointer {
+            lite_torrent_prioritize(handle, $0.baseAddress, $0.count)
         }
     }
 
@@ -300,6 +320,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                 read.request.finishLoading(with: CancellationError())
             }
             self.pending.removeAll()
+            self.httpReads.removeAll()
             self.buffer = Data()
             self.lock.lock()
             let handle = self.handle
@@ -388,7 +409,9 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unc
                 lite_torrent_read(handle, range.lower, $0.baseAddress, capacity)
             }
             guard !request.isCancelled, !request.isFinished else { continue }
-            if bytes > 0, bytes <= capacity, activeHandle != nil {
+            if activeHandle == nil {
+                request.finishLoading(with: CancellationError())
+            } else if bytes > 0, bytes <= capacity {
                 progressed = true
                 let chunk = buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: Int(bytes)) }
                 data.respond(with: chunk)

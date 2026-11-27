@@ -11,14 +11,26 @@ final class StreamProxyServer: @unchecked Sendable {
     private let listener: NWListener
     private let upstreamSession: URLSession
     private let sourceHint: String
+    private let rootPath: String
     private var pendingPort: CheckedContinuation<UInt16, Error>?
+    private var stopped = false
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var requests: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var tokenMap: [String: URL] = [:]
     private var urlToToken: [URL: String] = [:]
-    private var rootToken: String = "master"
+    private static let rootToken = "master"
+    private static let uriAttribute = try! NSRegularExpression(pattern: #"URI="([^"]+)""#)
     private(set) var localMasterURL: URL
 
-    private init(streamURL: URL, sourceHint: String, session: URLSession?) throws {
+    private init(streamURL: URL, sourceHint: String, session: URLSession?, container: PlaybackContainer?) throws {
         self.sourceHint = sourceHint
+        let ext = streamURL.pathExtension.lowercased()
+        switch container {
+        case .hls: rootPath = "/master.m3u8"
+        case .mp4: rootPath = "/master.mp4"
+        case nil:
+            rootPath = ["mp4", "m4v", "mov", "mkv", "webm", "ts"].contains(ext) ? "/master.\(ext)" : "/master.m3u8"
+        }
         if let session {
             self.upstreamSession = session
         } else {
@@ -33,16 +45,23 @@ final class StreamProxyServer: @unchecked Sendable {
         self.listener = try NWListener(using: params)
         self.localMasterURL = URL(string: "http://127.0.0.1/")!
 
-        tokenMap[rootToken] = streamURL
-        urlToToken[streamURL] = rootToken
+        tokenMap[Self.rootToken] = streamURL
+        urlToToken[streamURL] = Self.rootToken
     }
 
-    static func start(streamURL: URL, sourceHint: String, session: URLSession? = nil) async throws -> StreamProxyServer {
-        let proxy = try StreamProxyServer(streamURL: streamURL, sourceHint: sourceHint, session: session)
+    deinit {
+        listener.cancel()
+        for request in requests.values { request.cancel() }
+        for connection in connections.values { connection.cancel() }
+    }
+
+    static func start(streamURL: URL, sourceHint: String, session: URLSession? = nil,
+                      container: PlaybackContainer? = nil) async throws -> StreamProxyServer {
+        let proxy = try StreamProxyServer(streamURL: streamURL, sourceHint: sourceHint, session: session, container: container)
         do {
             let port = try await proxy.startListener()
             try Task.checkCancellation()
-            proxy.localMasterURL = URL(string: "http://127.0.0.1:\(port)/master.m3u8")!
+            proxy.localMasterURL = URL(string: "http://127.0.0.1:\(port)\(proxy.rootPath)")!
             DebugDiagnosticsStore.log("Плеер", "StreamProxy запущен на 127.0.0.1:\(port) для \(streamURL.host ?? "")")
             return proxy
         } catch {
@@ -52,34 +71,39 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     private func startListener() async throws -> UInt16 {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                self.pendingPort = continuation
-                self.listener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        if let port = self.listener.port?.rawValue, port > 0 {
-                            self.finishStartup(.success(port))
-                        } else {
-                            self.finishStartup(.failure(URLError(.cannotConnectToHost)))
+        try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    guard !self.stopped else { continuation.resume(throwing: CancellationError()); return }
+                    self.pendingPort = continuation
+                    self.listener.stateUpdateHandler = { [weak self] state in
+                        guard let self, !self.stopped else { return }
+                        switch state {
+                        case .ready:
+                            if let port = self.listener.port?.rawValue, port > 0 {
+                                self.finishStartup(.success(port))
+                            } else {
+                                self.stopOnQueue(URLError(.cannotConnectToHost))
+                            }
+                        case .failed(let error): self.stopOnQueue(error)
+                        case .cancelled: self.stopOnQueue()
+                        default: break
                         }
-                    case .failed(let error): self.finishStartup(.failure(error))
-                    case .cancelled: self.finishStartup(.failure(CancellationError()))
-                    default: break
+                    }
+                    self.listener.newConnectionHandler = { [weak self] connection in
+                        guard let self else { connection.cancel(); return }
+                        self.handle(connection)
+                    }
+                    self.listener.start(queue: self.queue)
+                    self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+                        guard let self, self.pendingPort != nil else { return }
+                        self.stopOnQueue(URLError(.timedOut))
                     }
                 }
-                self.listener.newConnectionHandler = { [weak self] connection in
-                    guard let self else { connection.cancel(); return }
-                    self.handle(connection)
-                }
-                self.listener.start(queue: self.queue)
-                self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
-                    guard let self, self.pendingPort != nil else { return }
-                    self.finishStartup(.failure(URLError(.timedOut)))
-                    self.listener.cancel()
-                }
             }
+        } onCancel: {
+            self.stop()
         }
     }
 
@@ -91,7 +115,18 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     func stop() {
+        queue.async { self.stopOnQueue() }
+    }
+
+    private func stopOnQueue(_ error: Error = CancellationError()) {
+        guard !stopped else { return }
+        stopped = true
+        finishStartup(.failure(error))
         listener.cancel()
+        for request in requests.values { request.cancel() }
+        requests.removeAll()
+        for connection in connections.values { connection.cancel() }
+        connections.removeAll()
     }
 
     static func shouldProxy(url: URL, sourceHint: String?) -> Bool {
@@ -148,8 +183,8 @@ final class StreamProxyServer: @unchecked Sendable {
     private func remoteURL(forPath path: String) -> URL? {
         lock.lock()
         defer { lock.unlock() }
-        if path == "/master.m3u8" || path == "/" {
-            return tokenMap[rootToken]
+        if path == rootPath || path == "/" {
+            return tokenMap[Self.rootToken]
         }
         if path.hasPrefix("/s/") {
             let trimmed = String(path.dropFirst(3))
@@ -160,15 +195,24 @@ final class StreamProxyServer: @unchecked Sendable {
     }
 
     private func handle(_ conn: NWConnection) {
+        guard !stopped, connections.count < 16 else { conn.cancel(); return }
+        let id = ObjectIdentifier(conn)
+        connections[id] = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                self?.requests.removeValue(forKey: id)?.cancel()
+                self?.connections.removeValue(forKey: id)
+            default: break
+            }
+        }
         conn.start(queue: queue)
         receiveRequestHeader(conn: conn, buffer: Data())
     }
 
     private func receiveRequestHeader(conn: NWConnection, buffer: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] chunk, _, _, error in
-            guard let self else { conn.cancel(); return }
-            if let error {
-                _ = error
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] chunk, _, isComplete, error in
+            guard let self, !self.stopped, error == nil else {
                 conn.cancel()
                 return
             }
@@ -177,7 +221,7 @@ final class StreamProxyServer: @unchecked Sendable {
             if let range = data.range(of: Data("\r\n\r\n".utf8)) {
                 let head = String(data: data[..<range.lowerBound], encoding: .utf8) ?? ""
                 self.dispatchRequest(head: head, conn: conn)
-            } else if data.count > 32 * 1024 {
+            } else if isComplete || data.count > 32 * 1024 {
                 conn.cancel()
             } else {
                 self.receiveRequestHeader(conn: conn, buffer: data)
@@ -191,11 +235,15 @@ final class StreamProxyServer: @unchecked Sendable {
         let parts = first.split(separator: " ")
         guard parts.count >= 2 else { conn.cancel(); return }
         let method = String(parts[0]).uppercased()
+        guard method == "GET" || method == "HEAD" else {
+            sendEmptyResponse(conn, status: "405 Method Not Allowed")
+            return
+        }
         let rawTarget = String(parts[1])
         let pathOnly = rawTarget.split(separator: "?").first.map(String.init) ?? rawTarget
 
         guard let targetURL = remoteURL(forPath: pathOnly) else {
-            sendResponse(conn: conn, status: "404 Not Found", contentType: "text/plain", body: Data("Not found".utf8))
+            sendEmptyResponse(conn, status: "404 Not Found")
             return
         }
 
@@ -203,63 +251,85 @@ final class StreamProxyServer: @unchecked Sendable {
             .flatMap { $0.split(separator: ":", maxSplits: 1).dropFirst().first }
             .map { $0.trimmingCharacters(in: .whitespaces) }
 
-        Task {
+        let isRoot = pathOnly == rootPath || pathOnly == "/"
+        requests[ObjectIdentifier(conn)] = Task { [weak self, sourceHint, upstreamSession] in
+            var sentHead = false
+            defer { conn.cancel() }
             do {
-                let (data, finalURL, contentType, statusCode) = try await fetchUpstream(
-                    targetURL,
-                    method: method,
-                    rangeHeader: rangeHeader
-                )
-                let isPlaylist = finalURL.pathExtension.lowercased() == "m3u8"
-                    || contentType.lowercased().contains("mpegurl")
-                    || (data.count < 512 * 1024 && String(data: data.prefix(32), encoding: .utf8)?.contains("#EXTM3U") == true)
-
-                if method == "HEAD" {
-                    sendResponse(conn: conn, status: "\(statusCode) OK", contentType: contentType, body: Data(), contentLength: data.count)
+                let (bytes, response) = try await Self.fetchUpstream(targetURL, method: method, rangeHeader: rangeHeader,
+                    sourceHint: sourceHint, session: upstreamSession)
+                defer { bytes.task.cancel() }
+                let finalURL = response.url ?? targetURL
+                if isRoot, finalURL.host != targetURL.host, let host = finalURL.host {
+                    await NetworkManager.shared.rememberWorkingHost(host, for: sourceHint)
+                }
+                let mime = response.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+                var iterator = bytes.makeAsyncIterator()
+                var prefix = Data()
+                if method == "GET", response.statusCode == 200 {
+                    while prefix.count < 10, let byte = try await iterator.next() { prefix.append(byte) }
+                }
+                let isPlaylist = response.statusCode == 200
+                    && (finalURL.pathExtension.lowercased() == "m3u8" || mime.lowercased().contains("mpegurl")
+                        || String(decoding: prefix, as: UTF8.self).contains("#EXTM3U"))
+                if method == "GET", isPlaylist {
+                    var body = prefix
+                    while let byte = try await iterator.next() {
+                        guard body.count < 2 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
+                        body.append(byte)
+                    }
+                    guard let text = String(data: body, encoding: .utf8),
+                          let rewritten = self?.rewritePlaylist(text, baseURL: finalURL) else { throw URLError(.cannotDecodeContentData) }
+                    let payload = Data(rewritten.utf8)
+                    sentHead = true
+                    try await Self.send(Self.responseHead("200 OK", headers: [
+                        "Content-Type: application/vnd.apple.mpegurl", "Content-Length: \(payload.count)"
+                    ]), on: conn)
+                    try await Self.send(payload, on: conn)
                     return
                 }
-
-                if isPlaylist, let text = String(data: data, encoding: .utf8) {
-                    let basePort = localMasterURL.port ?? 80
-                    let rewritten = rewritePlaylist(text, baseURL: finalURL, localPort: basePort)
-                    sendResponse(conn: conn, status: "200 OK", contentType: "application/vnd.apple.mpegurl", body: Data(rewritten.utf8))
-                } else {
-                    let statusLine = statusCode == 206 ? "206 Partial Content" : "200 OK"
-                    sendResponse(conn: conn, status: statusLine, contentType: contentType, body: data)
+                sentHead = true
+                try await Self.send(Self.forwardedHead(response, mime: mime, playlist: isPlaylist), on: conn)
+                guard method == "GET" else { return }
+                var chunk = prefix
+                chunk.reserveCapacity(64 * 1024)
+                while let byte = try await iterator.next() {
+                    chunk.append(byte)
+                    if chunk.count == 64 * 1024 {
+                        try await Self.send(chunk, on: conn)
+                        chunk.removeAll(keepingCapacity: true)
+                    }
                 }
+                if !chunk.isEmpty { try await Self.send(chunk, on: conn) }
             } catch {
-                DebugDiagnosticsStore.log("Плеер", "StreamProxy error host=\(targetURL.host ?? "") err=\(error.localizedDescription)")
-                sendResponse(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data(error.localizedDescription.utf8))
+                guard !Task.isCancelled else { return }
+                DebugDiagnosticsStore.log("Плеер", "StreamProxy error host=\(targetURL.host ?? "") code=\((error as NSError).code)")
+                if !sentHead {
+                    try? await Self.send(Self.responseHead("502 Bad Gateway", headers: ["Content-Length: 0"]), on: conn)
+                }
             }
         }
     }
 
-    private func fetchUpstream(_ url: URL, method: String, rangeHeader: String?) async throws -> (Data, URL, String, Int) {
+    private static func fetchUpstream(_ url: URL, method: String, rangeHeader: String?, sourceHint: String,
+                                      session: URLSession) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let candidates = Self.candidateURLs(for: url)
         var lastError: Error = MediaLocationError.invalidCatalog
         for candidate in candidates {
             try Task.checkCancellation()
             var req = NetworkManager.mediaRequest(for: candidate, sourceHint: sourceHint, timeout: 10)
-            req.httpMethod = method == "HEAD" ? "GET" : method
-            if let rangeHeader {
-                req.setValue(rangeHeader, forHTTPHeaderField: "Range")
-            } else if method == "HEAD" {
-                req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-            }
+            req.httpMethod = method
+            req.setValue(rangeHeader, forHTTPHeaderField: "Range")
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
             do {
-                let (data, response) = try await upstreamSession.data(for: req)
-                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                if (200...299).contains(http.statusCode) {
-                    let final = http.url ?? candidate
-                    let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-                    if let h = final.host {
-                        await MainActor.run {
-                            NetworkManager.shared.rememberWorkingHost(h, for: sourceHint)
-                        }
-                    }
-                    return (data, final, ctype, http.statusCode)
+                let (bytes, response) = try await session.bytes(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    bytes.task.cancel()
+                    throw URLError(.badServerResponse)
                 }
+                if (200...299).contains(http.statusCode) || http.statusCode == 416 { return (bytes, http) }
+                bytes.task.cancel()
                 throw MediaLocationError.http(http.statusCode)
             } catch where NetworkManager.canRetryMediaTransport(error) {
                 lastError = error
@@ -268,15 +338,16 @@ final class StreamProxyServer: @unchecked Sendable {
         throw lastError
     }
 
-    private func rewritePlaylist(_ content: String, baseURL: URL, localPort: Int) -> String {
-        content.components(separatedBy: .newlines).map { rawLine in
+    private func rewritePlaylist(_ content: String, baseURL: URL) -> String {
+        let localPort = localMasterURL.port ?? 80
+        return content.components(separatedBy: .newlines).map { rawLine in
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { return rawLine }
             if line.hasPrefix("#") {
-                if let regex = try? NSRegularExpression(pattern: #"URI="([^"]+)""#),
-                   let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-                   let r = Range(match.range(at: 1), in: line),
-                   let remote = URL(string: String(line[r]), relativeTo: baseURL)?.absoluteURL {
+                if let match = Self.uriAttribute.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                    let r = Range(match.range(at: 1), in: line),
+                    let remote = URL(string: String(line[r]), relativeTo: baseURL)?.absoluteURL,
+                    httpsURL(remote.absoluteString) != nil {
                     let token = registerToken(for: remote)
                     let ext = remote.pathExtension.isEmpty ? "bin" : remote.pathExtension
                     let proxied = "http://127.0.0.1:\(localPort)/s/\(token).\(ext)"
@@ -284,7 +355,7 @@ final class StreamProxyServer: @unchecked Sendable {
                 }
                 return rawLine
             }
-            if let remote = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+            if let remote = URL(string: line, relativeTo: baseURL)?.absoluteURL, httpsURL(remote.absoluteString) != nil {
                 let token = registerToken(for: remote)
                 let ext = remote.pathExtension.isEmpty ? "ts" : remote.pathExtension
                 return "http://127.0.0.1:\(localPort)/s/\(token).\(ext)"
@@ -293,16 +364,41 @@ final class StreamProxyServer: @unchecked Sendable {
         }.joined(separator: "\n")
     }
 
-    private func sendResponse(conn: NWConnection, status: String, contentType: String, body: Data, contentLength: Int? = nil) {
-        let len = contentLength ?? body.count
-        var header = "HTTP/1.1 \(status)\r\n"
-        header += "Content-Type: \(contentType)\r\n"
-        header += "Content-Length: \(len)\r\n"
-        header += "Access-Control-Allow-Origin: *\r\n"
-        header += "Connection: close\r\n\r\n"
-        var payload = Data(header.utf8)
-        if !body.isEmpty { payload.append(body) }
-        conn.send(content: payload, completion: .contentProcessed { _ in
+    static func forwardedHead(_ response: HTTPURLResponse, mime: String, playlist: Bool) -> Data {
+        let status: String
+        switch response.statusCode {
+        case 200: status = "200 OK"
+        case 206: status = "206 Partial Content"
+        case 416: status = "416 Range Not Satisfiable"
+        default: status = "\(response.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode))"
+        }
+        var headers = ["Content-Type: \(playlist ? "application/vnd.apple.mpegurl" : mime)"]
+        for field in ["Content-Range", "Accept-Ranges"] {
+            if let value = response.value(forHTTPHeaderField: field) { headers.append("\(field): \(value)") }
+        }
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        if !playlist, encoding == nil || encoding == "identity", response.expectedContentLength >= 0 {
+            headers.append("Content-Length: \(response.expectedContentLength)")
+        }
+        return responseHead(status, headers: headers)
+    }
+
+    private static func responseHead(_ status: String, headers: [String]) -> Data {
+        Data((["HTTP/1.1 \(status)"] + headers + ["Connection: close", "", ""]).joined(separator: "\r\n").utf8)
+    }
+
+    private static func send(_ data: Data, on conn: NWConnection) async throws {
+        try Task.checkCancellation()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
+        }
+    }
+
+    private func sendEmptyResponse(_ conn: NWConnection, status: String) {
+        conn.send(content: Self.responseHead(status, headers: ["Content-Length: 0"]), completion: .contentProcessed { _ in
             conn.cancel()
         })
     }

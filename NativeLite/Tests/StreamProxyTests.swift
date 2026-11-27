@@ -1,0 +1,35 @@
+import Foundation
+import XCTest
+@testable import NativeLite
+
+final class StreamProxyTests: XCTestCase {
+    private let url = URL(string: "https://media.example/film.mp4")!
+
+    func testProviderRangeMetadataSurvivesLoopback() throws {
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Type": "video/mp4", "Content-Range": "bytes 500-799/12000",
+            "Content-Length": "300", "Accept-Ranges": "bytes"
+        ]))
+        let head = String(decoding: StreamProxyServer.forwardedHead(response, mime: "video/mp4", playlist: false), as: UTF8.self)
+        XCTAssertTrue(head.hasPrefix("HTTP/1.1 206 Partial Content\r\n"))
+        XCTAssertTrue(head.contains("Content-Range: bytes 500-799/12000\r\n"))
+        XCTAssertTrue(head.contains("Content-Length: 300\r\n"))
+        XCTAssertTrue(head.contains("Accept-Ranges: bytes\r\n"))
+    }
+
+    func testUnsatisfiedRangeKeepsRealFileSize() throws {
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 416, httpVersion: nil,
+                                                     headerFields: ["Content-Range": "bytes */12000", "Content-Length": "0"]))
+        let head = String(decoding: StreamProxyServer.forwardedHead(response, mime: "video/mp4", playlist: false), as: UTF8.self)
+        XCTAssertTrue(head.hasPrefix("HTTP/1.1 416 Range Not Satisfiable\r\n"))
+        XCTAssertTrue(head.contains("Content-Range: bytes */12000\r\n"))
+    }
+
+    func testPlaylistHEADDoesNotClaimTheUnrewrittenLength() throws {
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                     headerFields: ["Content-Length": "150"]))
+        let head = String(decoding: StreamProxyServer.forwardedHead(response, mime: "text/plain", playlist: true), as: UTF8.self)
+        XCTAssertTrue(head.contains("Content-Type: application/vnd.apple.mpegurl\r\n"))
+        XCTAssertFalse(head.contains("Content-Length"))
+    }
+}

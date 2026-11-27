@@ -58,12 +58,16 @@ struct TorrentPicker: View {
         }
         .sensoryFeedback(.selection, trigger: selecting)
         .task(id: attempt) {
+            let generation = attempt
+            var opened: TorrentResourceLoader?
             do {
                 let loader = try await TorrentResourceLoader.open(url, session: session)
-                guard !Task.isCancelled else { loader.close(); return }
+                opened = loader
+                guard !Task.isCancelled, attempt == generation else { loader.close(); return }
                 engine = loader
                 let choices = try await loader.files()
                 try Task.checkCancellation()
+                guard attempt == generation, engine === loader else { loader.close(); return }
                 // A Stremio fileIdx is a real file index, including files the
                 // player cannot open. Never silently play another episode.
                 if let preferredIndex {
@@ -78,18 +82,23 @@ struct TorrentPicker: View {
                     if choices.count == 1 { selecting = choices[0].id }
                 }
             } catch {
-                engine?.close()
-                engine = nil
+                opened?.close()
+                guard attempt == generation else { return }
+                if let opened, engine === opened { engine = nil }
                 if !Task.isCancelled { problem = torrentMessage(error) }
             }
         }
         .task(id: selecting) {
             guard let id = selecting, let file = files.first(where: { $0.id == id }), let engine else { return }
+            var openedServer: TorrentHTTPServer?
             do {
                 let selected = try await engine.selectFile(file)
+                try Task.checkCancellation()
                 let server = TorrentHTTPServer(loader: engine, fileSize: selected.file.bytes, fileExtension: selected.ext)
+                openedServer = server
                 let localURL = try await server.start()
                 try Task.checkCancellation()
+                guard self.engine === engine, !handedOff else { server.stop(); engine.close(); return }
                 handedOff = true
                 start(localURL) {
                     server.stop()
@@ -97,7 +106,9 @@ struct TorrentPicker: View {
                 }
                 dismiss()
             } catch {
+                openedServer?.stop()
                 engine.close()
+                guard self.engine === engine else { return }
                 self.engine = nil
                 if !Task.isCancelled { problem = torrentMessage(error) }
             }

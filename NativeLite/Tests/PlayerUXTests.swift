@@ -12,7 +12,23 @@ final class PlayerUXTests: XCTestCase {
 
         let torrent = try XCTUnwrap(URL(string: "http://127.0.0.1:9010/video.mkv"))
         XCTAssertTrue(PlayerPlaybackSession.prefersFFmpeg(torrent, container: .mp4))
+        XCTAssertFalse(PlayerPlaybackSession.prefersFFmpeg(URL(string: "http://127.0.0.1:9010/master.mp4")!, container: .mp4))
         XCTAssertTrue(PlayerPlaybackSession.prefersFFmpeg(URL(fileURLWithPath: "/offline/index.m3u8"), container: .hls))
+    }
+
+    @MainActor
+    func testClosingBeforePreparationReleasesTransportOnlyOnce() throws {
+        var releases = 0
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:9010/video.mkv"))
+        let player = PlayerPlaybackSession(item: PlayerLaunchItem(
+            url: url, title: "Видео", subtitle: nil, position: 0, context: nil, stop: { releases += 1 }
+        ))
+        player.close()
+        player.start()
+        player.close()
+        XCTAssertEqual(releases, 1)
+        XCTAssertNil(player.videoView)
+        XCTAssertFalse(player.isReady)
     }
 
     func testLandscapeViewportUsesFullWindowAndRotatesControlInsets() {

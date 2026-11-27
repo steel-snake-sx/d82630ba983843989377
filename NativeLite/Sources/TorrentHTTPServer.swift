@@ -10,11 +10,12 @@ final class TorrentHTTPServer: @unchecked Sendable {
     private let fileSize: Int64
     private let fileExtension: String
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent.http", qos: .userInitiated)
+    // Listener, continuation and connection bookkeeping are confined to queue.
     private var listener: NWListener?
+    private var startup: CheckedContinuation<URL, Error>?
     private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var transfers: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stopped = false
-
-    private(set) var streamURL: URL?
 
     init(loader: TorrentResourceLoader, fileSize: Int64, fileExtension: String) {
         self.loader = loader
@@ -23,70 +24,102 @@ final class TorrentHTTPServer: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        // Never enqueue a closure retaining self from deinit. At this point no
+        // queue work can hold self, and pending callbacks capture it weakly.
+        listener?.cancel()
+        for task in transfers.values { task.cancel() }
+        for connection in connections.values { connection.cancel() }
     }
 
     func start() async throws -> URL {
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredInterfaceType = .loopback
-        let listener = try NWListener(using: params, on: .any)
-        self.listener = listener
+        try Task.checkCancellation()
+        let url: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    self.startOnQueue(continuation)
+                }
+            }
+        } onCancel: {
+            self.stop()
+        }
+        try Task.checkCancellation()
+        return url
+    }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            var resumed = false
+    private func startOnQueue(_ continuation: CheckedContinuation<URL, Error>) {
+        guard !stopped, listener == nil else {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        do {
+            let listener = try NWListener(using: params)
+            self.listener = listener
+            startup = continuation
             listener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
+                guard let self, !self.stopped else { return }
                 switch state {
                 case .ready:
-                    if !resumed, let port = listener.port?.rawValue {
-                        resumed = true
-                        let url = URL(string: "http://127.0.0.1:\(port)/video.\(self.fileExtension)")!
-                        self.streamURL = url
-                        continuation.resume(returning: url)
+                    guard let port = self.listener?.port?.rawValue,
+                          let url = URL(string: "http://127.0.0.1:\(port)/video.\(self.fileExtension)") else {
+                        self.stopOnQueue(error: URLError(.cannotConnectToHost))
+                        return
                     }
+                    self.finishStartup(.success(url))
                 case .failed(let error):
-                    if !resumed {
-                        resumed = true
-                        continuation.resume(throwing: error)
-                    }
+                    self.stopOnQueue(error: error)
                 case .cancelled:
-                    if !resumed {
-                        resumed = true
-                        continuation.resume(throwing: CancellationError())
-                    }
-                default:
-                    break
+                    self.stopOnQueue()
+                default: break
                 }
             }
             listener.newConnectionHandler = { [weak self] connection in
-                self?.accept(connection)
+                guard let self else { connection.cancel(); return }
+                self.accept(connection)
             }
             listener.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 8) { [weak self] in
+                guard let self, self.startup != nil else { return }
+                self.stopOnQueue(error: URLError(.timedOut))
+            }
+        } catch {
+            continuation.resume(throwing: error)
         }
+    }
+
+    private func finishStartup(_ result: Result<URL, Error>) {
+        let continuation = startup
+        startup = nil
+        continuation?.resume(with: result)
     }
 
     func stop() {
-        queue.async {
-            guard !self.stopped else { return }
-            self.stopped = true
-            self.listener?.cancel()
-            self.listener = nil
-            for conn in self.connections.values {
-                conn.cancel()
-            }
-            self.connections.removeAll()
-        }
+        queue.async { self.stopOnQueue() }
+    }
+
+    private func stopOnQueue(error: Error = CancellationError()) {
+        guard !stopped else { return }
+        stopped = true
+        finishStartup(.failure(error))
+        listener?.cancel()
+        listener = nil
+        for task in transfers.values { task.cancel() }
+        transfers.removeAll()
+        for connection in connections.values { connection.cancel() }
+        connections.removeAll()
     }
 
     private func accept(_ connection: NWConnection) {
+        guard !stopped, connections.count < 8 else { connection.cancel(); return }
         let id = ObjectIdentifier(connection)
         connections[id] = connection
         connection.stateUpdateHandler = { [weak self] state in
-            if case .cancelled = state {
+            switch state {
+            case .cancelled, .failed:
+                self?.transfers.removeValue(forKey: id)?.cancel()
                 self?.connections.removeValue(forKey: id)
-            } else if case .failed = state {
-                self?.connections.removeValue(forKey: id)
+            default: break
             }
         }
         connection.start(queue: queue)
@@ -167,39 +200,34 @@ final class TorrentHTTPServer: @unchecked Sendable {
         let responseHead = Data((headers.joined(separator: "\r\n") + "\r\n\r\n").utf8)
 
         connection.send(content: responseHead, completion: .contentProcessed { [weak self] error in
-            guard let self, error == nil else {
+            let id = ObjectIdentifier(connection)
+            guard let self, !self.stopped, self.connections[id] != nil, error == nil, method != "HEAD" else {
                 connection.cancel()
                 return
             }
-            if method == "HEAD" {
-                connection.cancel()
-                return
-            }
-            Task {
-                await self.streamBytes(from: lower, through: upper, on: connection)
+            let loader = self.loader
+            self.transfers[id] = Task {
+                await Self.streamBytes(from: lower, through: upper, on: connection, loader: loader)
             }
         })
     }
 
-    private func streamBytes(from start: Int64, through end: Int64, on connection: NWConnection) async {
+    private static func streamBytes(from start: Int64, through end: Int64, on connection: NWConnection,
+                                    loader: TorrentResourceLoader) async {
+        let transfer = UUID()
+        defer { loader.endRead(transfer) }
         var cursor = start
         let deadlineWait: Duration = .seconds(45)
 
-        while cursor <= end && !stopped {
-            if case .cancelled = connection.state { return }
-            if case .failed = connection.state { return }
-
+        while cursor <= end && !Task.isCancelled {
             let remaining = end - cursor + 1
             let requestLen = Int32(min(remaining, 256 * 1024))
-            var waitUntil = ContinuousClock.now.advanced(by: deadlineWait)
+            let waitUntil = ContinuousClock.now.advanced(by: deadlineWait)
 
             var sentChunk = false
-            while !stopped && ContinuousClock.now < waitUntil {
-                if case .cancelled = connection.state { return }
-                if case .failed = connection.state { return }
-
-                let lookAhead = (1...3).map { cursor + Int64($0) * 512 * 1024 }.filter { $0 < fileSize }
-                let result = await loader.readChunk(offset: cursor, length: requestLen, lookAheadOffsets: lookAhead)
+            while !Task.isCancelled && ContinuousClock.now < waitUntil {
+                let result = await loader.readChunk(offset: cursor, length: requestLen, transfer: transfer)
+                guard !Task.isCancelled else { return }
                 switch result {
                 case .data(let chunk):
                     let ok = await sendChunk(chunk, on: connection)
@@ -209,7 +237,6 @@ final class TorrentHTTPServer: @unchecked Sendable {
                     }
                     cursor += Int64(chunk.count)
                     sentChunk = true
-                    waitUntil = ContinuousClock.now.advanced(by: deadlineWait)
                 case .pending:
                     try? await Task.sleep(for: .milliseconds(35))
                 case .eof:
@@ -226,12 +253,13 @@ final class TorrentHTTPServer: @unchecked Sendable {
                 return
             }
         }
+        guard !Task.isCancelled else { return }
         connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
             connection.cancel()
         })
     }
 
-    private func sendChunk(_ data: Data, on connection: NWConnection) async -> Bool {
+    private static func sendChunk(_ data: Data, on connection: NWConnection) async -> Bool {
         await withCheckedContinuation { continuation in
             connection.send(content: data, completion: .contentProcessed { error in
                 continuation.resume(returning: error == nil)

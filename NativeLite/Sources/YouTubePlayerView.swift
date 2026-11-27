@@ -288,15 +288,6 @@ struct YouTubePlayerView: View {
     private func controls(landscape: Bool, width: CGFloat) -> some View {
         let gutter: CGFloat = landscape ? 18 : 8
         return ZStack {
-            VStack(spacing: 0) {
-                LinearGradient(colors: [.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 90)
-                Spacer(minLength: 0)
-                LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 99)
-            }
-            .allowsHitTesting(false)
-
             transport
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
@@ -307,8 +298,17 @@ struct YouTubePlayerView: View {
 
             VStack(spacing: 0) {
                 topBar(width: width, landscape: landscape)
+                    .background(alignment: .top) {
+                        LinearGradient(colors: [.black.opacity(0.66), .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 68)
+                            .allowsHitTesting(false)
+                    }
                 Spacer(minLength: 0)
                 bottomBar(landscape: landscape)
+                    .background(alignment: .bottom) {
+                        LinearGradient(colors: [.clear, .black.opacity(0.70)], startPoint: .top, endPoint: .bottom)
+                            .allowsHitTesting(false)
+                    }
             }
             .padding(.horizontal, gutter)
         }
@@ -337,7 +337,7 @@ struct YouTubePlayerView: View {
             if landscape || width >= 350 {
                 icon("captions.bubble", label: "Субтитры") { sheet = .subtitles }
             }
-            if let quality = playback.variant.quality, landscape || width >= 375 {
+            if canPickQuality, let quality = playback.variant.quality, landscape || width >= 375 {
                 Button { sheet = .quality } label: {
                     Text(quality.split(separator: " ").first.map { String($0) } ?? quality)
                         .font(.caption.weight(.bold)).lineLimit(1).frame(minWidth: 44, minHeight: 44)
@@ -560,6 +560,10 @@ struct YouTubePlayerView: View {
         return [playback.variant] + options.filter { !$0.sameVariant(as: playback.variant) }
     }
     private var canPickSource: Bool { playback.isReady && !item.isOffline && variants.count > 1 }
+    private var qualityVariants: [PlaybackAlternative] {
+        variants.filter { $0.group == playback.variant.group && $0.voiceKey == playback.variant.voiceKey }
+    }
+    private var canPickQuality: Bool { playback.isReady && qualityVariants.count > 1 }
     private var sourceLine: String {
         [playback.variant.sourceName, playback.variant.voice, playback.variant.quality].compactMap { $0 }.joined(separator: " · ")
     }
@@ -579,7 +583,7 @@ struct YouTubePlayerView: View {
         case .sources:
             streamPicker("Источники", candidates: variants)
         case .quality:
-            streamPicker("Озвучка и качество", candidates: variants.filter { $0.group == playback.variant.group })
+            streamPicker("Качество", candidates: qualityVariants)
         case .subtitles:
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
@@ -598,7 +602,9 @@ struct YouTubePlayerView: View {
                     Button("Блокировка управления", systemImage: "lock") { sheet = nil; screenLocked = true; scheduleHide() }
                     if canPickSource {
                         Button("Источник", systemImage: "point.3.connected.trianglepath.dotted") { openPanelAfterSettings(.sources) }
-                        Button("Озвучка и качество", systemImage: "waveform") { openPanelAfterSettings(.quality) }
+                    }
+                    if canPickQuality {
+                        Button("Качество", systemImage: "waveform") { openPanelAfterSettings(.quality) }
                     }
                     if hasNextEpisode {
                         Toggle("Автопереход к следующей серии", isOn: $autoNext)
