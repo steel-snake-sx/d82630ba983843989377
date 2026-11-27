@@ -66,11 +66,11 @@ struct CollapsSource {
 
     static func parseHTML(_ html: String) -> Result? {
         let singleLine = html.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
-        guard let markerRange = singleLine.range(of: "makePlayer(") else { return nil }
-        let tail = singleLine[markerRange.upperBound...]
-        guard let objStart = tail.firstIndex(of: "{"),
-              let objEnd = matchingBrace(in: tail, from: objStart) else { return nil }
-        let jsObject = String(tail[objStart...objEnd])
+        // The page can define makePlayer(opts) and call makePlayer(opts)
+        // before passing the actual playlist as an inline object.
+        guard let call = singleLine.range(of: #"\bmakePlayer\s*\(\s*(?=\{)"#, options: .regularExpression),
+              let objEnd = matchingBrace(in: singleLine[...], from: call.upperBound) else { return nil }
+        let jsObject = String(singleLine[call.upperBound...objEnd])
 
         let title = extractString(key: "title", in: jsObject)
 

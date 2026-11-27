@@ -167,6 +167,8 @@ final class PlaybackDiscoveryTests: XCTestCase {
 
     func testCollapsAcceptsMixedEpisodeNumberFormatsAndNeverTreatsASeriesAsAMovie() throws {
         let html = #"""
+        function makePlayer(opts) { if (opts) { return opts; } }
+        setTimeout(() => makePlayer(opts), 10)
         makePlayer({title:"Verified title",seasons:[{"season":2,"episodes":[
           {"episode":3,"hls":"https://media.example/series-3.m3u8"},
           {"episode":"4","hls":"https://media.example/series-4.m3u8"},
