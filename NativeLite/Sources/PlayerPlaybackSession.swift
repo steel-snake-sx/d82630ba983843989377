@@ -231,6 +231,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         var resumeSeekStarted = false
         var didEnd = false
         var attemptedAutoSkips = Set<MediaSkipInterval.Kind>()
+        var skipMetadata: MediaSkipMetadata?
 
         @MainActor init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int) {
             self.layer = layer
@@ -238,6 +239,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
             self.variant = variant
             self.ffmpeg = ffmpeg
             self.attempt = attempt
+            skipMetadata = variant.skipMetadata
             signpostID = PlayerPlaybackSession.playbackTrace.makeSignpostID()
         }
     }
@@ -565,7 +567,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     private func updateSkipInterval() {
         let interval = (skipMode == .off || !canSeek || isSwitching) ? nil
-            : variant.skipMetadata?.activeInterval(at: times.current, streamURL: variant.url.absoluteString,
+            : active?.skipMetadata?.activeInterval(at: times.current, streamURL: variant.url.absoluteString,
                                                   duration: times.duration)
         if interval != skipInterval { skipInterval = interval }
         if skipMode == .automatic, let interval, let active, wantsPlayback, !isSeeking,
@@ -733,6 +735,10 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let layer = KSPlayerLayer(url: route.url, isAutoPlay: false, options: options, delegate: self)
         DebugDiagnosticsStore.log("Плеер", "engine=\(ffmpeg ? "KSMEPlayer" : "KSAVPlayer") urlHost=\(route.url.host ?? "file") ext=\(route.url.pathExtension)")
         let lane = Lane(layer: layer, route: route, variant: variant, ffmpeg: ffmpeg, attempt: attempt)
+        if lane.skipMetadata == nil {
+            let candidates = item.alternatives + (item.context?.liveAlternatives?.playerOptions ?? [])
+            lane.skipMetadata = MediaSkipMetadata.shared(for: variant.url.absoluteString, among: candidates.compactMap(\.skipMetadata))
+        }
         let transport = route.url.isFileURL ? "file" : Self.isLoopback(route.url) ? "loopback" : "system"
         Self.playbackTrace.emitEvent("Open", id: lane.signpostID,
                                      "engine=\(ffmpeg ? "FFmpeg" : "AVPlayer", privacy: .public) transport=\(transport, privacy: .public) retry=\(attempt)")

@@ -73,16 +73,23 @@ struct ExternalSubtitleTimeline {
         }
     }
 
-    static func load(_ subtitle: ExternalSubtitle, session: URLSession) async throws -> ExternalSubtitleTimeline {
+    static func load(_ subtitle: ExternalSubtitle, session: URLSession, sourceHint: String) async throws -> ExternalSubtitleTimeline {
         let data: Data
         if let url = URL(string: subtitle.url), url.isFileURL {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard values.isRegularFile == true, let size = values.fileSize, size <= 1024 * 1024 else {
                 throw MediaLocationError.invalidCatalog
             }
-            data = try Data(contentsOf: url)
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            data = try file.read(upToCount: 1024 * 1024 + 1) ?? Data()
         } else if let url = httpsURL(subtitle.url) {
-            data = try await boundedHTTPSData(session: session, url: url, limit: 1024 * 1024)
+            let request = NetworkManager.mediaRequest(for: url, sourceHint: sourceHint, timeout: 10)
+            if session === NetworkManager.sourceSession {
+                data = try await RoutedNetworkCore.shared.routedHTTPSData(request: request, sourceHint: sourceHint, limit: 1024 * 1024)
+            } else {
+                data = try await boundedHTTPSData(session: session, request: request, limit: 1024 * 1024)
+            }
         } else {
             throw MediaLocationError.invalidCatalog
         }

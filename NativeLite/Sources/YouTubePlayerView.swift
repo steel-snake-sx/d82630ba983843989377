@@ -902,7 +902,7 @@ struct YouTubePlayerView: View {
     private func showExternalSubtitle(_ subtitle: ExternalSubtitle?) async {
         guard let subtitle else { return }
         do {
-            let timeline = try await ExternalSubtitleTimeline.load(subtitle, session: session)
+            let timeline = try await ExternalSubtitleTimeline.load(subtitle, session: session, sourceHint: playback.variant.sourceName)
             try Task.checkCancellation()
             playback.installExternalTimeline(timeline, for: subtitle)
         } catch {

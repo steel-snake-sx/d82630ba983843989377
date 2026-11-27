@@ -7,6 +7,7 @@ import UIKit
 actor CatalogArtworkLoader {
     static let shared = CatalogArtworkLoader()
     private static let maxResponseBytes = 8 * 1024 * 1024
+    private static let admissions = ArtworkAdmissions(maximum: 4)
 
     private let memory: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -103,6 +104,13 @@ actor CatalogArtworkLoader {
     }
 
     private static func load(url: URL, cached: Data?, pixels: Int) async -> Loaded? {
+        guard await admissions.acquire() else { return nil }
+        let result = Task.isCancelled ? nil : await fetchArtwork(url: url, cached: cached, pixels: pixels)
+        await admissions.release()
+        return result
+    }
+
+    private static func fetchArtwork(url: URL, cached: Data?, pixels: Int) async -> Loaded? {
         if let cached, let image = thumbnail(from: cached, pixels: pixels) { return Loaded(image: image) }
         var request = URLRequest(url: url, timeoutInterval: 7)
         request.httpShouldHandleCookies = false
@@ -139,8 +147,43 @@ actor CatalogArtworkLoader {
               var components = URLComponents(url: original, resolvingAgainstBaseURL: false) else { return original }
         let parts = original.path.split(separator: "/")
         guard parts.count == 4, parts[0] == "t", parts[1] == "p" else { return original }
-        let width = pixels <= 240 ? 185 : pixels <= 580 ? 342 : 780
+        let width = pixels <= 240 ? 185 : pixels <= 580 ? 342 : pixels <= 1_000 ? 780 : 1_280
         components.path = "/t/p/w\(width)/\(parts[3])"
         return components.url ?? original
+    }
+}
+
+private actor ArtworkAdmissions {
+    let maximum: Int
+    private var active = 0
+    private var queue: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(maximum: Int) { self.maximum = maximum }
+
+    func acquire() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if active < maximum {
+            active += 1
+            return true
+        }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled { continuation.resume(returning: false) }
+                else { queue.append((id, continuation)) }
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+    }
+
+    func release() {
+        if queue.isEmpty { active -= 1 }
+        else { queue.removeFirst().continuation.resume(returning: true) }
+    }
+
+    private func cancel(_ id: UUID) {
+        guard let index = queue.firstIndex(where: { $0.id == id }) else { return }
+        queue.remove(at: index).continuation.resume(returning: false)
     }
 }

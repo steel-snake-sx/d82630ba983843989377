@@ -111,6 +111,13 @@ struct MediaSkipMetadata: Codable, Hashable, Sendable {
         return intervals.first { $0.fits(within: duration) && $0.contains(seconds) }
     }
 
+    /// Sources can advertise the very same media URL. That is stronger
+    /// evidence than matching episode labels or duration across different cuts.
+    static func shared(for streamURL: String, among candidates: [Self]) -> Self? {
+        let matches = Set(candidates.filter { $0.streamURL == streamURL })
+        return matches.count == 1 ? matches.first : nil
+    }
+
     private enum CodingKeys: String, CodingKey { case provider, episodeID, streamURL, referenceDuration, intervals }
 
     init(from decoder: Decoder) throws {

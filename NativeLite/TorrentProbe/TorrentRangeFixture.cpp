@@ -159,10 +159,24 @@ int main(int argc, char **argv)
             Client client(lite_torrent_magnet(uri.c_str(), magnet.string().c_str()), lite_torrent_close);
             exercise(client.get(), port, true);
         }
+        for (int iteration = 0; iteration < 12; ++iteration) {
+            auto const aborted = root / ("aborted-" + std::to_string(iteration));
+            check(fs::create_directory(aborted), "make a fresh scratch directory");
+            {
+                Client client(lite_torrent_magnet(uri.c_str(), aborted.string().c_str()), lite_torrent_close);
+                check(client != nullptr, "open a new session after stopping playback");
+                check(lite_torrent_fixture_connect(client.get(), port) == 0, "start discovery before cancellation");
+                lite_torrent_cancel(client.get());
+                lite_torrent_cancel(client.get());
+                check(lite_torrent_file_count(client.get()) == -1, "late metadata does not revive a cancelled session");
+            }
+            fs::remove_all(aborted);
+            check(!fs::exists(aborted), "release native storage after repeated early cancellation");
+        }
         fs::remove_all(direct);
         fs::remove_all(magnet);
         check(!fs::exists(direct) && !fs::exists(magnet), "clients release scratch for cleanup");
-        std::puts("Loopback fixture passed: metainfo and magnet, concurrent verified head/EOF reads before completion, seek, cancel.");
+        std::puts("Loopback fixture passed: metainfo and magnet, concurrent verified head/EOF reads before completion, seek, and 12 cancelled sessions.");
         return 0;
     } catch (std::exception const &error) {
         std::fprintf(stderr, "Torrent range fixture: %s\n", error.what());

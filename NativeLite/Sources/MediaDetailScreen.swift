@@ -658,7 +658,7 @@ struct MediaDetailScreen: View {
             .task(id: key, priority: .utility) {
                 guard let url = key.url,
                       let image = await CatalogArtworkLoader.shared.image(at: url, pixels: 1_280, routePort: key.routePort),
-                      !Task.isCancelled, DetailHeroArtwork.isLandscape(image.size) else { return }
+                      !Task.isCancelled, image.size.width >= 540, DetailHeroArtwork.isLandscape(image.size) else { return }
                 artwork = (url, image)
             }
         }
