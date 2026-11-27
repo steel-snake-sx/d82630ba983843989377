@@ -31,7 +31,9 @@
 | `f0e1b18` | [Общий и UI #120](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45973824395) | 205 прошло, 6 упало, 1 пропущен (unit: 202/2/1, UI: 3/4/0). Дубликат источника влиял на число торрентов; проверка офлайн-субтитров и четыре сценария UI потребовали повторного разбора. |
 | `f0e1b18` | [VideoHub #121](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45973825385) | 1 прошло, 0 упало, 0 пропущено. |
 | `a9934f7` | [Автопереход #122](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45974428902) | 1 прошло, 0 упало, 0 пропущено. [Снимок второй серии с 1,25×](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45974428902/artifacts/15186972625). |
+| `a9934f7` | [Time Profiler #123](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45974428912) | Запись прокрутки реальной карточки прошла; экспортированы `time-profile`, `potential-hangs` и signposts. |
 | `a9934f7` | [VideoHub #124](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45974429014) | 1 прошло, 1 упало, 0 пропущено: прямой 1080p запустился, loopback AVPlayer не показал кадр. |
+| `f471d5f` | [Кандидат #125](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45974844835) | 218 прошло, 5 упало, 1 пропущен. Ошибки счётчика, мока офлайн-субтитров и трёх UI-сценариев; архив IPA не формировался. |
 | `d6353d8` | [Автопереход #126](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45975592060) | 1 прошло, 0 упало, 0 пропущено. |
 | `5ec2b35` | [VideoHub #128](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45976582389) | 2 прошло, 0 упало, 0 пропущено: direct и loopback показали 1080p и продвинули часы после восстановления позиции. |
 | `5ec2b35` | [Кандидат IPA #129](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45976752580) | Промежуточная сборка, заменена #132. |
@@ -47,6 +49,10 @@
 Тест `a9934f7`: Direct 6,47 / 11,70 с; loopback не дошёл до кадра. Запросы к тому же CDN подтвердили `206` на `Range: bytes=0-1`, `200` на `bytes=0-` и неверный начальный диапазон на `bytes=-65536`. Исправления `262f43c` и `133ee57` учитывают эти случаи; для `127.0.0.1` задано точечное исключение ATS. После первого исправления тест `5ec2b35` измерил Direct **3,97 / 9,15 с**, loopback **11,75 / 17,09 с**, 1080p в обоих случаях, 0 отброшенных кадров и 0 остановок в выборке. Сравнение проводилось без внешнего VPN, а loopback направлял запросы прямо к CDN, без активного узла Xray.
 
 До начала этой ветки прокрутка карточки уже профилировалась на симуляторе: [Time Profiler baseline](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45905264950/artifacts/15157919301) и [UX pass 2](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45921205257/artifacts/15164624586): 256 → 122 выборки на главном потоке; [SwiftUI baseline](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45905265125/artifacts/15159560236) и [UX pass 2](https://github.com/steel-snake-sx/ILampa-CI/actions/runs/45921205228/artifacts/15164852468): 38,6 → 12,3 мс в `MediaDetailScreen.body`. Это измерения предшествующей UX-ветки, не заявляемый эффект текущих коммитов.
+
+Микробенчмарк поиска по 1 100 эпизодам, Swift 6.2 `-O` в Linux, пять повторений по 150 числовых запросов: медиана **2 519,76 → 244,98 мс** на серию запросов (16,80 → 1,63 мс на запрос). Обе версии вернули 150 точных совпадений. Новый путь один раз разбирает запрос и не дублирует фильтрацию при построении SwiftUI-экрана; это измерение алгоритма, без отрисовки.
+
+В RyukSign сверены обе записи с bundle ID `com.steelsnake.ilampa.lite`: импортированная и подписанная IPA относятся к старой сборке **114**, `9c5904d`. У подписанного файла есть ресурсы подписи; запись о фактической установке новой IPA не подтверждена.
 
 ## Проверки на физическом iPhone XS Max
 

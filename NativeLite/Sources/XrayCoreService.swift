@@ -771,12 +771,18 @@ final class XrayCoreService: ObservableObject {
         var results: [UUID: Int] = nodes.reduce(into: [:]) { $0[$1.id] = -1 }
         await withTaskGroup(of: (UUID, Int).self) { group in
             for node in nodes.prefix(concurrency) {
-                guard group.addTaskUnlessCancelled(operation: { (node.id, await probe(node)) }) else { break }
+                guard !Task.isCancelled, group.addTaskUnlessCancelled(operation: {
+                    (node.id, Task.isCancelled ? -1 : await probe(node))
+                }) else { break }
             }
             for await (id, ms) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 results[id] = ms
-                if !group.isCancelled, let node = remaining.next() {
-                    _ = group.addTaskUnlessCancelled { (node.id, await probe(node)) }
+                if let node = remaining.next() {
+                    _ = group.addTaskUnlessCancelled { (node.id, Task.isCancelled ? -1 : await probe(node)) }
                 }
             }
         }

@@ -232,12 +232,20 @@ final class UXScreenTests: XCTestCase {
         XCTAssertFalse(play.isHittable)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Llamigos")).firstMatch.exists)
         let clock = app.staticTexts["ux-player-clock"]
+        func displayedSeconds() -> Int? {
+            guard clock.exists, let position = clock.label.split(separator: " ").first else { return nil }
+            return position.split(separator: ":").compactMap { Int($0) }.reduce(0) { $0 * 60 + $1 }
+        }
         let opened = expectation(for: NSPredicate { _, _ in
-            guard clock.exists, let position = clock.label.split(separator: " ").first else { return false }
-            let seconds = position.split(separator: ":").compactMap { Int($0) }.reduce(0) { $0 * 60 + $1 }
+            guard let seconds = displayedSeconds() else { return false }
             return (2...35).contains(seconds)
         }, evaluatedWith: nil)
         wait(for: [opened], timeout: 22)
+        let startedAt = displayedSeconds() ?? 0
+        let advancing = expectation(for: NSPredicate { _, _ in
+            second.exists && (displayedSeconds() ?? 0) >= startedAt + 2
+        }, evaluatedWith: nil)
+        wait(for: [advancing], timeout: 10)
         capture("25-player-auto-next")
     }
 
