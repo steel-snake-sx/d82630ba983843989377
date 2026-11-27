@@ -32,4 +32,17 @@ final class StreamProxyTests: XCTestCase {
         XCTAssertTrue(head.contains("Content-Type: application/vnd.apple.mpegurl\r\n"))
         XCTAssertFalse(head.contains("Content-Length"))
     }
+
+    func testOpenEndedRangeAtZeroCanUseACompleteIdentityResponse() throws {
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                                     headerFields: ["Content-Length": "2260415656"]))
+        let open = String(decoding: StreamProxyServer.forwardedHead(response, mime: "video/mp4", playlist: false,
+                                                                   requestedRange: "bytes=0-"), as: UTF8.self)
+        XCTAssertTrue(open.hasPrefix("HTTP/1.1 206 Partial Content"))
+        XCTAssertTrue(open.contains("Content-Range: bytes 0-2260415655/2260415656"))
+        let later = String(decoding: StreamProxyServer.forwardedHead(response, mime: "video/mp4", playlist: false,
+                                                                    requestedRange: "bytes=16-"), as: UTF8.self)
+        XCTAssertTrue(later.hasPrefix("HTTP/1.1 200 OK"))
+        XCTAssertFalse(later.contains("Content-Range:"))
+    }
 }

@@ -35,6 +35,15 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
                                               container: stream.playbackContainer)
         } else { nil }
         defer { proxy?.stop() }
+        if let proxy {
+            var probe = URLRequest(url: proxy.localMasterURL, timeoutInterval: 12)
+            probe.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+            let (data, response) = try await session.data(for: probe)
+            let headers = try XCTUnwrap(response as? HTTPURLResponse)
+            XCTAssertEqual(headers.statusCode, 206)
+            XCTAssertEqual(data.count, 2)
+            XCTAssertTrue(headers.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes 0-1/") == true)
+        }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let initialWindow = scene.windows.first { $0.isKeyWindow }
         let window = UIWindow(windowScene: scene)
@@ -53,6 +62,7 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
             initialWindow?.makeKeyAndVisible()
         }
         let started = ProcessInfo.processInfo.systemUptime
+        let previousDiagnostics = Set(DebugDiagnosticsStore.shared.entries.map(\.id))
         window.makeKeyAndVisible()
 
         var ready: TimeInterval?
@@ -71,6 +81,12 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
 
         let media = readyLayer?.player?.currentItem
         let log = media?.accessLog()?.events.last
+        if readyLayer == nil || clockAdvanced == nil {
+            let playbackDiagnostics = DebugDiagnosticsStore.shared.entries.filter {
+                $0.category == "Плеер" && !previousDiagnostics.contains($0.id)
+            }
+            for message in playbackDiagnostics.suffix(12) { print("VIDEOHUB-TRACE \(message.message)") }
+        }
         print("VIDEOHUB-COMPARE transport=\(throughLoopback ? "loopback" : "direct") " +
               "playlist=\(playlistResolved - resolveStarted)s rendition=\(streamResolved - playlistResolved)s " +
               "avDisplay=\(ready ?? -1)s resumed=\(clockAdvanced ?? -1)s " +

@@ -282,7 +282,8 @@ final class StreamProxyServer: @unchecked Sendable {
                     return
                 }
                 sentHead = true
-                try await Self.send(Self.forwardedHead(response, mime: mime, playlist: isPlaylist), on: conn)
+                try await Self.send(Self.forwardedHead(response, mime: mime, playlist: isPlaylist,
+                                                       requestedRange: rangeHeader), on: conn)
                 guard method == "GET" else { return }
                 var chunk = prefix
                 chunk.reserveCapacity(64 * 1024)
@@ -362,21 +363,34 @@ final class StreamProxyServer: @unchecked Sendable {
         }.joined(separator: "\n")
     }
 
-    static func forwardedHead(_ response: HTTPURLResponse, mime: String, playlist: Bool) -> Data {
+    static func forwardedHead(_ response: HTTPURLResponse, mime: String, playlist: Bool,
+                              requestedRange: String? = nil) -> Data {
+        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
+        let identity = encoding == nil || encoding == "identity"
+        let contentLength = response.expectedContentLength
+        // Some media origins respond to bytes=0- with the complete entity
+        // and status 200, although they serve later byte ranges normally.
+        // The complete identity response is also exactly this requested range.
+        let completeRange = !playlist && response.statusCode == 200 && identity && contentLength > 0
+            && requestedRange?.lowercased() == "bytes=0-"
         let status: String
-        switch response.statusCode {
+        switch completeRange ? 206 : response.statusCode {
         case 200: status = "200 OK"
         case 206: status = "206 Partial Content"
         case 416: status = "416 Range Not Satisfiable"
         default: status = "\(response.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode))"
         }
         var headers = ["Content-Type: \(playlist ? "application/vnd.apple.mpegurl" : mime)"]
-        for field in ["Content-Range", "Accept-Ranges"] {
-            if let value = response.value(forHTTPHeaderField: field) { headers.append("\(field): \(value)") }
+        if completeRange {
+            headers.append("Content-Range: bytes 0-\(contentLength - 1)/\(contentLength)")
+            headers.append("Accept-Ranges: bytes")
+        } else {
+            for field in ["Content-Range", "Accept-Ranges"] {
+                if let value = response.value(forHTTPHeaderField: field) { headers.append("\(field): \(value)") }
+            }
         }
-        let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-        if !playlist, encoding == nil || encoding == "identity", response.expectedContentLength >= 0 {
-            headers.append("Content-Length: \(response.expectedContentLength)")
+        if !playlist, identity, contentLength >= 0 {
+            headers.append("Content-Length: \(contentLength)")
         }
         return responseHead(status, headers: headers)
     }
