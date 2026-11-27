@@ -1478,6 +1478,7 @@ private struct DebugDiagnosticsView: View {
     @ObservedObject private var store = DebugDiagnosticsStore.shared
     @ObservedObject private var network = NetworkManager.shared
     @State private var selectedCategory = "Все"
+    @State private var showsEntries = false
     @State private var copiedNotice = false
 
     private var categories: [String] {
@@ -1508,9 +1509,9 @@ private struct DebugDiagnosticsView: View {
                 }
             }
 
-            UXSettingsSection("CDN VideoHub Partner API (опционально)") {
+            UXSettingsSection("Партнёрский доступ CDN VideoHub") {
                 if !videoHubBearer.isEmpty {
-                    SavedSecretPreview(label: "Partner Bearer", value: videoHubBearer).uxSettingInsets()
+                    SavedSecretPreview(label: "Партнёрский токен", value: videoHubBearer).uxSettingInsets()
                     UXRule()
                     Button("Отключить партнёрский токен", role: .destructive) {
                         onSaveVideoHubBearer("")
@@ -1528,41 +1529,47 @@ private struct DebugDiagnosticsView: View {
                 }
             }
 
-            UXSettingsSection("Журнал диагностики (\(filteredEntries.count))") {
-                if categories.count > 2 {
-                    Picker("Фильтр категории", selection: $selectedCategory) {
-                        ForEach(categories, id: \.self) { Text($0).tag($0) }
-                    }.uxSettingInsets()
-                    UXRule()
-                }
-                if filteredEntries.isEmpty {
+            UXSettingsSection("Журнал диагностики") {
+                if store.entries.isEmpty {
                     Text("Событий пока нет.").foregroundStyle(UXColor.muted).uxSettingInsets()
                 } else {
-                    LazyVStack(alignment: .leading) {
-                        ForEach(filteredEntries) { entry in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("[\(entry.category)] \(entry.timestamp.formatted(date: .omitted, time: .standard))")
-                                    .font(.caption2.bold())
-                                    .foregroundStyle(UXColor.muted)
-                                Text(entry.message)
-                                    .font(.caption.monospaced())
-                                    .textSelection(.enabled)
-                            }.padding(.horizontal, 13).padding(.vertical, 5)
+                    DisclosureGroup("Событий: \(store.entries.count)", isExpanded: $showsEntries) {
+                        if categories.count > 2 {
+                            Picker("Категория", selection: $selectedCategory) {
+                                ForEach(categories, id: \.self) { Text($0).tag($0) }
+                            }
+                            .padding(.vertical, 5)
+                        }
+                        if filteredEntries.isEmpty {
+                            Text("В этой категории нет событий.").foregroundStyle(UXColor.muted)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                ForEach(filteredEntries) { entry in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(entry.category) · \(entry.timestamp.formatted(date: .omitted, time: .standard))")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(UXColor.muted)
+                                        Text(entry.message).font(.caption.monospaced()).textSelection(.enabled)
+                                    }
+                                }
+                            }
                         }
                     }
+                    .uxSettingInsets()
+                    UXRule()
+                    Button(copiedNotice ? "Журнал скопирован" : "Копировать журнал", systemImage: "document.on.document") {
+                        UIPasteboard.general.string = store.formattedExport()
+                        copiedNotice = true
+                    }.uxSettingInsets()
+                    UXRule()
+                    Button("Очистить журнал", role: .destructive) {
+                        store.clear()
+                        selectedCategory = "Все"
+                        copiedNotice = false
+                        showsEntries = false
+                    }.uxSettingInsets()
                 }
             }
-            if !store.entries.isEmpty {
-                Button(copiedNotice ? "Журнал скопирован" : "Копировать журнал") {
-                    UIPasteboard.general.string = store.formattedExport()
-                    copiedNotice = true
-                }.uxSettingInsets()
-                Button("Очистить журнал", role: .destructive) {
-                    store.clear()
-                    selectedCategory = "Все"
-                    copiedNotice = false
-                }.uxSettingInsets()
-                }
         }
         .uxSubnavigation("Диагностика", back: "Настройки")
     }

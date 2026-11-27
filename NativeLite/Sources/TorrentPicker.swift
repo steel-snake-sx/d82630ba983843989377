@@ -18,45 +18,45 @@ struct TorrentPicker: View {
     let start: (URL, @escaping () -> Void) -> Void
 
     var body: some View {
-        NavigationStack {
-            List {
-                if let problem {
-                    Text(problem).foregroundStyle(.secondary)
-                    Button("Повторить") {
-                        problem = nil
-                        selecting = nil
-                        files = []
-                        attempt += 1
-                    }
-                } else if selecting != nil {
-                    ProgressView("Подготавливаю видео…")
-                } else if files.isEmpty {
-                    ProgressView(url.isFileURL ? "Читаю файл раздачи…" : "Получаю список файлов раздачи…")
-                }
-                ForEach(files) { file in
-                    Button {
-                        selecting = file.id
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(file.name)
-                            Text(file.bytes.formatted(.byteCount(style: .file)))
-                                .font(.caption).foregroundStyle(.secondary)
+        DetailSheet(title: "Файлы раздачи") {
+            if let problem {
+                UXLibraryEmpty("Не удалось открыть раздачу", subtitle: problem, symbol: "exclamationmark.triangle")
+            } else if selecting != nil {
+                ProgressView("Подготавливаем видео…")
+            } else if files.isEmpty {
+                let loading = url.isFileURL ? "Читаем файл раздачи…" : "Получаем список файлов раздачи…"
+                ProgressView(loading)
+            }
+            if !files.isEmpty {
+                UXGroup {
+                    LazyVStack(spacing: 0) {
+                        ForEach(files) { file in
+                            if file.id != files.first?.id { UXRule() }
+                            Button {
+                                selecting = file.id
+                            } label: {
+                                UXRowLabel(title: file.name, subtitle: file.bytes.formatted(.byteCount(style: .file)),
+                                           icon: "film", chevron: true)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(selecting != nil || problem != nil)
                         }
                     }
-                    .disabled(selecting != nil || problem != nil)
                 }
             }
-            .navigationTitle("Файлы раздачи")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") {
-                        engine?.close()
-                        dismiss()
-                    }
+        } footer: {
+            if problem != nil {
+                DetailPrimaryButton(title: "Повторить", symbol: "arrow.clockwise") {
+                    problem = nil
+                    selecting = nil
+                    files = []
+                    attempt += 1
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
             }
         }
+        .sensoryFeedback(.selection, trigger: selecting)
         .task(id: attempt) {
             do {
                 let loader = try await TorrentResourceLoader.open(url, session: session)

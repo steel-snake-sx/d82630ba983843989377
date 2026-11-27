@@ -272,7 +272,6 @@ struct PlayerEpisodesPanel: View {
     let choices: [PlayerEpisodeChoice]
     var select: (PlayerEpisodeChoice) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var season: String?
     @State private var page: Int
@@ -288,47 +287,39 @@ struct PlayerEpisodesPanel: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if seasons.count > 1 || (queryIsEmpty && pages > 1) { filters }
-                    if visibleChoices.isEmpty {
-                        ContentUnavailableView.search(text: query)
-                    } else {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 9)], spacing: 9) {
-                            ForEach(visibleChoices) { choice in
-                                Button { select(choice) } label: {
-                                    HStack(spacing: 5) {
-                                        Text(choice.label).lineLimit(3)
-                                        if choice.isCurrent {
-                                            Image(systemName: "checkmark").accessibilityHidden(true)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 3)
-                                    .background(choice.isCurrent ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06),
-                                                in: RoundedRectangle(cornerRadius: 10))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(choice.isCurrent ? .isSelected : [])
-                            }
-                        }
+        DetailSheet(title: "Эпизоды") {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                TextField("Номер или название серии", text: $query)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !query.isEmpty {
+                    Button("Очистить поиск", systemImage: "xmark.circle.fill") { query = "" }
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(UXColor.surface, in: .rect(cornerRadius: 10))
+            if seasons.count > 1 || (queryIsEmpty && pages > 1) { filters }
+            if visibleChoices.isEmpty {
+                UXLibraryEmpty("Серия не найдена", subtitle: "Попробуйте другой номер или название.", symbol: "magnifyingglass")
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 9)], spacing: 9) {
+                    ForEach(visibleChoices) { choice in
+                        DetailEpisodeTile(text: choice.label, label: choice.label, selected: choice.isCurrent,
+                                          watched: false, offline: false) { select(choice) }
                     }
                 }
-                .padding()
             }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Номер или название")
-            .navigationTitle("Серии")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Готово") { dismiss() } } }
-            .onChange(of: season) {
-                query = ""
-                page = (inSeason.firstIndex(where: \.isCurrent) ?? 0) / PlayerUXRules.episodePageSize
-            }
+        } footer: {
+            EmptyView()
         }
-        .presentationDetents([.large])
-        .presentationCornerRadius(24)
+        .onChange(of: season) {
+            query = ""
+            page = (inSeason.firstIndex(where: \.isCurrent) ?? 0) / PlayerUXRules.episodePageSize
+        }
+        .sensoryFeedback(.selection, trigger: season)
     }
 
     private var filters: some View {

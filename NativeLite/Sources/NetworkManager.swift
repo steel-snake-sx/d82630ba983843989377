@@ -1039,6 +1039,7 @@ final class NetworkManager: ObservableObject {
 struct NetworkSettingsView: View {
     @ObservedObject private var network = NetworkManager.shared
     @ObservedObject private var xray = XrayCoreService.shared
+    @State private var showsDiagnostics = false
     let session: URLSession
 
     var body: some View {
@@ -1101,28 +1102,26 @@ struct NetworkSettingsView: View {
             .disabled(network.isProbing)
             .uxSettingInsets()
 
-            ForEach(network.diagnostics) { row in
+            if !network.diagnostics.isEmpty {
                 UXRule()
-                HStack(alignment: .top, spacing: 10) {
-                    Circle()
-                        .fill(row.status == .ok ? Color.green : Color.orange)
-                        .frame(width: 9, height: 9)
-                        .padding(.top, 5)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(row.sourceName).font(.subheadline.weight(.medium))
-                            Spacer()
-                            Text("\(row.latencyMs) мс")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                let available = network.diagnostics.filter { $0.status == .ok }.count
+                DisclosureGroup("Доступно: \(available) из \(network.diagnostics.count)", isExpanded: $showsDiagnostics) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(network.diagnostics) { row in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.sourceName).font(.subheadline.weight(.medium))
+                                Text("\(row.status.shortLabel) · \(row.latencyMs) мс")
+                                    .font(.caption).monospacedDigit()
+                                    .foregroundStyle(row.status == .ok ? UXColor.muted : .orange)
+                                Text(row.host).font(.caption).foregroundStyle(UXColor.muted)
+                                if !row.note.isEmpty {
+                                    Text(row.note).font(.caption2).foregroundStyle(UXColor.muted)
+                                }
+                            }
+                            .accessibilityElement(children: .combine)
                         }
-                        Text("\(row.host) · \(row.status.shortLabel)")
-                            .font(.caption)
-                            .foregroundStyle(row.status == .ok ? Color.secondary : Color.orange)
-                        Text(row.note)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
                     }
+                    .padding(.top, 8)
                 }
                 .uxSettingInsets()
             }

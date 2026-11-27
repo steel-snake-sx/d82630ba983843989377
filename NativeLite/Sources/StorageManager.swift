@@ -220,8 +220,6 @@ struct StorageSettingsView: View {
 
     var body: some View {
         UXLibraryPage {
-            UXHeading("Хранилище")
-                .padding(.bottom, 15)
             storageCard
                 .padding(.bottom, 22)
             usageSection
