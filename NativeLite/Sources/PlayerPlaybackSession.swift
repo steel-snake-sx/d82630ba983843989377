@@ -226,6 +226,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         let openedAt = ProcessInfo.processInfo.systemUptime
         var lastMetricsAt = 0.0
         var sawDisplay = false
+        var bufferingSince: TimeInterval?
         var ready = false
         var resume: PlayerResumeRecovery?
         var resumeSeekStarted = false
@@ -251,6 +252,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var openTask: Task<Void, Never>?
     private var readyTask: Task<Void, Never>?
     private var resumeTimeout: Task<Void, Never>?
+    private var startupTimeout: Task<Void, Never>?
     private var candidateReadyTask: Task<Void, Never>?
     private var switchTimeout: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
@@ -346,6 +348,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         openTask?.cancel()
         readyTask?.cancel()
         resumeTimeout?.cancel()
+        startupTimeout?.cancel()
         candidateReadyTask?.cancel()
         switchTimeout?.cancel()
         subtitleTask?.cancel()
@@ -682,6 +685,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         detachPiP()
         readyTask?.cancel()
         resumeTimeout?.cancel()
+        startupTimeout?.cancel()
         retire(active, keepRoute: true)
         isReady = false
         canSeek = false
@@ -703,6 +707,19 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
                 try? await Task.sleep(for: .seconds(20))
                 guard let self, let lane, !Task.isCancelled else { return }
                 recoverResume(in: lane, afterSeekFailure: false)
+            }
+        } else {
+            startupTimeout = Task { @MainActor [weak self, weak lane] in
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                guard let self, let lane, active === lane, !isReady, failure == nil else { return }
+                DebugDiagnosticsStore.log("Плеер", "open=timeout engine=\(lane.ffmpeg ? "FFmpeg" : "AVPlayer")")
+                if lane.attempt == 0 {
+                    install(route: lane.route, variant: lane.variant, ffmpeg: !lane.ffmpeg, attempt: 1)
+                } else {
+                    isBuffering = false
+                    failure = .playback
+                    lane.layer.pause()
+                }
             }
         }
         lane.layer.prepareToPlay()
@@ -873,6 +890,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     private func completePreparation(in lane: Lane, resumeTarget: Double?) {
         resumeTimeout?.cancel()
+        startupTimeout?.cancel()
         lane.resume = nil
         awaitingResumeTick = resumeTarget
         let selection = preferredSubtitles
@@ -1077,13 +1095,25 @@ extension PlayerPlaybackSession: KSPlayerLayerDelegate {
                 DebugDiagnosticsStore.log("Плеер", "metadata_ms=\(milliseconds) engine=\(active.ffmpeg ? "FFmpeg" : "AVPlayer")")
                 waitForSeekRange(in: active, staging: false)
             case .buffering, .bufferFinished:
-                guard isReady, !active.didEnd else { return }
-                isPlaying = true
-                isBuffering = state == .buffering
+                guard isReady, !active.didEnd, layer.state == state else { return }
+                if !isPlaying { isPlaying = true }
+                let buffering = state == .buffering
+                if isBuffering != buffering { isBuffering = buffering }
+                let uptime = ProcessInfo.processInfo.systemUptime
+                if buffering {
+                    if active.bufferingSince == nil { active.bufferingSince = uptime }
+                } else if let started = active.bufferingSince {
+                    active.bufferingSince = nil
+                    if active.sawDisplay, uptime - started >= 0.75 {
+                        DebugDiagnosticsStore.log("Плеер", "rebuffer_ms=\(Int((uptime - started) * 1_000))")
+                    }
+                }
                 if switchOrigin == nil { wantsPlayback = true }
             case .paused:
-                isPlaying = false
-                isBuffering = false
+                guard layer.state == .paused else { return }
+                if isPlaying { isPlaying = false }
+                if isBuffering { isBuffering = false }
+                active.bufferingSince = nil
                 if isReady, switchOrigin == nil, !isSeeking { wantsPlayback = false }
             case .playedToTheEnd:
                 if seekID == currentSeek { finishPlayback(in: active) }

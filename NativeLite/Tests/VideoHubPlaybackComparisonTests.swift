@@ -22,9 +22,12 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let source = CDNVideoHubPlayerSource(session: session)
+        let resolveStarted = ProcessInfo.processInfo.systemUptime
         let result = try await source.playlist(imdbID: "tt22084616")
+        let playlistResolved = ProcessInfo.processInfo.systemUptime
         let voice = try XCTUnwrap(result?.items.first { $0.voiceStudio == "RedHeadSound" })
         let streams = await source.resolveStreams(for: [voice])
+        let streamResolved = ProcessInfo.processInfo.systemUptime
         let stream = try XCTUnwrap(streams.first { $0.quality == "1080p" })
         let url = try XCTUnwrap(URL(string: stream.url))
         let proxy: StreamProxyServer? = if throughLoopback {
@@ -68,7 +71,9 @@ final class VideoHubPlaybackComparisonTests: XCTestCase {
 
         let media = readyLayer?.player?.currentItem
         let log = media?.accessLog()?.events.last
-        print("VIDEOHUB-COMPARE transport=\(throughLoopback ? "loopback" : "direct") avDisplay=\(ready ?? -1)s resumed=\(clockAdvanced ?? -1)s " +
+        print("VIDEOHUB-COMPARE transport=\(throughLoopback ? "loopback" : "direct") " +
+              "playlist=\(playlistResolved - resolveStarted)s rendition=\(streamResolved - playlistResolved)s " +
+              "avDisplay=\(ready ?? -1)s resumed=\(clockAdvanced ?? -1)s " +
               "position=\(position)s pixels=\(media?.presentationSize.width ?? 0)×\(media?.presentationSize.height ?? 0) " +
               "bytes=\(log?.numberOfBytesTransferred ?? -1) observed=\(log?.observedBitrate ?? -1) " +
               "dropped=\(log?.numberOfDroppedVideoFrames ?? -1) stalls=\(log?.numberOfStalls ?? -1)")

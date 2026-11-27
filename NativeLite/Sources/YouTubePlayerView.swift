@@ -56,6 +56,7 @@ struct YouTubePlayerView: View {
     @State private var screenLocked = false
     @State private var sheet: Panel?
     @State private var queuedPanel: Panel?
+    @State private var showsPlayerSheet = false
     @State private var showFineSpeed = false
     @State private var scrubTime: Double?
     @State private var hideTask: Task<Void, Never>?
@@ -114,6 +115,7 @@ struct YouTubePlayerView: View {
                 showsHiddenQuality = false
             }
             .sheet(item: $sheet, onDismiss: {
+                showsPlayerSheet = false
                 if let queuedPanel {
                     sheet = queuedPanel
                 } else if episodeFallback != nil && sheet == nil {
@@ -124,6 +126,7 @@ struct YouTubePlayerView: View {
                 queuedPanel = nil
             }) { panel in
                 panelView(panel).presentationCompactAdaptation(.none)
+                    .onAppear { showsPlayerSheet = true }
             }
             .alert("Не удалось открыть выбранный поток", isPresented: switchFailed) {
                 Button("Вернуться к прежнему", role: .cancel) { playback.continueCurrent() }
@@ -880,8 +883,8 @@ struct YouTubePlayerView: View {
         request.onUnavailable = { entries, select in
             switchingEpisode = false
             episodeFallback = EpisodeFallback(entries: entries, select: select)
-            if sheet == nil { sheet = .episodeSources }
-            else { openPanelAfterSettings(.episodeSources) }
+            if showsPlayerSheet { openPanelAfterSettings(.episodeSources) }
+            else { sheet = .episodeSources }
         }
         switchingEpisode = true
         sheet = nil

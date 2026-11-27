@@ -1178,21 +1178,24 @@ struct MediaDetailScreen: View {
         let variants = unique(episodeVariants + resolved)
         let available = variants.filter(\.isDirect)
         let exact = pending.transition.preference?.uniqueMatch(in: available, identifiedBy: { $0.preference })
-        let equivalent = available.filter(pending.transition.permits)
+        let equivalent = pending.transition.voice == nil ? [] : available.filter(pending.transition.permits)
         let preferred = exact ?? (equivalent.count == 1 ? equivalent.first : nil)
         if exactOnly {
             if let preferred { playSelected(preferred, for: episode, among: variants, transition: pending.transition) }
             return
         }
         continuation = nil
-        let visible = DisplayQualityFilter.apply(available, settings: qualitySettings, source: { $0.source.label },
-                                                  voice: \.voice, quality: \.quality, url: { $0.link.url })
-        let fallback = bestVariant(in: visible, matching: pending.transition.matchesVoiceAndSource)
+        let visible = DisplayQualityFilter.filterBySettings(available, settings: qualitySettings, source: { $0.source.label },
+                                                            voice: \.voice, quality: \.quality, sourceIdentity: { $0.group.key })
+        let fallback = pending.transition.voice.flatMap { _ in
+            bestVariant(in: visible, matching: pending.transition.matchesVoiceAndSource)
+        }
         if let match = preferred ?? fallback {
             playSelected(match, for: episode, among: variants, transition: pending.transition)
-        } else if let episodeRequest = pending.transition.request, !visible.isEmpty {
-            episodeRequest.onUnavailable?(visible) { choice in
-                guard visible.contains(choice) else { return }
+        } else if let episodeRequest = pending.transition.request, !available.isEmpty {
+            let offered = visible.isEmpty ? available : visible
+            episodeRequest.onUnavailable?(offered) { choice in
+                guard offered.contains(choice) else { return }
                 playSelected(choice, for: episode, among: variants, transition: pending.transition)
             }
         } else {

@@ -314,7 +314,8 @@ private struct PlayerFineSpeedSlider: View {
 }
 
 struct PlayerEpisodesPanel: View {
-    let choices: [PlayerEpisodeChoice]
+    private let seasons: [String?]
+    private let bySeason: [String?: [PlayerEpisodeChoice]]
     var select: (PlayerEpisodeChoice) -> Void
 
     @State private var query = ""
@@ -322,11 +323,14 @@ struct PlayerEpisodesPanel: View {
     @State private var page: Int
 
     init(choices: [PlayerEpisodeChoice], select: @escaping (PlayerEpisodeChoice) -> Void) {
-        self.choices = choices
         self.select = select
+        var seen = Set<String?>()
+        seasons = choices.map(\.season).filter { seen.insert($0).inserted }
+        let grouped = Dictionary(grouping: choices, by: \.season)
+        bySeason = grouped
         let current = choices.first(where: \.isCurrent)
         let initialSeason = current.map(\.season) ?? choices.first?.season
-        let index = choices.filter { $0.season == initialSeason }.firstIndex(where: \.isCurrent) ?? 0
+        let index = grouped[initialSeason]?.firstIndex(where: \.isCurrent) ?? 0
         _season = State(initialValue: initialSeason)
         _page = State(initialValue: index / PlayerUXRules.episodePageSize)
     }
@@ -388,12 +392,7 @@ struct PlayerEpisodesPanel: View {
         .pickerStyle(.menu)
     }
 
-    private var seasons: [String?] {
-        var seen = Set<String?>()
-        return choices.map(\.season).filter { seen.insert($0).inserted }
-    }
-
-    private var inSeason: [PlayerEpisodeChoice] { choices.filter { $0.season == season } }
+    private var inSeason: [PlayerEpisodeChoice] { bySeason[season, default: []] }
     private var queryIsEmpty: Bool { query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var pages: Int { PlayerUXRules.episodePages(inSeason.count) }
     private var visibleChoices: [PlayerEpisodeChoice] {
@@ -408,6 +407,7 @@ struct PlayerEpisodesPanel: View {
         let size = PlayerUXRules.episodePageSize
         let first = index * size
         let last = min(inSeason.count - 1, first + size - 1)
+        guard inSeason.indices.contains(first), inSeason.indices.contains(last) else { return "—" }
         return "\(inSeason[first].number ?? String(first + 1))–\(inSeason[last].number ?? String(last + 1))"
     }
 
