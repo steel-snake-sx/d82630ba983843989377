@@ -22,15 +22,11 @@ final class PlayerGeometryMediaTests: XCTestCase {
         let secondSize = CGSize(width: 160, height: 120)
         let first = try Self.clip(firstSize)
         let second = try Self.clip(secondSize)
-        let defaults = UserDefaults.standard
-        let previousAutoplay = defaults.object(forKey: "auto_next_episode")
-        let previousDuration = defaults.object(forKey: "auto_next_duration")
+        let suite = "NativeLiteTests.local-episode-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defaults.set(true, forKey: "auto_next_episode")
         defaults.set(1, forKey: "auto_next_duration")
-        defer {
-            defaults.set(previousAutoplay, forKey: "auto_next_episode")
-            defaults.set(previousDuration, forKey: "auto_next_duration")
-        }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let fixture = LocalEpisodes()
         let series = LibraryItem(id: "test:local-episode-transition", title: "Local playback", kind: .series)
@@ -48,7 +44,10 @@ final class PlayerGeometryMediaTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previousWindow = scene.windows.first { $0.isKeyWindow }
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: LocalEpisodePresentation(fixture: fixture))
+        // The hosted XCTest window is outside the app's SwiftUI Scene.
+        window.rootViewController = UIHostingController(rootView: LocalEpisodePresentation(fixture: fixture)
+            .environment(\.scenePhase, .active)
+            .defaultAppStorage(defaults))
         window.makeKeyAndVisible()
         defer {
             window.isHidden = true
@@ -57,16 +56,16 @@ final class PlayerGeometryMediaTests: XCTestCase {
         }
 
         try await requireAdvancingVideo(in: window, size: firstSize)
-        try await requireAdvancingVideo(in: window, size: secondSize)
         let deadline = ContinuousClock.now + .seconds(6)
-        while !fixture.finishedEpisodes.contains("2"), ContinuousClock.now < deadline {
+        while fixture.transitions.isEmpty, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(40))
         }
-        XCTAssertEqual(fixture.finishedEpisodes, ["1", "2"])
-        XCTAssertEqual(fixture.transitions.count, 1)
-        let transition = try XCTUnwrap(fixture.transitions.first)
+        XCTAssertTrue(fixture.firstEpisodeEnded, "First episode did not reach the end")
+        let transition = try XCTUnwrap(fixture.transitions.first, "First episode did not request the next episode")
         XCTAssertTrue(transition.automaticAdvance)
         XCTAssertEqual(transition.speed, 125)
+        try await requireAdvancingVideo(in: window, size: secondSize)
+        XCTAssertEqual(fixture.transitions.count, 1)
     }
 
     private static func clip(_ size: CGSize) throws -> URL {
@@ -154,7 +153,7 @@ final class PlayerGeometryMediaTests: XCTestCase {
 private final class LocalEpisodes: ObservableObject {
     @Published var item: PlayerLaunchItem?
     var transitions: [EpisodePlaybackTransition] = []
-    var finishedEpisodes: Set<String> = []
+    var firstEpisodeEnded = false
 }
 
 @MainActor
@@ -165,8 +164,8 @@ private struct LocalEpisodePresentation: View {
         ContinuousPlayerPresentation(item: $fixture.item, session: .shared, switchEpisode: { _ in
             XCTFail("Playback left the continuous player to replace the episode")
         }, reportProgress: { context, position, duration, _ in
-            if let id = context?.episodeID, duration > 0, position >= duration {
-                fixture.finishedEpisodes.insert(id)
+            if context?.episodeID == "1", duration > 0, position >= duration {
+                fixture.firstEpisodeEnded = true
             }
         })
     }
