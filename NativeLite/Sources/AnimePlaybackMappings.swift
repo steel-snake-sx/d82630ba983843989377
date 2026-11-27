@@ -19,6 +19,16 @@ actor AnimePlaybackMappings {
     }
 
     struct Index: Sendable {
+        private struct OptionalIDs: Decodable {
+            let value: IDs?
+
+            init(from decoder: Decoder) {
+                // Fribb also publishes rows that have only a MAL or AniList
+                // ID. Those rows cannot join the AniDB episode mapping.
+                value = try? IDs(from: decoder)
+            }
+        }
+
         let byMAL: [Int: [IDs]]
         let byTMDBSeries: [Int: [IDs]]
         let byTVDB: [Int: [IDs]]
@@ -26,7 +36,7 @@ actor AnimePlaybackMappings {
         fileprivate let lineups: [Int: Lineup]
 
         init(ids: Data, episodes: Data) throws {
-            let rows = try JSONDecoder().decode([IDs].self, from: ids)
+            let rows = try JSONDecoder().decode([OptionalIDs].self, from: ids).compactMap(\.value)
             guard !rows.isEmpty else { throw MediaLocationError.invalidCatalog }
             var mal: [Int: [IDs]] = [:], tmdb: [Int: [IDs]] = [:], tvdb: [Int: [IDs]] = [:], movies: [Int: [IDs]] = [:]
             for row in rows where row.anidb_id > 0 {

@@ -15,6 +15,35 @@ final class LiveIntegrationTests: XCTestCase {
         return URLSession(configuration: cfg)
     }
 
+    func testLiveDiscoveryFindsTheSameEpisodeThroughStandaloneAnimeAndFranchiseIDs() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let imdbID = "tt13196080"
+        let releaseID = 9331
+        guard let reference = await CollapsSource(session: session).fetch(imdbID: imdbID),
+              let exact = reference.episodes.first(where: { $0.season == 2 && $0.episode == 2 }),
+              let episodes = try? await AniLibriaSource(session: session).episodes(for: releaseID),
+              let dubbed = episodes.first(where: { $0.ordinal == 2 }), !dubbed.links.isEmpty else {
+            throw XCTSkip("The independently requested S2E2 or release episode 2 was unavailable on this route")
+        }
+        var options = OnlineResolver.Configuration()
+        options.cdnVideoHubEnabled = false
+        options.hdRezkaEnabled = false
+        options.filmixEnabled = false
+        options.anixartKodikEnabled = false
+        options.jacRedEnabled = false
+        let item = LibraryItem(id: "mal:anime:50608", title: "Tokyo Revengers: Christmas Showdown",
+                               kind: .series, anime: true, year: 2023, episodeCount: 13)
+        let resolver = OnlineResolver(session: session, config: options)
+        let started = ContinuousClock.now
+        let result = await resolver.resolveStreams(for: item, imdbID: nil, season: 1, episode: 2)
+        XCTAssertEqual(Set(result.variants.map(\.sourceName)), ["AniLibria", "Collaps"])
+        XCTAssertTrue(result.variants.contains { $0.sourceName == "Collaps" && $0.link.url == exact.hlsURL })
+        let verifiedURLs = Set(dubbed.links.map(\.url))
+        XCTAssertTrue(result.variants.contains { $0.sourceName == "AniLibria" && verifiedURLs.contains($0.link.url) })
+        print("DISCOVERY-LIVE: confirmed=\(result.variants.count) elapsed=\(started.duration(to: .now))")
+    }
+
     func testLiveCDNVideoHubGreenMile() async throws {
         let session = makeLiveSession()
         defer { session.invalidateAndCancel() }

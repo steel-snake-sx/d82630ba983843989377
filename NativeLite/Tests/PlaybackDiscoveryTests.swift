@@ -6,6 +6,7 @@ final class PlaybackDiscoveryTests: XCTestCase {
         let index = try AnimePlaybackMappings.Index(ids: Data("""
         [
           {"anidb_id":1,"mal_id":100,"tvdb_id":10,"themoviedb_id":{"tv":20}},
+          {"mal_id":999,"anilist_id":8000},
           {"anidb_id":2,"mal_id":200,"tvdb_id":10,"themoviedb_id":{"tv":20}},
           {"anidb_id":3,"mal_id":300,"tvdb_id":10,"themoviedb_id":{"tv":20}}
         ]
@@ -23,6 +24,7 @@ final class PlaybackDiscoveryTests: XCTestCase {
         </anime-list>
         """.utf8))
         let second = try XCTUnwrap(index.byMAL[200]?.first)
+        XCTAssertNil(index.byMAL[999])
         XCTAssertEqual(index.global(.init(season: 1, number: 2), for: second, order: .tmdb), .init(season: 1, number: 14))
         XCTAssertEqual(index.global(.init(season: 1, number: 2), for: second, order: .tvdb), .init(season: 2, number: 2))
         XCTAssertEqual(index.local(.init(season: 1, number: 14), for: second, order: .tmdb, count: 12),
