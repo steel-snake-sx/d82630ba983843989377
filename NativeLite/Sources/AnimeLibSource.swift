@@ -166,7 +166,7 @@ struct AnimeLibSource {
     func resolveStreams(
         for players: [PlayerEntry],
         onLinks: @Sendable ([MediaLink]) -> Void,
-        onRegionDenial: @Sendable () -> Void = {}
+        onRegionDenial: @escaping @Sendable () -> Void = {}
     ) async -> [MediaLink] {
         var collected: [MediaLink] = []
 

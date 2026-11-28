@@ -65,6 +65,8 @@ struct CDNVideoHubPlayerSource {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
             request.httpShouldHandleCookies = false
             request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.setValue("https://plapi.cdnvideohub.com", forHTTPHeaderField: "Origin")
+            request.setValue("https://plapi.cdnvideohub.com/", forHTTPHeaderField: "Referer")
             request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
             do {
                 SourceDiscoveryLog.current?.attempt(candidate.aggr, candidate.id)
@@ -109,6 +111,8 @@ struct CDNVideoHubPlayerSource {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         request.httpShouldHandleCookies = false
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("https://plapi.cdnvideohub.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://plapi.cdnvideohub.com/", forHTTPHeaderField: "Referer")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         let decoded: VideoResponse
         do {

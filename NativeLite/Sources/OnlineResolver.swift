@@ -1075,10 +1075,20 @@ struct OnlineResolver {
                         }
                         return true
                     }
-                    // Alternative search routes are merged by HDRezkaSource.
-                    // Multiple remaining pages need stronger identity evidence.
-                    if Set(matches.map(\.url)).count > 1 { trace?.reject(.ambiguous); continue }
-                    guard let match = matches.first, seen.count < 3, seen.insert(match.url).inserted else { continue }
+                    let selectedMatch: HDRezkaSource.SearchResult?
+                    if Set(matches.map(\.url)).count > 1 {
+                        selectedMatch = Self.pickRezkaMatch(
+                            from: matches,
+                            titles: target.queries(limit: 4),
+                            year: target.year,
+                            season: targetSeason,
+                            isSeries: isLikelySeries
+                        )
+                        if selectedMatch == nil { trace?.reject(.ambiguous); continue }
+                    } else {
+                        selectedMatch = matches.first
+                    }
+                    guard let match = selectedMatch, seen.count < 3, seen.insert(match.url).inserted else { continue }
                     matchedTitle = String(match.title.prefix(120))
                     trace?.attempt("matched_page", HDRezkaSource.extractFilmID(from: match.url) ?? "-")
                     guard let initial = try await source.fetchDetails(pageURL: match.url) else {
