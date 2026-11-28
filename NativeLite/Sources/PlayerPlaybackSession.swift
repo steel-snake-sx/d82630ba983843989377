@@ -269,6 +269,19 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         var didEnd = false
         var attemptedAutoSkips = Set<MediaSkipInterval>()
         var skipMetadata: MediaSkipMetadata?
+        var referenceSkipSegments: [ReferenceSkipSegment] = [] {
+            didSet { checkedSkipDuration = nil }
+        }
+        private var checkedSkipDuration: Double?
+        private var applicableSkipIntervals: [MediaSkipInterval] = []
+
+        func referenceSkipInterval(at time: Double, duration: Double) -> MediaSkipInterval? {
+            if checkedSkipDuration != duration {
+                applicableSkipIntervals = ReferenceSkipSegment.applicable(referenceSkipSegments, duration: duration)
+                checkedSkipDuration = duration
+            }
+            return applicableSkipIntervals.first { $0.contains(time) }
+        }
 
         @MainActor init(layer: KSPlayerLayer, route: Route, variant: PlaybackAlternative, ffmpeg: Bool, attempt: Int,
                          position: Double, selection: TrackSelection, options: LaneOptions) {
@@ -640,6 +653,16 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         updateSkipInterval()
     }
 
+    var canUseReferenceSkipSegments: Bool {
+        isReady && !isSwitching && active?.skipMetadata == nil
+    }
+
+    func setReferenceSkipSegments(_ segments: [ReferenceSkipSegment], for source: PlaybackAlternative) {
+        guard !didClose, canUseReferenceSkipSegments, variant.sameVariant(as: source) else { return }
+        active?.referenceSkipSegments = segments
+        updateSkipInterval()
+    }
+
     func setSkipAutomationActive(_ active: Bool) {
         skipAutomationActive = active
         if active { updateSkipInterval() } else { suspendSkipCountdown() }
@@ -664,14 +687,25 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     private func updateSkipInterval() {
-        let matched = (!canSeek || isSwitching || isSeeking) ? nil :
-            active?.skipMetadata?.activeInterval(at: times.current, streamURL: variant.url.absoluteString, duration: times.duration)
+        let eligible = canSeek && !isSwitching && !isSeeking
+        let confirmed = active?.skipMetadata
+        let matched: MediaSkipInterval?
+        if !eligible {
+            matched = nil
+        } else if let confirmed {
+            matched = confirmed.activeInterval(at: times.current, streamURL: variant.url.absoluteString, duration: times.duration)
+        } else if skipPreferences.usesExternalSegments, let active, !active.referenceSkipSegments.isEmpty {
+            matched = active.referenceSkipInterval(at: times.current, duration: times.duration)
+        } else {
+            matched = nil
+        }
         let interval = matched.flatMap { skipPreferences.mode(for: $0.kind) == .off ? nil : $0 }
         if interval != skipInterval {
             suspendSkipCountdown()
             skipInterval = interval
         }
-        guard let interval, let lane = active, !lane.attemptedAutoSkips.contains(interval),
+        guard let interval, skipPreferences.accuracy.allowsAutomaticSkip(confirmed: confirmed != nil),
+              let lane = active, !lane.attemptedAutoSkips.contains(interval),
               let delay = skipPreferences.delay(for: interval.kind), canAutoSkip(in: lane) else {
             suspendSkipCountdown()
             return

@@ -1053,12 +1053,13 @@ struct MediaDetailScreen: View {
                                   variants: [Variant], transition: EpisodePlaybackTransition?) -> WatchContext {
         let metadata = playbackMetadata(in: variants)
         let subtitleVideo = subtitleReference(for: episode)
+        let metadataLookup = playbackMetadataLookup(for: episode)
         guard let episode else {
             return WatchContext(item: item, episodeID: nil, episodeLabel: nil,
                                 variant: preference, declaredQuality: variant.quality,
                                 playerVariantMetadata: metadata,
                                 liveAlternatives: liveAlternatives,
-                                subtitleVideo: subtitleVideo, subtitleEndpoints: endpoints)
+                                subtitleVideo: subtitleVideo, subtitleEndpoints: endpoints, metadataLookup: metadataLookup)
         }
         let neighbors = navigation.neighbors(of: episode.id)
         let choices: [PlayerEpisodeChoice] = {
@@ -1091,7 +1092,40 @@ struct MediaDetailScreen: View {
                               startingSpeed: transition?.speed, episodeRequest: transition?.request,
                               startingSubtitles: transition?.subtitles, startingAudio: transition?.audio,
                               fillsVideo: transition?.fillsVideo ?? false,
-                               prefetchNext: prefetch, subtitleVideo: subtitleVideo, subtitleEndpoints: endpoints)
+                                prefetchNext: prefetch, subtitleVideo: subtitleVideo, subtitleEndpoints: endpoints,
+                                metadataLookup: metadataLookup)
+    }
+
+    private func playbackMetadataLookup(for episode: Episode?) -> PlaybackMetadataLookup? {
+        let releaseScoped = PlaybackDiscoveryTarget.isReleaseCard(item)
+        var local: PlaybackDiscoveryTarget.Episode?
+        var displayed: PlaybackDiscoveryTarget.Episode?
+        var tmdbOrder = false
+        if let episode {
+            guard let number = episode.number.flatMap(Int.init), number > 0 else { return nil }
+            switch episode.id.track {
+            case .catalog:
+                tmdbOrder = !releaseScoped
+                guard releaseScoped || item.catalogTMDBID != nil || Self.extractTMDBID(from: item.id) != nil else { return nil }
+            case .aniLibria(let release):
+                guard releaseScoped, item.aniLibriaIDs == [release] else { return nil }
+            case .kodik(let release):
+                guard releaseScoped, item.kodik?.providerID == release else { return nil }
+            default:
+                return nil
+            }
+            if let season = episode.season.flatMap(Int.init), season > 0 {
+                displayed = .init(season: season, number: number)
+            }
+            if let season = episode.providerSeason.flatMap(Int.init) ?? displayed?.season, season > 0 {
+                local = .init(season: season, number: number)
+            }
+            guard local != nil, displayed != nil else { return nil }
+        } else if requiresEpisode || item.kind != .movie {
+            return nil
+        }
+        return .init(item: item, imdbID: lookup(for: episode?.id).imdbID, local: local, displayed: displayed,
+                     tmdbOrder: tmdbOrder, tmdbToken: tmdbToken)
     }
 
     private func subtitleReference(for episode: Episode?) -> StremioReference? {

@@ -46,6 +46,7 @@ private struct LibraryScreen: View {
     @AppStorage("catalog-provider-filters-v1") private var storedCatalogFilters = Data()
     @AppStorage("search-provider-filters-v1") private var storedSearchFilters = Data()
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipAccuracy.key) private var mediaSkipAccuracy = MediaSkipAccuracy.balanced
     @AppStorage(MediaSkipMode.endingKey) private var endingSkipMode = ""
     @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
     @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
@@ -826,6 +827,8 @@ private struct LibraryScreen: View {
                 UXRowLabel(title: "Движок", subtitle: "Авто · AVPlayer / FFmpeg")
             }
             UXSettingsSection("Автоматизация") {
+                MediaSkipAccuracyPicker(accuracy: $mediaSkipAccuracy).uxSettingInsets()
+                UXRule()
                 PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
                                          delay: $openingSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
                 UXRule()

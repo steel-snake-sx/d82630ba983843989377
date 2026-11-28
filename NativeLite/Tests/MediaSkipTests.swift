@@ -16,6 +16,38 @@ final class MediaSkipTests: XCTestCase {
         XCTAssertEqual(NextEpisodeSettings.mode("automatic", fallback: false), .automatic)
     }
 
+    func testReferenceSegmentsUseTheirOwnRuntimeAndRejectConflicts() throws {
+        let data = Data(#"""
+        {"found":true,"results":[
+          {"skipType":"op","episodeLength":1469.63,"interval":{"startTime":58,"endTime":148}},
+          {"skipType":"ed","episodeLength":1474.69,"interval":{"startTime":1349,"endTime":1474}},
+          {"skipType":"recap","episodeLength":1474.69,"interval":{"startTime":0,"endTime":22}},
+          {"skipType":"mixed-op","episodeLength":1474.69,"interval":{"startTime":55,"endTime":147}},
+          {"skipType":"ed","episodeLength":1474.69,"interval":{"startTime":1400,"endTime":1490}}
+        ]}
+        """#.utf8)
+        let segments = try AniSkipSource.decode(data)
+        XCTAssertEqual(ReferenceSkipSegment.applicable(segments, duration: 1470).map(\.kind), [.opening])
+        XCTAssertEqual(ReferenceSkipSegment.applicable(segments, duration: 1474.5).map(\.kind), [.recap, .ending])
+        XCTAssertEqual(ReferenceSkipSegment.applicable(segments, duration: 1473.9).map(\.kind), [.recap])
+        XCTAssertTrue(ReferenceSkipSegment.applicable(segments, duration: 1480).isEmpty)
+
+        let otherRecap = try XCTUnwrap(MediaSkipInterval(kind: .recap, start: 0, end: 18))
+        let contradictory = segments + [.init(interval: otherRecap, duration: 1474.5)]
+        XCTAssertEqual(ReferenceSkipSegment.applicable(contradictory, duration: 1474.5).map(\.kind), [.ending])
+        XCTAssertTrue(try AniSkipSource.decode(Data(#"{"found":false}"#.utf8)).isEmpty)
+    }
+
+    func testOnlyExtendedAllowsAutomaticReferenceSkip() {
+        for accuracy in MediaSkipAccuracy.allCases {
+            let preferences = MediaSkipPreferences(openingMode: .automatic, accuracy: accuracy)
+            XCTAssertEqual(preferences.usesExternalSegments, accuracy != .strict)
+            XCTAssertTrue(accuracy.allowsAutomaticSkip(confirmed: true))
+            XCTAssertEqual(accuracy.allowsAutomaticSkip(confirmed: false), accuracy == .extended)
+        }
+        XCTAssertFalse(MediaSkipPreferences(openingMode: .off, endingMode: .off, accuracy: .extended).usesExternalSegments)
+    }
+
     private let stream = "https://media.example/episode-1/1080.m3u8?token=original"
     private let lowerQuality = "https://media.example/episode-1/720.m3u8"
 

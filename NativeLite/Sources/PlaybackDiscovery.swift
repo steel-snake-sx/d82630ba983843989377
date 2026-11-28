@@ -23,6 +23,12 @@ struct PlaybackDiscoveryTarget: Sendable {
     var adjacentMALIDs: Set<Int> = []
     var durationMinutes: Int?
 
+    var verifiedReleaseEpisode: Int? {
+        guard releaseScoped, let malID, malID > 0, let local, local.season == 1,
+              let count = item.episodeCount, local.number > 0, local.number <= count else { return nil }
+        return local.number
+    }
+
     init(item: LibraryItem, titles: [String]? = nil, malID: Int? = nil, shikimoriID: Int? = nil, local: Episode?, global: Episode?,
          releaseScoped: Bool? = nil) {
         self.item = item
@@ -121,6 +127,22 @@ struct PlaybackDiscoveryTarget: Sendable {
     static func explicitSeason(_ names: [String]) -> Int? {
         let values = Set(names.compactMap(TitleMatching.extractedSeason))
         return values.count == 1 ? values.first : nil
+    }
+}
+
+/// Reuse source discovery's catalog mapping for metadata requested after the
+/// player starts. No streaming provider URLs are needed for this lookup.
+struct PlaybackMetadataLookup: Sendable {
+    let item: LibraryItem
+    let imdbID: String?
+    let local: PlaybackDiscoveryTarget.Episode?
+    let displayed: PlaybackDiscoveryTarget.Episode?
+    let tmdbOrder: Bool
+    let tmdbToken: String
+
+    func load(session: URLSession) async -> PlaybackDiscoveryPlan {
+        await PlaybackDiscoveryPlan.load(item: item, imdbID: imdbID, local: local, displayed: displayed,
+                                         tmdbOrder: tmdbOrder, session: session, tmdbToken: tmdbToken, runID: UUID()) { _ in }
     }
 }
 

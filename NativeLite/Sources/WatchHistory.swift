@@ -94,6 +94,7 @@ struct WatchContext {
     var prefetchNext: ((PlaybackVariantPreference) async -> Void)? = nil
     var subtitleVideo: StremioReference? = nil
     var subtitleEndpoints: [StremioEndpoint] = []
+    var metadataLookup: PlaybackMetadataLookup? = nil
     var target: WatchTarget { .init(itemID: item.id, episodeID: episodeID) }
 }
 

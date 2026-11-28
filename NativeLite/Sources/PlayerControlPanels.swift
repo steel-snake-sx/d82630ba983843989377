@@ -21,6 +21,19 @@ struct PlaybackAutomationPicker: View {
     }
 }
 
+struct MediaSkipAccuracyPicker: View {
+    @Binding var accuracy: MediaSkipAccuracy
+
+    var body: some View {
+        Picker("Точность сопоставления заставок", selection: $accuracy) {
+            ForEach(MediaSkipAccuracy.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+        Text(MediaSkipAccuracy.explanation)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+}
+
 func playerClock(_ seconds: Double) -> String {
     guard seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return "0:00" }
     let seconds = Int(seconds)

@@ -42,10 +42,51 @@ struct MediaSkipPreferences: Equatable {
     var endingMode = MediaSkipMode.manual
     var openingDelay = 3
     var endingDelay = 3
+    var accuracy = MediaSkipAccuracy.balanced
+
+    var usesExternalSegments: Bool {
+        accuracy != .strict && (openingMode != .off || endingMode != .off)
+    }
 
     func mode(for kind: MediaSkipInterval.Kind) -> MediaSkipMode { kind.isEnding ? endingMode : openingMode }
     func delay(for kind: MediaSkipInterval.Kind) -> Int? {
         mode(for: kind).automaticDelay(kind.isEnding ? endingDelay : openingDelay)
+    }
+}
+
+enum MediaSkipAccuracy: String, CaseIterable {
+    static let key = "player-media-skip-accuracy-v1"
+    static let explanation = "Одинаковая длительность не гарантирует одинаковый монтаж. Строгий — только подтверждённая версия; сбалансированный — кнопка для совпадения по эпизоду и длительности; расширенный допускает и автопропуск таких меток."
+    case strict, balanced, extended
+
+    func allowsAutomaticSkip(confirmed: Bool) -> Bool { confirmed || self == .extended }
+
+    var label: String {
+        switch self {
+        case .strict: "Строгий"
+        case .balanced: "Сбалансированный"
+        case .extended: "Расширенный"
+        }
+    }
+}
+
+/// Only built by a provider queried with verified work and episode coordinates.
+/// A reference length belongs to an individual submission, not to the lookup.
+struct ReferenceSkipSegment: Hashable, Sendable {
+    let interval: MediaSkipInterval
+    let duration: Double
+
+    static func applicable(_ segments: [Self], duration: Double) -> [MediaSkipInterval] {
+        guard duration.isFinite, duration > 0 else { return [] }
+        let matched = Set(segments.filter {
+            abs($0.duration - duration) <= 1 && $0.interval.fits(within: duration)
+        }.map(\.interval))
+        let unambiguous = Dictionary(grouping: matched, by: \.kind).values
+            .filter { $0.count == 1 }.compactMap(\.first).sorted { $0.start < $1.start }
+        guard zip(unambiguous, unambiguous.dropFirst()).allSatisfy({ $0.end <= $1.start }),
+              !(unambiguous.first?.start == 0 && unambiguous.last?.end == duration &&
+                zip(unambiguous, unambiguous.dropFirst()).allSatisfy({ $0.end == $1.start })) else { return [] }
+        return unambiguous
     }
 }
 

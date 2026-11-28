@@ -42,6 +42,7 @@ struct YouTubePlayerView: View {
     @AppStorage(PlayerSideButtonAction.key) private var sideButtonAction = PlayerSideButtonAction.episodes
     @AppStorage("player-subtitle-delay-v1") private var subtitleDelay = 0.0
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipAccuracy.key) private var mediaSkipAccuracy = MediaSkipAccuracy.balanced
     @AppStorage(MediaSkipMode.endingKey) private var endingModeValue = ""
     @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
     @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
@@ -85,6 +86,7 @@ struct YouTubePlayerView: View {
     @State private var subtitleLookup: Task<Void, Never>?
     @State private var subtitleLookupEmpty = false
     @State private var subtitleLookupUnavailable = false
+    @State private var metadataPlan: PlaybackDiscoveryPlan?
     @State private var videoZoom: PlayerZoom?
     @GestureState private var pinch: MagnifyGesture.Value?
 
@@ -96,6 +98,11 @@ struct YouTubePlayerView: View {
     private struct EpisodeFallback {
         let entries: [DetailVariant]
         let select: (DetailVariant) -> Void
+    }
+
+    private struct SkipLookupKey: Equatable {
+        let variant: String
+        let duration: Double
     }
 
     init(item: PlayerLaunchItem,
@@ -135,6 +142,22 @@ struct YouTubePlayerView: View {
     private var playerTasks: some View {
         episodeEvents
             .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
+            .task(id: skipLookupKey, priority: .utility) {
+                guard let key = skipLookupKey, let lookup = item.context?.metadataLookup else { return }
+                let source = playback.variant
+                let plan: PlaybackDiscoveryPlan
+                if let metadataPlan {
+                    plan = metadataPlan
+                } else {
+                    plan = await lookup.load(session: session)
+                    guard !Task.isCancelled else { return }
+                    metadataPlan = plan
+                }
+                guard let release = plan.release,
+                      let segments = try? await AniSkipSource(session: session).segments(for: release, duration: key.duration),
+                      !Task.isCancelled, skipLookupKey == key else { return }
+                playback.setReferenceSkipSegments(segments, for: source)
+            }
             .task(id: activeItemID) {
                 presentedVideoSize = .zero
                 guard let media = playback.activePlayerItem else { return }
@@ -188,7 +211,17 @@ struct YouTubePlayerView: View {
 
     private var skipPreferences: MediaSkipPreferences {
         .init(openingMode: mediaSkipMode, endingMode: MediaSkipMode(rawValue: endingModeValue) ?? mediaSkipMode,
-              openingDelay: openingSkipDelay, endingDelay: endingSkipDelay)
+               openingDelay: openingSkipDelay, endingDelay: endingSkipDelay, accuracy: mediaSkipAccuracy)
+    }
+
+    private var skipLookupKey: SkipLookupKey? {
+        let duration = playback.times.duration
+        guard skipPreferences.usesExternalSegments, playback.canUseReferenceSkipSegments,
+              let lookup = item.context?.metadataLookup,
+              PlaybackDiscoveryTarget.isReleaseCard(lookup.item) || lookup.item.anime == true,
+              duration.isFinite, duration > 0 else { return nil }
+        // Round only the request key; the actual duration is checked again at use.
+        return .init(variant: playback.variant.id, duration: max(1, duration.rounded()))
     }
 
     private var nextMode: MediaSkipMode { NextEpisodeSettings.mode(nextModeValue, fallback: legacyAutoNext) }
@@ -1048,7 +1081,8 @@ struct YouTubePlayerView: View {
                     if hasPreviousEpisode {
                         Button("Предыдущая серия") { stepEpisode(next: false) }
                     }
-                    if playback.variant.skipMetadata != nil {
+                    if playback.variant.skipMetadata != nil || item.context?.metadataLookup != nil {
+                        MediaSkipAccuracyPicker(accuracy: $mediaSkipAccuracy)
                         PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
                                                  delay: $openingSkipDelay, delays: MediaSkipMode.delays)
                         PlaybackAutomationPicker(title: "Эндинги и титры", mode: Binding(
