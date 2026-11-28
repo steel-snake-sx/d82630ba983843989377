@@ -234,6 +234,23 @@ demux/stream-info/read/decode, где движок возвращает отме
 субтитров, `db039f8` — ASS и синхронизация, `1b342ee` — доставка
 первой выдачи, `5f12ef7` и `9224ad4` — регрессии.
 
+### IPA для физической проверки
+
+**1.0.0 (1130)**, сборка `5f12ef704be6baf6c4d1bee90be0d1f57d664559`:
+[IPA](NativeLite/build/device/iLampa-Lite-1130-5f12ef7-torrent-unsigned.ipa) ·
+[SHA-256](NativeLite/build/device/iLampa-Lite-1130-5f12ef7-torrent-unsigned.ipa.sha256).
+
+```text
+29ebe673f009b3daa4f69d7fa8cbb0155fa83738d5caddc0fd39124db012418b
+```
+
+Release-архив собран на приватной macOS-VM через Xcode 26.6. Проверены
+arm64, `platform IOS`, `minos 18.0`, структура IPA, метаданные исходного
+коммита, символы libtorrent в карте линковки и лицензии. SHA-256
+подтверждён после копирования локального файла (28 928 739 байт).
+Последующие коммиты меняли только тест и отчёт. IPA не подписана
+и на физическом устройстве не устанавливалась.
+
 ## Проверки на устройстве
 
 Для iPhone XS Max с iOS 18 ещё требуется физический прогон: Play/Pause
