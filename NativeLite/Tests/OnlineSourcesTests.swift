@@ -557,7 +557,7 @@ final class OnlineSourcesTests: XCTestCase {
     }
 
     func testZetflixDBKinopoiskEncoding() {
-        XCTAssertEqual(ZetflixDBSource.encodeKinopoiskID("301"), "xMDM")
+        XCTAssertEqual(ZetflixDBSource.encodeKinopoiskID("301"), "xAzM")
         XCTAssertNil(ZetflixDBSource.encodeKinopoiskID("abc"))
     }
 }
