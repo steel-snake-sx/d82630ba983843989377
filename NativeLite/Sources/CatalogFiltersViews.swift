@@ -8,12 +8,13 @@ struct CatalogFiltersButton: View {
     var fixedScope: CatalogScope? = nil
     var taxonomies: [CatalogScope: CatalogTaxonomy] = [:]
     var allowsAgeRating = true
+    var alwaysVisible = false
     var onOpen: () -> Void = {}
     @State private var presented = false
 
     var body: some View {
         Group {
-            if remoteScopes != nil || !filters.isEmpty || !items.isEmpty {
+            if alwaysVisible || remoteScopes != nil || !filters.isEmpty || !items.isEmpty {
                 let count = filters.labels.count
                 Button {
                     onOpen()

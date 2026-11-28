@@ -178,8 +178,10 @@ private struct LibraryScreen: View {
                              browsing: true)
     }
 
-    private var searchRequest: FilterRequest? {
-        filterRequest(scope: searchFilters.format?.scope, filters: searchFilters)
+    private var searchKey: SearchKey {
+        let refresh = searchRefreshID
+        return .init(refresh: refresh, filter: filterRequest(scope: searchFilters.format?.scope, filters: searchFilters),
+                     browse: refresh.query.isEmpty && !searchFilters.isEmpty)
     }
 
     private func filterRequest(scope: CatalogScope?, filters: CatalogFilters, browsing: Bool = false) -> FilterRequest? {
@@ -252,6 +254,7 @@ private struct LibraryScreen: View {
                 LiteSearchScreen(
                     query: $searchQuery,
                     results: searchResults,
+                    browseItems: homeItems,
                     resultsQuery: searchResultsQuery,
                     loading: searchLoading,
                     artwork: artwork(for:),
@@ -340,7 +343,7 @@ private struct LibraryScreen: View {
             }
         }
         .task(id: homeRefreshID) { await loadHomeCatalog() }
-        .task(id: SearchKey(refresh: searchRefreshID, filter: searchRequest)) { await loadSearchCatalog() }
+        .task(id: searchKey) { await loadSearchCatalog() }
         .task(id: BrowseKey(reload: homeReload, filter: browseRequest)) { await loadFilteredHome() }
         .task(id: homeRefreshID) { await loadTaxonomies() }
         #if NATIVE_TORRENT
@@ -1197,11 +1200,11 @@ private struct LibraryScreen: View {
 
     @MainActor
     private func loadSearchCatalog() async {
-        let wanted = searchRefreshID
-        let key = SearchKey(refresh: wanted, filter: searchRequest)
+        let key = searchKey
+        let wanted = key.refresh
         let q = wanted.query
         searchFailure = nil
-        guard !CatalogTitleSearch.tokens(q).isEmpty else {
+        guard key.browse || !CatalogTitleSearch.tokens(q).isEmpty else {
             searchResults = []
             searchResultsQuery = q.isEmpty ? nil : q
             searchLoading = false
@@ -1209,9 +1212,11 @@ private struct LibraryScreen: View {
         }
         searchLoading = true
         searchResultsQuery = nil
-        do { try await Task.sleep(for: .milliseconds(250)) }
-        catch { return }
-        guard !Task.isCancelled, key == SearchKey(refresh: searchRefreshID, filter: searchRequest) else { return }
+        if !q.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(250)) }
+            catch { return }
+        }
+        guard !Task.isCancelled, key == searchKey else { return }
         if let cached = recentSearches.first(where: { $0.request == key && $0.expires > .now }) {
             searchResults = cached.items
             searchResultsQuery = q
@@ -1223,7 +1228,7 @@ private struct LibraryScreen: View {
             outcome = await fetchFiltered(filter, query: q)
         } else {
             let result = await fetchBatches(wanted: wanted, search: q) { items in
-                guard !Task.isCancelled, key == SearchKey(refresh: searchRefreshID, filter: searchRequest) else { return }
+                guard !Task.isCancelled, key == searchKey else { return }
                 if searchResultsQuery != q || searchResults != items {
                     searchResults = items
                     searchResultsQuery = q
@@ -1231,7 +1236,7 @@ private struct LibraryScreen: View {
             }
             outcome = (result.items, result.messages)
         }
-        guard !Task.isCancelled, key == SearchKey(refresh: searchRefreshID, filter: searchRequest) else { return }
+        guard !Task.isCancelled, key == searchKey else { return }
         searchResults = outcome.items
         searchResultsQuery = q
         searchLoading = false
@@ -1794,6 +1799,7 @@ private struct LibraryScreen: View {
     private struct SearchKey: Equatable {
         let refresh: RefreshID
         let filter: FilterRequest?
+        let browse: Bool
     }
 
     private struct BrowseKey: Equatable {

@@ -73,6 +73,21 @@ final class CatalogFiltersTestsUX: XCTestCase {
         XCTAssertEqual(query.value as? String, "Tears of Steel")
     }
 
+    func testSearchShowsGenreFiltersBeforeTypingAndReturnsMatches() {
+        let app = launchOpenCinema()
+        XCTAssertTrue(app.staticTexts["Синтел"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["Поиск"].tap()
+        let query = app.textFields["catalogSearchInput"]
+        XCTAssertTrue(query.waitForExistence(timeout: 5))
+        let initialValue = query.value as? String
+        tapReachable(app.buttons["searchFilters"], in: app)
+        toggleGenres(["фэнтези"], in: app)
+        applyFilters(in: app)
+        XCTAssertTrue(searchResult("open-cinema:sintel", in: app).waitForExistence(timeout: 10))
+        XCTAssertFalse(searchResult("open-cinema:tears-of-steel", in: app).exists)
+        XCTAssertEqual(query.value as? String, initialValue)
+    }
+
     private func launchOpenCinema(largeText: Bool = false) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()

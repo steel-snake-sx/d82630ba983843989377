@@ -255,6 +255,7 @@ struct LiteCatalogScreen: View {
 struct LiteSearchScreen<Detail: View>: View {
     @Binding var query: String
     let results: [LibraryItem]
+    let browseItems: [LibraryItem]
     let resultsQuery: String?
     let loading: Bool
     let artwork: (LibraryItem) -> PersonalArtwork?
@@ -272,7 +273,7 @@ struct LiteSearchScreen<Detail: View>: View {
     let failure: String?
     let agePolicy: CatalogAgePolicy
 
-    init(query: Binding<String>, results: [LibraryItem], resultsQuery: String?, loading: Bool,
+    init(query: Binding<String>, results: [LibraryItem], browseItems: [LibraryItem] = [], resultsQuery: String?, loading: Bool,
          artwork: @escaping (LibraryItem) -> PersonalArtwork?, onSubmitSearch: @escaping (String) -> Void,
          onBrowseCategory: ((CatalogCategory) -> Void)? = nil,
          filters: Binding<CatalogFilters> = .constant(.init()), remoteScopes: [CatalogScope] = [],
@@ -281,6 +282,7 @@ struct LiteSearchScreen<Detail: View>: View {
          @ViewBuilder detail: @escaping (LibraryItem) -> Detail) {
         _query = query
         self.results = results
+        self.browseItems = browseItems
         self.resultsQuery = resultsQuery
         self.loading = loading
         self.artwork = artwork
@@ -295,6 +297,7 @@ struct LiteSearchScreen<Detail: View>: View {
     }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var showsResults: Bool { !trimmedQuery.isEmpty || !filters.isEmpty }
     private var recentQueries: [String] { UXSearchHistory.decode(queryHistoryData, as: String.self) }
     private var recentOpens: [LibraryItem] { UXSearchHistory.decode(openedHistoryData, as: LibraryItem.self) }
 
@@ -303,10 +306,11 @@ struct LiteSearchScreen<Detail: View>: View {
             UXHeading("Поиск")
                 .padding(.bottom, 14)
             searchField
-            if trimmedQuery.isEmpty {
-                idleContent
-            } else {
+            filterHeader
+            if showsResults {
                 searchResults
+            } else {
+                idleContent
             }
         }
         .scrollDismissesKeyboard(.interactively)
@@ -450,21 +454,26 @@ struct LiteSearchScreen<Detail: View>: View {
         return ["Фильмы \(year)", "Топ сериалов", "Новинки", "Marvel", "Детективы", "Фантастика"]
     }
 
+    private var filterHeader: some View {
+        let choices = trimmedQuery.isEmpty ? browseItems + (resultsQuery == "" ? results : [])
+            : (resultsQuery == trimmedQuery ? results : [])
+        return UXLibrarySectionHeader(title: showsResults ? "Результаты" : "По жанрам") {
+            CatalogFiltersButton(filters: $filters, items: choices.filter(agePolicy.matches), identifier: "searchFilters",
+                                 remoteScopes: remoteScopes.isEmpty ? nil : remoteScopes, taxonomies: taxonomies,
+                                 allowsAgeRating: agePolicy.unknown != .only, alwaysVisible: true) {
+                isFocused = false
+            }
+        }
+        .padding(.top, 16)
+        .padding(.bottom, 6)
+    }
+
     @ViewBuilder private var searchResults: some View {
         let current = resultsQuery == trimmedQuery
         let busy = loading || !current
         let candidates = current ? results.filter(agePolicy.matches) : []
         let visible = filters.apply(to: candidates)
         let showRatings = filters.sortOrder == .rating || filters.rating != nil
-        UXLibrarySectionHeader(title: "Результаты") {
-            CatalogFiltersButton(filters: $filters, items: candidates, identifier: "searchFilters",
-                                 remoteScopes: remoteScopes.isEmpty ? nil : remoteScopes, taxonomies: taxonomies,
-                                 allowsAgeRating: agePolicy.unknown != .only) {
-                isFocused = false
-            }
-        }
-        .padding(.top, 16)
-        .padding(.bottom, 6)
         if !busy || !filters.isEmpty {
             CatalogFiltersSummary(filters: filters, count: visible.count, loading: busy)
         }
@@ -486,7 +495,9 @@ struct LiteSearchScreen<Detail: View>: View {
         } else if candidates.isEmpty && filters.hasFilters {
             CatalogFiltersEmpty { filters = CatalogFilters(sortOrder: filters.sortOrder) }
         } else if candidates.isEmpty {
-            UXLibraryEmpty("Ничего не найдено", subtitle: "Попробуйте другое название.", symbol: "magnifyingglass")
+            UXLibraryEmpty("Ничего не найдено",
+                           subtitle: trimmedQuery.isEmpty ? "Попробуйте другие фильтры." : "Попробуйте другое название.",
+                           symbol: "magnifyingglass")
         } else if visible.isEmpty {
             CatalogFiltersEmpty { filters = CatalogFilters(sortOrder: filters.sortOrder) }
         } else {
