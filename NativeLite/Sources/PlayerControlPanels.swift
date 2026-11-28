@@ -199,7 +199,6 @@ struct PlayerSubtitlesRows: View {
     @ObservedObject var model: SubtitleModel
     @AppStorage("player-subtitle-size-v1") private var size = 16
     @AppStorage("player-subtitle-background-v1") private var background = true
-    @AppStorage("player-subtitle-delay-v1") private var delay = 0.0
     var done: () -> Void
 
     var body: some View {
@@ -218,7 +217,7 @@ struct PlayerSubtitlesRows: View {
                     playback.selectSubtitle(external: subtitle)
                     done()
                 } label: {
-                    playerSelectionRow(subtitle.label, selected: playback.externalSubtitle == subtitle)
+                    playerSelectionRow(subtitle.label, selected: playback.externalSubtitle?.url == subtitle.url)
                 }
             }
             ForEach(model.subtitleInfos, id: \.subtitleID) { info in
@@ -238,13 +237,22 @@ struct PlayerSubtitlesRows: View {
                 }
             }
         }
-        if !external.isEmpty || !model.subtitleInfos.isEmpty {
+        if (playback.externalSubtitle != nil && playback.assSubtitle == nil) || model.selectedSubtitleInfo != nil {
             Section("Оформление субтитров") {
                 Stepper("Размер текста: \(size)", value: $size, in: 12...26, step: 2)
                 Toggle("Тёмный фон", isOn: $background)
-                Stepper(value: $delay, in: -5...5, step: 0.25) {
-                    Text("Задержка: \(delay.formatted(.number.precision(.fractionLength(2)))) с")
+            }
+        }
+        if playback.externalSubtitle != nil || model.selectedSubtitleInfo != nil {
+            Section("Синхронизация") {
+                Stepper(value: Binding(get: { playback.subtitleDelaySteps }, set: playback.setSubtitleDelaySteps),
+                        in: -300...300) {
+                    Text("Смещение: \(playback.subtitleDelay.formatted(.number.sign(strategy: .always()).precision(.fractionLength(1)))) с")
                 }
+                Button("Сбросить смещение") { playback.setSubtitleDelaySteps(0) }
+                    .disabled(playback.subtitleDelaySteps == 0)
+                Text("Положительное смещение показывает реплики позже. Шаг 0,1 с.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         }

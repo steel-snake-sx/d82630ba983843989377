@@ -198,6 +198,8 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     @Published private(set) var matchedSubtitles: [ExternalSubtitle] = []
     @Published private(set) var subtitleTracksReady = false
     @Published private(set) var externalCaption: String?
+    @Published private(set) var assSubtitle: ASSSubtitleRenderer?
+    @Published private(set) var subtitleDelaySteps = 0
     @Published private(set) var nativeSubtitles: [PlayerNativeTrack] = []
     @Published private(set) var selectedNativeSubtitle: Int?
     @Published private(set) var nativeAudio: [PlayerNativeTrack] = []
@@ -317,7 +319,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private var nativeSubtitleGroup: (item: AVPlayerItem, group: AVMediaSelectionGroup)?
     private var nativeAudioGroup: (item: AVPlayerItem, group: AVMediaSelectionGroup)?
     private var externalTimeline: ExternalSubtitleTimeline?
-    private var subtitleDelay = 0.0
+    var subtitleDelay: Double { Double(subtitleDelaySteps) / 10 }
     private var skipPreferences = MediaSkipPreferences()
     private var skipTask: Task<Void, Never>?
     private var skipAutomationActive = true
@@ -622,6 +624,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     private func setExternalSubtitle(_ subtitle: ExternalSubtitle?, reset: Bool = false) {
         if reset || externalSubtitle != subtitle {
             externalTimeline = nil
+            assSubtitle = nil
             if externalCaption != nil { externalCaption = nil }
             externalSubtitle = subtitle
         }
@@ -633,13 +636,20 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         updateCaption()
     }
 
+    func installASSSubtitle(_ renderer: ASSSubtitleRenderer, for subtitle: ExternalSubtitle) {
+        guard !didClose, externalSubtitle == subtitle else { return }
+        assSubtitle = renderer
+    }
+
     func installMatchingSubtitles(_ tracks: [ExternalSubtitle], for source: PlaybackAlternative) {
         guard !didClose, !isSwitching, variant.sameVariant(as: source), variant.subtitleFile == source.subtitleFile else { return }
         matchedSubtitles = tracks
     }
 
-    func setSubtitleDelay(_ delay: Double) {
-        subtitleDelay = delay.isFinite ? min(5, max(-5, delay)) : 0
+    func setSubtitleDelaySteps(_ steps: Int) {
+        let validated = min(300, max(-300, steps))
+        guard subtitleDelaySteps != validated else { return }
+        subtitleDelaySteps = validated
         subtitleModel.subtitleDelay = subtitleDelay
         updateCaption()
     }
@@ -823,6 +833,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         candidate = nil
         matchedSubtitles = []
         variant = lane.variant
+        setSubtitleDelaySteps(0)
         failure = nil
         isSwitching = false
         awaitingResumeTick = time > 0 ? time : nil
@@ -1189,6 +1200,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         subtitleModel.selectedSubtitleInfo = nil
         subtitleModel.url = nil
         externalCaption = nil
+        assSubtitle = nil
         detachPiP()
         retire(lane, keepRoute: true)
     }

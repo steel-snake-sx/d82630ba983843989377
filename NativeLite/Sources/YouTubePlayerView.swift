@@ -40,7 +40,6 @@ struct YouTubePlayerView: View {
     @AppStorage(NextEpisodeSettings.delayKey) private var autoNextDuration = 10
     @AppStorage("player-hide-controls-v1") private var autoHideControls = true
     @AppStorage(PlayerSideButtonAction.key) private var sideButtonAction = PlayerSideButtonAction.episodes
-    @AppStorage("player-subtitle-delay-v1") private var subtitleDelay = 0.0
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage(MediaSkipAccuracy.key) private var mediaSkipAccuracy = MediaSkipAccuracy.balanced
     @AppStorage(MediaSkipMode.endingKey) private var endingModeValue = ""
@@ -87,6 +86,7 @@ struct YouTubePlayerView: View {
     @State private var subtitleLookup: Task<Void, Never>?
     @State private var subtitleLookupEmpty = false
     @State private var subtitleLookupUnavailable = false
+    @State private var unavailableSubtitle: ExternalSubtitle?
     @State private var searchedSubtitleVariant: String?
     @State private var subtitleLanguageOverride: ExternalSubtitleLanguage?
     @State private var videoZoom: PlayerZoom?
@@ -126,7 +126,6 @@ struct YouTubePlayerView: View {
 
     var body: some View {
         playerSheets
-            .onChange(of: subtitleDelay, initial: true) { _, delay in playback.setSubtitleDelay(delay) }
             .onChange(of: skipPreferences, initial: true) { _, value in playback.setSkipPreferences(value) }
             .onChange(of: canAutomateSkip, initial: true) { _, active in playback.setSkipAutomationActive(active) }
             .alert("Не удалось открыть выбранный поток", isPresented: switchFailed) {
@@ -363,6 +362,11 @@ struct YouTubePlayerView: View {
         return ZStack {
             PlayerVideoSurface(video: playback.videoView)
                 .frame(width: zoom.fitted.width, height: zoom.fitted.height)
+                .overlay {
+                    if let renderer = playback.assSubtitle {
+                        ASSSubtitleOverlay(renderer: renderer, time: playback.times.current - playback.subtitleDelay)
+                    }
+                }
                 .scaleEffect(transform.scale)
                 .offset(transform.offset)
                 .accessibilityHidden(true)
@@ -1022,6 +1026,9 @@ struct YouTubePlayerView: View {
         case .subtitles:
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
+                if let unavailableSubtitle, playback.externalSubtitle == unavailableSubtitle {
+                    Text("Не удалось загрузить выбранную дорожку.").foregroundStyle(.secondary)
+                }
                 if canFindSubtitles {
                     Section("Внешние субтитры") {
                         Picker("Язык поиска", selection: Binding(
@@ -1312,13 +1319,21 @@ struct YouTubePlayerView: View {
     }
 
     private func showExternalSubtitle(_ subtitle: ExternalSubtitle?) async {
+        unavailableSubtitle = nil
         guard let subtitle else { return }
         do {
-            let timeline = try await ExternalSubtitleTimeline.load(subtitle, session: session, sourceHint: playback.variant.sourceName)
+            let text = try await ExternalSubtitleTimeline.loadText(subtitle, session: session)
             try Task.checkCancellation()
-            playback.installExternalTimeline(timeline, for: subtitle)
+            if ASSSubtitleRenderer.recognizes(text) {
+                playback.installASSSubtitle(try .init(text: text), for: subtitle)
+            } else {
+                playback.installExternalTimeline(try .init(text: text), for: subtitle)
+            }
         } catch {
-            if !Task.isCancelled { DebugDiagnosticsStore.log("Плеер", "subtitle error code=\((error as NSError).code)") }
+            if !Task.isCancelled, playback.externalSubtitle == subtitle {
+                unavailableSubtitle = subtitle
+                DebugDiagnosticsStore.log("Плеер", "subtitle error code=\((error as NSError).code)")
+            }
         }
     }
 

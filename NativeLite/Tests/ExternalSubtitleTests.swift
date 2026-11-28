@@ -194,6 +194,41 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertThrowsError(try ExternalSubtitleTimeline(data: Data("[Script Info]".utf8)))
     }
 
+    @MainActor
+    func testASSRendererDrawsCyrillicAtAuthoredPositionsAndClearsBetweenCues() throws {
+        let ass = #"""
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 640
+        PlayResY: 360
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Arial,28,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\an7\pos(40,30)}Привет
+        Dialogue: 1,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\an1\pos(80,320)}Мир
+        """#
+        let renderer = try ASSSubtitleRenderer(text: ass)
+        let size = CGSize(width: 640, height: 360)
+        XCTAssertNil(renderer.frame(at: 0, size: size))
+        let top = try XCTUnwrap(renderer.frame(at: 1.25, size: size))
+        let bottom = try XCTUnwrap(renderer.frame(at: 2.25, size: size))
+        XCTAssertLessThan(top.rect.midY, 0.25)
+        XCTAssertGreaterThan(bottom.rect.midY, 0.75)
+        XCTAssertGreaterThan(top.image.width, 1)
+        XCTAssertNil(renderer.frame(at: 3, size: size))
+        XCTAssertNotNil(renderer.frame(at: 1.25, size: CGSize(width: 360, height: 203)))
+    }
+
+    func testSubtitleDecodingSupportsBOMAndWindowsCyrillic() throws {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nПривет\n"
+        let wide = try XCTUnwrap(srt.data(using: .utf16))
+        XCTAssertEqual(try ExternalSubtitleTimeline(data: wide).text(at: 1.1), "Привет")
+        let legacy = try XCTUnwrap(srt.data(using: .windowsCP1251))
+        XCTAssertEqual(try ExternalSubtitleTimeline(data: legacy, language: .russian).text(at: 1.1), "Привет")
+    }
+
     func testStremioCustomIDsAndContinuityStayScopedToOneEndpoint() throws {
         let a = try StremioEndpoint("https://test.example/personal-a/manifest.json")
         let b = try StremioEndpoint("https://test.example/personal-b/manifest.json")

@@ -225,10 +225,23 @@ struct ExternalSubtitleTimeline {
     let cues: [Cue]
     private let maximumEnd: [Double]
 
-    init(data: Data) throws {
-        guard data.count <= 1024 * 1024, let raw = String(data: data, encoding: .utf8) else {
+    init(data: Data, language: ExternalSubtitleLanguage? = nil) throws {
+        try self.init(text: Self.decodedText(data, language: language))
+    }
+
+    static func decodedText(_ data: Data, language: ExternalSubtitleLanguage?) throws -> String {
+        guard data.count <= 1024 * 1024 else { throw MediaLocationError.invalidCatalog }
+        if let text = String(data: data, encoding: .utf8) { return text }
+        if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]),
+           let text = String(data: data, encoding: .utf16) { return text }
+        let encoding: String.Encoding = language == .russian ? .windowsCP1251 : .windowsCP1252
+        guard let text = String(data: data, encoding: encoding) else {
             throw MediaLocationError.invalidCatalog
         }
+        return text
+    }
+
+    init(text raw: String) throws {
         let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: CharacterSet(charactersIn: "\u{FEFF}"))
             .components(separatedBy: .newlines)
@@ -281,7 +294,7 @@ struct ExternalSubtitleTimeline {
         }
     }
 
-    static func load(_ subtitle: ExternalSubtitle, session: URLSession, sourceHint: String) async throws -> ExternalSubtitleTimeline {
+    static func loadText(_ subtitle: ExternalSubtitle, session: URLSession) async throws -> String {
         let data: Data
         if let url = URL(string: subtitle.url), url.isFileURL {
             let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
@@ -292,6 +305,7 @@ struct ExternalSubtitleTimeline {
             defer { try? file.close() }
             data = try file.read(upToCount: 1024 * 1024 + 1) ?? Data()
         } else if let url = httpsURL(subtitle.url) {
+            let sourceHint = url.host ?? "Субтитры"
             let request = NetworkManager.mediaRequest(for: url, sourceHint: sourceHint, timeout: 10)
             if session === NetworkManager.sourceSession {
                 data = try await RoutedNetworkCore.shared.routedHTTPSData(request: request, sourceHint: sourceHint, limit: 1024 * 1024)
@@ -302,7 +316,9 @@ struct ExternalSubtitleTimeline {
             throw MediaLocationError.invalidCatalog
         }
         try Task.checkCancellation()
-        return try .init(data: data)
+        let label = subtitle.label.split(separator: "·").first?.trimmingCharacters(in: .whitespaces)
+        let language = label.flatMap { ExternalSubtitleLanguage(providerCode: $0) ?? ($0 == "Русский" ? .russian : nil) }
+        return try decodedText(data, language: language)
     }
 
     func text(at time: Double) -> String? {
