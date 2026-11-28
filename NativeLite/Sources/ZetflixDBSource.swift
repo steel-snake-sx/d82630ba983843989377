@@ -46,30 +46,11 @@ struct ZetflixDBSource {
     }
 
     private func lookupObrutEmbed(imdbID: String?, kinopoiskID: String?) async throws -> URL? {
-        let cleanKP = kinopoiskID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let cleanIMDb = imdbID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let kpValue = (!cleanKP.isEmpty && cleanKP.allSatisfy(\.isNumber)) ? cleanKP : "0"
-        let imdbValue = CatalogIdentity.imdbID(cleanIMDb) ? cleanIMDb : ""
-        guard kpValue != "0" || !imdbValue.isEmpty else { return nil }
-
-        guard var comps = URLComponents(string: "\(Self.cdnLookupHost)/CDN/ChangeCDN.php") else { return nil }
-        comps.queryItems = [
-            URLQueryItem(name: "kpid", value: kpValue),
-            URLQueryItem(name: "imdbid", value: imdbValue),
-            URLQueryItem(name: "tmdbid", value: ""),
-            URLQueryItem(name: "all", value: "yes")
-        ]
-        guard let url = comps.url else { return nil }
-
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
-        req.httpShouldHandleCookies = false
-        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("\(Self.cdnLookupHost)/", forHTTPHeaderField: "Referer")
-        req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-
-        let data = try await boundedHTTPSData(session: session, request: req, limit: 512 * 1024)
-        let payload = try JSONDecoder().decode(ChangeCDNResponse.self, from: data)
-        guard let html = payload.data, !html.isEmpty else { return nil }
+        guard let html = await TartugiCDNLookup.shared.fetchHTML(
+            session: session,
+            imdbID: imdbID,
+            kinopoiskID: kinopoiskID
+        ) else { return nil }
 
         let pattern = #"https://[^'"\\\s]+\.obrut\.show/embed/[^'"\\\s]+"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),

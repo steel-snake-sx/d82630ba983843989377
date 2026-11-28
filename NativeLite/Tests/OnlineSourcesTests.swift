@@ -550,10 +550,24 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertTrue(config.veoVeoEnabled)
         XCTAssertTrue(config.hdvbEnabled)
         XCTAssertTrue(config.vibixEnabled)
-        XCTAssertTrue(config.zetflixDBEnabled)
+        XCTAssertFalse(config.zetflixDBEnabled)
         XCTAssertTrue(config.vidSrcEnabled)
         XCTAssertTrue(config.vidLinkEnabled)
         XCTAssertTrue(config.videasyEnabled)
+    }
+
+    func testVeoVeoCatalogIndexAndHDVBDecoding() async throws {
+        let veoID = await VeoVeoCatalogIndex.shared.veoVeoID(imdbID: "tt0371746", kinopoiskID: nil)
+        XCTAssertEqual(veoID, 1577)
+        let kpID = await VeoVeoCatalogIndex.shared.kinopoiskID(imdbID: "tt0371746")
+        XCTAssertEqual(kpID, "61237")
+
+        let hdvbJSON = Data("""
+        [{"translator":"Дубляж [Лицензия]","quality":"HDRip","type":"movie","iframe_url":"https://vid1.example/movie/abc/iframe","block":false}]
+        """.utf8)
+        let entries = try JSONDecoder().decode([HDVBSource.VideoEntry].self, from: hdvbJSON)
+        XCTAssertEqual(entries.first?.translator, "Дубляж [Лицензия]")
+        XCTAssertEqual(entries.first?.block, false)
     }
 
     func testZetflixDBKinopoiskEncoding() {

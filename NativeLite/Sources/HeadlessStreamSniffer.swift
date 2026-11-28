@@ -26,14 +26,43 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
     private static let handlerName = "streamSniffer"
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    static func captureM3U8(from url: URL, referer: String? = nil, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
+    private static let maxConcurrentSniffers = 2
+    private static var activeSniffers = 0
+    private static var waiters: [CheckedContinuation<Void, Never>] = []
+
+    static func captureM3U8(from url: URL, referer: String? = nil, timeoutSeconds: TimeInterval = 18) async -> CapturedStream? {
+        await acquireSlot()
+        defer { releaseSlot() }
+        if Task.isCancelled { return nil }
         let sniffer = HeadlessStreamSniffer()
         return await sniffer.run(url: url, html: nil, referer: referer, timeoutSeconds: timeoutSeconds)
     }
 
-    static func captureM3U8(html: String, baseURL: URL, referer: String? = nil, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
+    static func captureM3U8(html: String, baseURL: URL, referer: String? = nil, timeoutSeconds: TimeInterval = 18) async -> CapturedStream? {
+        await acquireSlot()
+        defer { releaseSlot() }
+        if Task.isCancelled { return nil }
         let sniffer = HeadlessStreamSniffer()
         return await sniffer.run(url: baseURL, html: html, referer: referer, timeoutSeconds: timeoutSeconds)
+    }
+
+    private static func acquireSlot() async {
+        if activeSniffers < maxConcurrentSniffers {
+            activeSniffers += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    private static func releaseSlot() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            activeSniffers = max(0, activeSniffers - 1)
+        }
     }
 
     private func run(url: URL, html: String?, referer: String?, timeoutSeconds: TimeInterval) async -> CapturedStream? {
@@ -67,10 +96,10 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         config.userContentController = contentController
         let store = WKWebsiteDataStore.nonPersistent()
         if XrayCoreService.shared.isRunning,
-           let port = XrayCoreService.shared.activeHTTPPort,
+           let port = XrayCoreService.shared.activeSOCKSPort,
            let nwPort = NWEndpoint.Port(rawValue: port) {
             store.proxyConfigurations = [
-                ProxyConfiguration(httpConnectProxy: .hostPort(host: .ipv4(.loopback), port: nwPort))
+                ProxyConfiguration(socksv5Proxy: .hostPort(host: .ipv4(.loopback), port: nwPort))
             ]
         }
         config.websiteDataStore = store
@@ -82,15 +111,17 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         wv.alpha = 0.01
         wv.isUserInteractionEnabled = false
         wv.navigationDelegate = self
-        if let window = UIApplication.shared.connectedScenes
+        let window = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows)
             .first(where: \.isKeyWindow) ?? UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .flatMap(\.windows)
-            .first {
+            .first
+        if let window {
             window.addSubview(wv)
         }
+        print("[Sniffer] start url=\(url.absoluteString) hasHTML=\(html != nil) hasWindow=\(window != nil)")
         self.webView = wv
 
         if let html {
@@ -112,9 +143,18 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard !completed,
               message.name == Self.handlerName,
-              let raw = message.body as? String,
-              let streamURL = Self.normalizedStreamURL(raw) else { return }
+              let raw = message.body as? String else { return }
+        if raw.hasPrefix("DBG:") {
+            print("[Sniffer] \(raw)")
+            return
+        }
+        guard let streamURL = Self.normalizedStreamURL(raw) else { return }
+        print("[Sniffer] CAPTURED url=\(streamURL)")
         finish(with: CapturedStream(url: streamURL, referer: targetReferer, origin: targetOrigin))
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        print("[Sniffer] didFinish url=\(webView.url?.absoluteString ?? "-")")
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -129,7 +169,11 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        // Ignore transient sub-frame cancellations; timeout handles total failure.
+        print("[Sniffer] didFail: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalLoadWithError error: Error) {
+        print("[Sniffer] didFailProvisional: \(error.localizedDescription)")
     }
 
     private func finish(with result: CapturedStream?) {
@@ -164,18 +208,17 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
       if (window.__ilampaSnifferInstalled) return;
       window.__ilampaSnifferInstalled = true;
 
-      function report(u) {
-        try {
-          if (typeof u !== 'string') return;
-          const clean = u.replace(/\\\\\\//g, '/');
-          const lower = clean.toLowerCase();
-          if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('.mp4') !== -1) {
-            window.webkit.messageHandlers.streamSniffer.postMessage(clean);
-          }
-        } catch (e) {}
+      function report(val) {
+        if (!val || typeof val !== 'string') return;
+        const lower = val.toLowerCase();
+        if (lower.includes('.m3u8') || lower.includes('.mp4') || val.startsWith('DBG:')) {
+          try {
+            window.webkit.messageHandlers.streamSniffer.postMessage(val);
+          } catch (e) {}
+        }
       }
 
-      function scanText(text) {
+      function scanText(text, url) {
         try {
           if (typeof text !== 'string' || text.length < 10 || text.length > 2000000) return;
           const normalized = text.replace(/\\\\\\//g, '/');
@@ -189,15 +232,16 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
       if (window.fetch) {
         const origFetch = window.fetch;
         window.fetch = function(input, init) {
+          let reqUrl = '';
           try {
-            const url = (typeof input === 'string') ? input : (input && input.url);
-            report(url);
+            reqUrl = (typeof input === 'string') ? input : (input && input.url) || '';
+            report(reqUrl);
           } catch (e) {}
           return origFetch.apply(this, arguments).then(function(resp) {
             try {
               if (resp && resp.url) report(resp.url);
               if (resp && resp.clone) {
-                resp.clone().text().then(scanText).catch(function() {});
+                resp.clone().text().then(function(t) { scanText(t, resp.url || reqUrl); }).catch(function() {});
               }
             } catch (e) {}
             return resp;
@@ -213,7 +257,7 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
             this.addEventListener('load', function() {
               try {
                 if (this.responseURL) report(this.responseURL);
-                if (typeof this.responseText === 'string') scanText(this.responseText);
+                if (typeof this.responseText === 'string') scanText(this.responseText, this.responseURL || url);
               } catch (e) {}
             });
           } catch (e) {}
@@ -235,6 +279,7 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         }
       } catch (e) {}
 
+      let clicked = new WeakSet();
       let clicks = 0;
       const timer = setInterval(function() {
         clicks++;
@@ -242,24 +287,33 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
           document.querySelectorAll('video, source').forEach(function(el) {
             if (el.src) report(el.src);
             if (el.currentSrc) report(el.currentSrc);
+            if (el.tagName === 'VIDEO' && el.paused && el.play) {
+              try { el.muted = true; el.play().catch(function(){}); } catch(e) {}
+            }
           });
           const selectors = [
-            'button svg',
             '.play, [class*="play" i], [aria-label*="play" i]',
             'pjsdiv',
             '[id^="player"]',
+            'button svg',
             'button'
           ];
+          let didClick = 0;
           for (const sel of selectors) {
-            const el = document.querySelector(sel);
-            if (el) {
+            const list = document.querySelectorAll(sel);
+            for (const el of list) {
               const target = el.closest ? (el.closest('button') || el) : el;
-              target.click();
-              break;
+              if (!clicked.has(target)) {
+                clicked.add(target);
+                target.click();
+                didClick++;
+                if (didClick >= 2) break;
+              }
             }
+            if (didClick >= 2) break;
           }
         } catch (e) {}
-        if (clicks >= 10) clearInterval(timer);
+        if (clicks >= 14) clearInterval(timer);
       }, 900);
     })();
     """

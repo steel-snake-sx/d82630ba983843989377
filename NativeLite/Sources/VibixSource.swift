@@ -31,7 +31,7 @@ struct VibixSource {
         </html>
         """
 
-        guard let captured = await HeadlessStreamSniffer.captureM3U8(html: html, baseURL: baseURL, timeoutSeconds: 12) else {
+        guard let captured = await HeadlessStreamSniffer.captureM3U8(html: html, baseURL: baseURL, timeoutSeconds: 24) else {
             return []
         }
         return [
@@ -39,7 +39,7 @@ struct VibixSource {
                 title: "Vibix · Full HD",
                 url: captured.url,
                 voice: "Vibix",
-                quality: "HLS",
+                quality: "1080p",
                 playbackContainer: .hls
             )
         ]

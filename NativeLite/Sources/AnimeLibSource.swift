@@ -165,12 +165,13 @@ struct AnimeLibSource {
 
     func resolveStreams(
         for players: [PlayerEntry],
+        includeKodikFallback: Bool = false,
         onLinks: @Sendable ([MediaLink]) -> Void,
         onRegionDenial: @escaping @Sendable () -> Void = {}
     ) async -> [MediaLink] {
         var collected: [MediaLink] = []
 
-        // 1. Direct AnimeLib video entries (if present)
+        // 1. Direct AnimeLib Full HD video entries (preferred; non-Kodik)
         let directPlayers = players.filter { $0.player?.caseInsensitiveCompare("Animelib") == .orderedSame }
         if !directPlayers.isEmpty, let servers = try? await videoServers(), !servers.isEmpty {
             var directLinks: [MediaLink] = []
@@ -197,7 +198,8 @@ struct AnimeLibSource {
             }
         }
 
-        // 2. Multi-voice Kodik entries hosted inside AnimeLib
+        // 2. Skip 720p Kodik mirror entries by default so AnimeLib doesn't duplicate Kodik.
+        guard includeKodikFallback else { return collected }
         var seenVoices = Set<String>()
         var kodikEmbeds: [(url: URL, voice: String)] = []
         for player in players {

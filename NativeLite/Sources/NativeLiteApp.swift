@@ -72,7 +72,7 @@ private struct LibraryScreen: View {
     @AppStorage("veoveo-enabled") private var veoVeoEnabled = true
     @AppStorage("hdvb-enabled") private var hdvbEnabled = true
     @AppStorage("vibix-enabled") private var vibixEnabled = true
-    @AppStorage("zetflixdb-enabled") private var zetflixDBEnabled = true
+    @AppStorage("zetflixdb-enabled") private var zetflixDBEnabled = false
     @AppStorage("hdrezka-enabled") private var hdRezkaEnabled = true
     @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://hdrzk.org"
     @AppStorage("filmix-enabled") private var filmixEnabled = true

@@ -262,7 +262,7 @@ struct OnlineResolver {
         var veoVeoEnabled: Bool = true
         var hdvbEnabled: Bool = true
         var vibixEnabled: Bool = true
-        var zetflixDBEnabled: Bool = true
+        var zetflixDBEnabled: Bool = false
         var hdRezkaEnabled: Bool = true
         var hdRezkaMirror: String = ""
         var hdRezkaCookies: String = ""
@@ -446,12 +446,14 @@ struct OnlineResolver {
                                 SourceDiscoveryLog.current?.missingIdentity()
                                 return ("Vibix", [], nil)
                             }
-                            if let cached = await OnlineSessionCache.shared.getVibix(key: imdb) {
+                            let kp = await VeoVeoCatalogIndex.shared.kinopoiskID(imdbID: imdb)
+                            let cacheKey = kp ?? imdb
+                            if let cached = await OnlineSessionCache.shared.getVibix(key: cacheKey) {
                                 return ("Vibix", cached, nil)
                             }
-                            let links = await VibixSource.resolve(imdbID: imdb)
+                            let links = await VibixSource.resolve(imdbID: imdb, kinopoiskID: kp)
                             SourceDiscoveryLog.current?.results(links.count)
-                            if !links.isEmpty { await OnlineSessionCache.shared.setVibix(links, key: imdb) }
+                            if !links.isEmpty { await OnlineSessionCache.shared.setVibix(links, key: cacheKey) }
                             return ("Vibix", links, nil)
                         }
                     }
@@ -1045,7 +1047,10 @@ struct OnlineResolver {
         do {
             let players = try await source.players(episodeID: ep.id)
             guard !players.isEmpty else { return ("AnimeLib", [], nil) }
-            _ = await source.resolveStreams(for: players, onLinks: onLinks, onRegionDenial: onRegionDenial)
+            let resolved = await source.resolveStreams(for: players, includeKodikFallback: false, onLinks: onLinks, onRegionDenial: onRegionDenial)
+            if resolved.isEmpty {
+                trace?.notApplicable()
+            }
         } catch {
             trace?.failure(error)
         }
