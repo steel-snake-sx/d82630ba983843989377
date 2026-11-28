@@ -548,6 +548,16 @@ final class OnlineSourcesTests: XCTestCase {
         let config = OnlineResolver.Configuration()
         XCTAssertTrue(config.animeLibEnabled)
         XCTAssertTrue(config.veoVeoEnabled)
+        XCTAssertTrue(config.hdvbEnabled)
+        XCTAssertTrue(config.vibixEnabled)
+        XCTAssertTrue(config.zetflixDBEnabled)
         XCTAssertTrue(config.vidSrcEnabled)
+        XCTAssertTrue(config.vidLinkEnabled)
+        XCTAssertTrue(config.videasyEnabled)
+    }
+
+    func testZetflixDBKinopoiskEncoding() {
+        XCTAssertEqual(ZetflixDBSource.encodeKinopoiskID("301"), "xMDM")
+        XCTAssertNil(ZetflixDBSource.encodeKinopoiskID("abc"))
     }
 }

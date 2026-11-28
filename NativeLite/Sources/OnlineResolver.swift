@@ -122,10 +122,15 @@ actor OnlineSessionCache {
     private var cdnPlaylists: [String: CachedEntry<CDNVideoHubPlayerSource.Playlist>] = [:]
     private var collapsResults: [String: CachedEntry<CollapsSource.Result>] = [:]
     private var veoVeoEpisodes: [String: CachedEntry<[VeoVeoSource.EpisodeItem]>] = [:]
+    private var hdvbLinks: [String: CachedEntry<[MediaLink]>] = [:]
+    private var vibixLinks: [String: CachedEntry<[MediaLink]>] = [:]
+    private var zetflixDBLinks: [String: CachedEntry<[MediaLink]>] = [:]
     private var hdRezkaMatches: [String: CachedEntry<HDRezkaCachedMatch>] = [:]
     private var aniLibriaEpisodes: [String: CachedEntry<[AniLibriaSource.Episode]>] = [:]
     private var animeLibEpisodes: [String: CachedEntry<[AnimeLibSource.EpisodeEntry]>] = [:]
     private var vidSrcLinks: [String: CachedEntry<[MediaLink]>] = [:]
+    private var vidLinkLinks: [String: CachedEntry<[MediaLink]>] = [:]
+    private var videasyLinks: [String: CachedEntry<[MediaLink]>] = [:]
     private var anixartReleases: [String: CachedEntry<Int>] = [:]
     private var filmixPosts: [String: CachedEntry<FilmixSource.PostResponse>] = [:]
     private var jacRedResults: [String: CachedEntry<[MediaLink]>] = [:]
@@ -200,6 +205,21 @@ actor OnlineSessionCache {
     func getVeoVeo(key: String) -> [VeoVeoSource.EpisodeItem]? { fresh(&veoVeoEpisodes, key: key) }
     func setVeoVeo(_ value: [VeoVeoSource.EpisodeItem], key: String) { store(&veoVeoEpisodes, key: key, value: value) }
 
+    func getHDVB(key: String) -> [MediaLink]? { fresh(&hdvbLinks, key: key) }
+    func setHDVB(_ value: [MediaLink], key: String) { store(&hdvbLinks, key: key, value: value) }
+
+    func getVibix(key: String) -> [MediaLink]? { fresh(&vibixLinks, key: key) }
+    func setVibix(_ value: [MediaLink], key: String) { store(&vibixLinks, key: key, value: value) }
+
+    func getZetflixDB(key: String) -> [MediaLink]? { fresh(&zetflixDBLinks, key: key) }
+    func setZetflixDB(_ value: [MediaLink], key: String) { store(&zetflixDBLinks, key: key, value: value) }
+
+    func getVidLink(key: String) -> [MediaLink]? { fresh(&vidLinkLinks, key: key) }
+    func setVidLink(_ value: [MediaLink], key: String) { store(&vidLinkLinks, key: key, value: value) }
+
+    func getVideasy(key: String) -> [MediaLink]? { fresh(&videasyLinks, key: key) }
+    func setVideasy(_ value: [MediaLink], key: String) { store(&videasyLinks, key: key, value: value) }
+
     func getHDRezka(key: String) -> HDRezkaCachedMatch? { fresh(&hdRezkaMatches, key: key) }
     func setHDRezka(_ value: HDRezkaCachedMatch, key: String) { store(&hdRezkaMatches, key: key, value: value) }
 
@@ -240,6 +260,9 @@ struct OnlineResolver {
         var cdnVideoHubEnabled: Bool = true
         var collapsEnabled: Bool = true
         var veoVeoEnabled: Bool = true
+        var hdvbEnabled: Bool = true
+        var vibixEnabled: Bool = true
+        var zetflixDBEnabled: Bool = true
         var hdRezkaEnabled: Bool = true
         var hdRezkaMirror: String = ""
         var hdRezkaCookies: String = ""
@@ -249,6 +272,8 @@ struct OnlineResolver {
         var aniLibriaEnabled: Bool = true
         var animeLibEnabled: Bool = true
         var vidSrcEnabled: Bool = true
+        var vidLinkEnabled: Bool = true
+        var videasyEnabled: Bool = true
         var kodikToken: String = ""
         var jacRedEnabled: Bool = true
         var tmdbToken: String = ""
@@ -392,6 +417,60 @@ struct OnlineResolver {
                         }
                     }
 
+                    if config.hdvbEnabled {
+                        add("HDVB") { _ in
+                            let plan = await metadata.value
+                            let imdb = directIMDb ?? plan.imdbID
+                            guard let imdb else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("HDVB", [], nil)
+                            }
+                            let s = plan.target.global?.season ?? displayed?.season
+                            let e = plan.target.global?.number ?? episode
+                            let cacheKey = "\(imdb)|\(s ?? -1)|\(e ?? -1)"
+                            if let cached = await OnlineSessionCache.shared.getHDVB(key: cacheKey) {
+                                return ("HDVB", cached, nil)
+                            }
+                            let links = await HDVBSource(session: session).resolve(imdbID: imdb, season: s, episode: e)
+                            if !links.isEmpty { await OnlineSessionCache.shared.setHDVB(links, key: cacheKey) }
+                            return ("HDVB", links, nil)
+                        }
+                    }
+
+                    if config.vibixEnabled {
+                        add("Vibix") { _ in
+                            let plan = await metadata.value
+                            let imdb = directIMDb ?? plan.imdbID
+                            guard let imdb else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("Vibix", [], nil)
+                            }
+                            if let cached = await OnlineSessionCache.shared.getVibix(key: imdb) {
+                                return ("Vibix", cached, nil)
+                            }
+                            let links = await VibixSource.resolve(imdbID: imdb)
+                            if !links.isEmpty { await OnlineSessionCache.shared.setVibix(links, key: imdb) }
+                            return ("Vibix", links, nil)
+                        }
+                    }
+
+                    if config.zetflixDBEnabled {
+                        add("ZetflixDB") { _ in
+                            let plan = await metadata.value
+                            let imdb = directIMDb ?? plan.imdbID
+                            guard let imdb else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("ZetflixDB", [], nil)
+                            }
+                            if let cached = await OnlineSessionCache.shared.getZetflixDB(key: imdb) {
+                                return ("ZetflixDB", cached, nil)
+                            }
+                            let links = await ZetflixDBSource(session: session).resolve(imdbID: imdb)
+                            if !links.isEmpty { await OnlineSessionCache.shared.setZetflixDB(links, key: imdb) }
+                            return ("ZetflixDB", links, nil)
+                        }
+                    }
+
                     if config.hdRezkaEnabled {
                         add("HDRezka") { emit in
                             let plan = await metadata.value
@@ -506,6 +585,50 @@ struct OnlineResolver {
                                 await OnlineSessionCache.shared.setVidSrc(links, key: cacheKey)
                             }
                             return ("VidSrc", links, nil)
+                        }
+                    }
+
+                    if config.vidLinkEnabled {
+                        add("VidLink") { _ in
+                            let idParts = item.id.split(separator: ":").map(String.init)
+                            let directTMDB = item.catalogTMDBID ?? (idParts.count == 3 && idParts[0] == "tmdb" ? Int(idParts[2]) : nil)
+                            let plan = await metadata.value
+                            let tmdbID = directTMDB ?? plan.target.item.catalogTMDBID
+                            guard let tmdbID, tmdbID > 0 else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("VidLink", [], nil)
+                            }
+                            let s = plan.target.global?.season ?? displayed?.season
+                            let e = plan.target.global?.number ?? episode
+                            let cacheKey = "\(tmdbID)|\(s ?? -1)|\(e ?? -1)"
+                            if let cached = await OnlineSessionCache.shared.getVidLink(key: cacheKey) {
+                                return ("VidLink", cached, nil)
+                            }
+                            let links = await VidLinkSource.resolve(tmdbID: tmdbID, season: s, episode: e)
+                            if !links.isEmpty { await OnlineSessionCache.shared.setVidLink(links, key: cacheKey) }
+                            return ("VidLink", links, nil)
+                        }
+                    }
+
+                    if config.videasyEnabled {
+                        add("Videasy") { _ in
+                            let idParts = item.id.split(separator: ":").map(String.init)
+                            let directTMDB = item.catalogTMDBID ?? (idParts.count == 3 && idParts[0] == "tmdb" ? Int(idParts[2]) : nil)
+                            let plan = await metadata.value
+                            let tmdbID = directTMDB ?? plan.target.item.catalogTMDBID
+                            guard let tmdbID, tmdbID > 0 else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("Videasy", [], nil)
+                            }
+                            let s = plan.target.global?.season ?? displayed?.season
+                            let e = plan.target.global?.number ?? episode
+                            let cacheKey = "\(tmdbID)|\(s ?? -1)|\(e ?? -1)"
+                            if let cached = await OnlineSessionCache.shared.getVideasy(key: cacheKey) {
+                                return ("Videasy", cached, nil)
+                            }
+                            let links = await VideasySource.resolve(tmdbID: tmdbID, season: s, episode: e)
+                            if !links.isEmpty { await OnlineSessionCache.shared.setVideasy(links, key: cacheKey) }
+                            return ("Videasy", links, nil)
                         }
                     }
 

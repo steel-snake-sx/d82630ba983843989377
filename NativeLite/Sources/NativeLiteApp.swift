@@ -70,12 +70,17 @@ private struct LibraryScreen: View {
     @AppStorage("cdnvideohub-enabled") private var cdnVideoHubEnabled = true
     @AppStorage("collaps-enabled") private var collapsEnabled = true
     @AppStorage("veoveo-enabled") private var veoVeoEnabled = true
+    @AppStorage("hdvb-enabled") private var hdvbEnabled = true
+    @AppStorage("vibix-enabled") private var vibixEnabled = true
+    @AppStorage("zetflixdb-enabled") private var zetflixDBEnabled = true
     @AppStorage("hdrezka-enabled") private var hdRezkaEnabled = true
     @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://hdrzk.org"
     @AppStorage("filmix-enabled") private var filmixEnabled = true
     @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
     @AppStorage("animelib-enabled") private var animeLibEnabled = true
     @AppStorage("vidsrc-enabled") private var vidSrcEnabled = true
+    @AppStorage("vidlink-enabled") private var vidLinkEnabled = true
+    @AppStorage("videasy-enabled") private var videasyEnabled = true
     @AppStorage("jacred-enabled") private var jacRedEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
 
@@ -215,6 +220,9 @@ private struct LibraryScreen: View {
             cdnVideoHubEnabled: cdnVideoHubEnabled,
             collapsEnabled: collapsEnabled,
             veoVeoEnabled: veoVeoEnabled,
+            hdvbEnabled: hdvbEnabled,
+            vibixEnabled: vibixEnabled,
+            zetflixDBEnabled: zetflixDBEnabled,
             hdRezkaEnabled: hdRezkaEnabled,
             hdRezkaMirror: hdRezkaMirror,
             hdRezkaCookies: hdRezkaCookieOrigin == selectedHDRezkaOrigin ? hdRezkaCookies : "",
@@ -224,6 +232,8 @@ private struct LibraryScreen: View {
             aniLibriaEnabled: aniLibriaEnabled,
             animeLibEnabled: animeLibEnabled,
             vidSrcEnabled: vidSrcEnabled,
+            vidLinkEnabled: vidLinkEnabled,
+            videasyEnabled: videasyEnabled,
             kodikToken: kodikToken,
             jacRedEnabled: jacRedEnabled
         )
@@ -584,7 +594,17 @@ private struct LibraryScreen: View {
                 UXRule()
                 sourceSettingsLink("VeoVeo", isOn: $veoVeoEnabled, color: .indigo) { EmptyView() }
                 UXRule()
+                sourceSettingsLink("HDVB", isOn: $hdvbEnabled, color: .cyan) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("Vibix", isOn: $vibixEnabled, color: .mint) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("ZetflixDB", isOn: $zetflixDBEnabled, color: .yellow) { EmptyView() }
+                UXRule()
                 sourceSettingsLink("VidSrc (ENG)", isOn: $vidSrcEnabled, color: .teal) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("VidLink (ENG)", isOn: $vidLinkEnabled, color: .teal) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("Videasy (ENG)", isOn: $videasyEnabled, color: .teal) { EmptyView() }
                 UXRule()
                 sourceSettingsLink("Filmix", isOn: $filmixEnabled, color: .orange) { filmixSettings }
             }

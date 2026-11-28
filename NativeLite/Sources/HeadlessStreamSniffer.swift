@@ -25,10 +25,15 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
 
     static func captureM3U8(from url: URL, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
         let sniffer = HeadlessStreamSniffer()
-        return await sniffer.run(url: url, timeoutSeconds: timeoutSeconds)
+        return await sniffer.run(url: url, html: nil, timeoutSeconds: timeoutSeconds)
     }
 
-    private func run(url: URL, timeoutSeconds: TimeInterval) async -> CapturedStream? {
+    static func captureM3U8(html: String, baseURL: URL, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
+        let sniffer = HeadlessStreamSniffer()
+        return await sniffer.run(url: baseURL, html: html, timeoutSeconds: timeoutSeconds)
+    }
+
+    private func run(url: URL, html: String?, timeoutSeconds: TimeInterval) async -> CapturedStream? {
         let scheme = url.scheme ?? "https"
         let host = url.host ?? ""
         targetOrigin = "\(scheme)://\(host)"
@@ -37,7 +42,7 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 self.continuation = continuation
-                self.startWebView(url: url, timeoutSeconds: timeoutSeconds)
+                self.startWebView(url: url, html: html, timeoutSeconds: timeoutSeconds)
             }
         } onCancel: {
             Task { @MainActor in
@@ -46,7 +51,7 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         }
     }
 
-    private func startWebView(url: URL, timeoutSeconds: TimeInterval) {
+    private func startWebView(url: URL, html: String?, timeoutSeconds: TimeInterval) {
         let contentController = WKUserContentController()
         contentController.add(self, name: Self.handlerName)
         contentController.addUserScript(WKUserScript(
@@ -66,9 +71,13 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         wv.navigationDelegate = self
         self.webView = wv
 
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
-        req.setValue(targetReferer, forHTTPHeaderField: "Referer")
-        wv.load(req)
+        if let html {
+            wv.loadHTMLString(html, baseURL: url)
+        } else {
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
+            req.setValue(targetReferer, forHTTPHeaderField: "Referer")
+            wv.load(req)
+        }
 
         timeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))

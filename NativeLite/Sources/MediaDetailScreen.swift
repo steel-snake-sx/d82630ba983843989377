@@ -115,9 +115,11 @@ struct MediaDetailScreen: View {
         var needsResolution: Bool {
             stremioID != nil || mappedAddons || personalID != nil || publicMedia || catalog
                 || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled || onlineConfig.veoVeoEnabled
+                || onlineConfig.hdvbEnabled || onlineConfig.vibixEnabled || onlineConfig.zetflixDBEnabled
                 || onlineConfig.hdRezkaEnabled || onlineConfig.filmixEnabled
                 || onlineConfig.anixartKodikEnabled || onlineConfig.aniLibriaEnabled || onlineConfig.animeLibEnabled
-                || onlineConfig.vidSrcEnabled || onlineConfig.jacRedEnabled || !onlineConfig.kodikToken.isEmpty || imdbID != nil
+                || onlineConfig.vidSrcEnabled || onlineConfig.vidLinkEnabled || onlineConfig.videasyEnabled
+                || onlineConfig.jacRedEnabled || !onlineConfig.kodikToken.isEmpty || imdbID != nil
         }
     }
 
