@@ -48,6 +48,27 @@ final class MediaSkipTests: XCTestCase {
         XCTAssertFalse(MediaSkipPreferences(openingMode: .off, endingMode: .off, accuracy: .extended).usesExternalSegments)
     }
 
+    func testSkipDBRejectsAdjustedDifferentEpisodesAndMissingDuration() throws {
+        let target = try XCTUnwrap(SkipDBSource.Target(.init(type: "series", itemID: "tt1234567:2:4")))
+        let body = #"""
+        {"imdb_id":"tt1234567","season":2,"episode":4,"segments":{
+          "intro":{"start_ms":15000,"end_ms":84000,"match":"exact","adjusted":false,"offset_ms":0,"confidence":0.9},
+          "recap":{"start_ms":0,"end_ms":15000,"match":"exact","adjusted":false,"offset_ms":-2100,"confidence":0.9},
+          "outro":{"start_ms":1330000,"end_ms":1400000,"match":"agnostic","adjusted":false,"offset_ms":0,"confidence":0.9}
+        }}
+        """#
+        let segments = try SkipDBSource.decode(Data(body.utf8), target: target, milliseconds: 1_400_000)
+        XCTAssertEqual(ReferenceSkipSegment.applicable(segments, duration: 1400).map(\.kind), [.opening])
+        XCTAssertTrue(ReferenceSkipSegment.applicable(segments, duration: 1400.01).isEmpty)
+        let shifted = body.replacingOccurrences(of: #""adjusted":false,"offset_ms":0"#,
+                                                with: #""adjusted":true,"offset_ms":0"#)
+        XCTAssertTrue(try SkipDBSource.decode(Data(shifted.utf8), target: target, milliseconds: 1_400_000).isEmpty)
+        let wrong = body.replacingOccurrences(of: #""episode":4"#, with: #""episode":1"#)
+        XCTAssertTrue(try SkipDBSource.decode(Data(wrong.utf8), target: target, milliseconds: 1_400_000).isEmpty)
+        XCTAssertNil(SkipDBSource.Target(.init(type: "series", itemID: "tt1234567:0:1")))
+        XCTAssertNil(SkipDBSource.Target(.init(type: "series", itemID: "kitsu:12:4")))
+    }
+
     private let stream = "https://media.example/episode-1/1080.m3u8?token=original"
     private let lowerQuality = "https://media.example/episode-1/720.m3u8"
 

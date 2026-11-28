@@ -87,6 +87,7 @@ struct YouTubePlayerView: View {
     @State private var subtitleLookupEmpty = false
     @State private var subtitleLookupUnavailable = false
     @State private var unavailableSubtitle: ExternalSubtitle?
+    @State private var subtitleLoadAttempt = 0
     @State private var searchedSubtitleVariant: String?
     @State private var subtitleLanguageOverride: ExternalSubtitleLanguage?
     @State private var videoZoom: PlayerZoom?
@@ -104,7 +105,12 @@ struct YouTubePlayerView: View {
 
     private struct SkipLookupKey: Equatable {
         let variant: String
-        let duration: Double
+        let milliseconds: Int64
+    }
+
+    private struct SubtitleLoadKey: Equatable {
+        let selection: ExternalSubtitle?
+        let attempt: Int
     }
 
     init(item: PlayerLaunchItem,
@@ -142,15 +148,11 @@ struct YouTubePlayerView: View {
 
     private var playerTasks: some View {
         episodeEvents
-            .task(id: playback.externalSubtitle) { await showExternalSubtitle(playback.externalSubtitle) }
+            .task(id: SubtitleLoadKey(selection: playback.externalSubtitle, attempt: subtitleLoadAttempt)) {
+                await showExternalSubtitle(playback.externalSubtitle)
+            }
             .task(id: skipLookupKey, priority: .utility) {
-                guard let key = skipLookupKey, let lookup = item.context?.metadataLookup else { return }
-                let source = playback.variant
-                let plan = await lookup.load(session: session)
-                guard !Task.isCancelled, let release = plan.release,
-                      let segments = try? await AniSkipSource(session: session).segments(for: release, duration: key.duration),
-                      !Task.isCancelled, skipLookupKey == key else { return }
-                playback.setReferenceSkipSegments(segments, for: source)
+                if let key = skipLookupKey { await findSkipSegments(key) }
             }
             .task(id: activeItemID) {
                 presentedVideoSize = .zero
@@ -215,13 +217,34 @@ struct YouTubePlayerView: View {
     }
 
     private var skipLookupKey: SkipLookupKey? {
-        let duration = playback.times.duration
         guard skipPreferences.usesExternalSegments, playback.canUseReferenceSkipSegments,
-              let lookup = item.context?.metadataLookup,
-              PlaybackDiscoveryTarget.isReleaseCard(lookup.item) || lookup.item.anime == true,
-              duration.isFinite, duration > 0 else { return nil }
-        // Round only the request key; the actual duration is checked again at use.
-        return .init(variant: playback.variant.id, duration: max(1, duration.rounded()))
+              let context = item.context,
+              context.metadataLookup != nil || context.subtitleVideo.flatMap(SkipDBSource.Target.init) != nil,
+              let milliseconds = ReferenceSkipSegment.Evidence.milliseconds(playback.times.duration),
+              milliseconds > 0 else { return nil }
+        return .init(variant: playback.variant.id, milliseconds: milliseconds)
+    }
+
+    private func findSkipSegments(_ key: SkipLookupKey) async {
+        guard let context = item.context else { return }
+        let source = playback.variant
+        let duration = Double(key.milliseconds) / 1000
+        var segments: [ReferenceSkipSegment] = []
+        let direct = context.subtitleVideo.flatMap(SkipDBSource.Target.init)
+        let isAnime = PlaybackDiscoveryTarget.isReleaseCard(context.item) || context.item.anime == true
+        let plan = if isAnime || direct == nil { await context.metadataLookup?.load(session: session) }
+                   else { nil as PlaybackDiscoveryPlan? }
+        guard !Task.isCancelled, skipLookupKey == key else { return }
+        if let release = plan?.release {
+            segments = (try? await AniSkipSource(session: session).segments(for: release, duration: duration)) ?? []
+        }
+        guard !Task.isCancelled, skipLookupKey == key else { return }
+        if ReferenceSkipSegment.applicable(segments, duration: duration).isEmpty,
+           let target = direct ?? plan?.subtitleVideos.compactMap(SkipDBSource.Target.init).first {
+            segments = (try? await SkipDBSource(session: session).segments(for: target, milliseconds: key.milliseconds)) ?? []
+        }
+        guard !Task.isCancelled, skipLookupKey == key else { return }
+        playback.setReferenceSkipSegments(segments, for: source)
     }
 
     private var nextMode: MediaSkipMode { NextEpisodeSettings.mode(nextModeValue, fallback: legacyAutoNext) }
@@ -1027,7 +1050,10 @@ struct YouTubePlayerView: View {
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
                 if let unavailableSubtitle, playback.externalSubtitle == unavailableSubtitle {
-                    Text("Не удалось загрузить выбранную дорожку.").foregroundStyle(.secondary)
+                    Section {
+                        Text("Не удалось загрузить выбранную дорожку.").foregroundStyle(.secondary)
+                        Button("Загрузить дорожку снова") { subtitleLoadAttempt += 1 }
+                    }
                 }
                 if canFindSubtitles {
                     Section("Внешние субтитры") {
@@ -1099,7 +1125,8 @@ struct YouTubePlayerView: View {
                     if hasPreviousEpisode {
                         Button("Предыдущая серия") { stepEpisode(next: false) }
                     }
-                    if playback.variant.skipMetadata != nil || item.context?.metadataLookup != nil {
+                    if playback.variant.skipMetadata != nil || item.context?.metadataLookup != nil ||
+                        item.context?.subtitleVideo.flatMap(SkipDBSource.Target.init) != nil {
                         MediaSkipAccuracyPicker(accuracy: $mediaSkipAccuracy)
                         PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
                                                  delay: $openingSkipDelay, delays: MediaSkipMode.delays)

@@ -56,7 +56,7 @@ struct MediaSkipPreferences: Equatable {
 
 enum MediaSkipAccuracy: String, CaseIterable {
     static let key = "player-media-skip-accuracy-v1"
-    static let explanation = "Одинаковая длительность не гарантирует одинаковый монтаж. Строгий — только подтверждённая версия; сбалансированный — кнопка для совпадения по эпизоду и длительности; расширенный допускает и автопропуск таких меток."
+    static let explanation = "Одинаковая длительность не гарантирует одинаковый монтаж. Строгий — только подтверждённая версия; сбалансированный — кнопка для совпадения по эпизоду и длительности; расширенный допускает и автопропуск таких меток. Допуск: AniSkip — 1 с, SkipDB — 2 с."
     case strict, balanced, extended
 
     func allowsAutomaticSkip(confirmed: Bool) -> Bool { confirmed || self == .extended }
@@ -73,13 +73,42 @@ enum MediaSkipAccuracy: String, CaseIterable {
 /// Only built by a provider queried with verified work and episode coordinates.
 /// A reference length belongs to an individual submission, not to the lookup.
 struct ReferenceSkipSegment: Hashable, Sendable {
+    enum Evidence: Hashable, Sendable {
+        case referenceDuration(Double)
+        case providerDurationMatch(requestMilliseconds: Int64)
+
+        func matches(_ duration: Double) -> Bool {
+            switch self {
+            case .referenceDuration(let reference):
+                abs(reference - duration) <= 1
+            case .providerDurationMatch(let request):
+                Self.milliseconds(duration) == request
+            }
+        }
+
+        static func milliseconds(_ duration: Double) -> Int64? {
+            guard duration.isFinite, (0..<1_000_000).contains(duration) else { return nil }
+            return Int64((duration * 1_000).rounded())
+        }
+    }
+
     let interval: MediaSkipInterval
-    let duration: Double
+    let evidence: Evidence
+
+    init(interval: MediaSkipInterval, duration: Double) {
+        self.interval = interval
+        evidence = .referenceDuration(duration)
+    }
+
+    init(interval: MediaSkipInterval, matchedRequest: Int64) {
+        self.interval = interval
+        evidence = .providerDurationMatch(requestMilliseconds: matchedRequest)
+    }
 
     static func applicable(_ segments: [Self], duration: Double) -> [MediaSkipInterval] {
         guard duration.isFinite, duration > 0 else { return [] }
         let matched = Set(segments.filter {
-            abs($0.duration - duration) <= 1 && $0.interval.fits(within: duration)
+            $0.evidence.matches(duration) && $0.interval.fits(within: duration)
         }.map(\.interval))
         let unambiguous = Dictionary(grouping: matched, by: \.kind).values
             .filter { $0.count == 1 }.compactMap(\.first).sorted { $0.start < $1.start }
