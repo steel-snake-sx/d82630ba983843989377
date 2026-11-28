@@ -491,7 +491,8 @@ struct YouTubePlayerView: View {
             transport
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             if playback.isBuffering {
-                ProgressView().tint(.white).allowsHitTesting(false)
+                ProgressView().tint(.white).offset(y: PlayerUXRules.transportTargetSize * 0.8)
+                    .allowsHitTesting(false)
                     .accessibilityLabel("Буферизация")
             }
 
@@ -583,6 +584,16 @@ struct YouTubePlayerView: View {
     private var playbackTarget: some View {
         Color.clear
             .frame(width: PlayerUXRules.transportTargetSize, height: PlayerUXRules.transportTargetSize)
+            .overlay {
+                if controlsVisible {
+                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 29, weight: .semibold))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.black.opacity(0.60), in: Circle())
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
             .contentShape(Rectangle())
             .gesture(playerTaps(midX: PlayerUXRules.transportTargetSize / 2) { _ in togglePlayback() })
             .accessibilityElement()

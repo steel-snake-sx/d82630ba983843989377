@@ -461,12 +461,16 @@ final class UXScreenTests: XCTestCase {
 
         center.tap()
         expect("visible center starts playback") { controls.exists && toggle.label == "Пауза" }
+        capture("transport-\(orientation)-visible-playing")
         revealPlayerControls(in: app)
         expect("controls hide while playing") { !controls.exists }
+        capture("transport-\(orientation)-hidden-playing")
         center.tap()
         expect("hidden center pauses playback and reveals controls") { controls.exists && toggle.label == "Воспроизвести" }
+        capture("transport-\(orientation)-visible-paused")
         revealPlayerControls(in: app)
         expect("controls hide while paused") { !controls.exists }
+        capture("transport-\(orientation)-hidden-paused")
         center.tap()
         expect("hidden center resumes playback without revealing controls") { !controls.exists && toggle.label == "Пауза" }
         revealPlayerControls(in: app)
