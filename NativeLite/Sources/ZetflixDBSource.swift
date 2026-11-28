@@ -24,7 +24,7 @@ struct ZetflixDBSource {
         }
 
         guard let targetURL = embedURL,
-              let captured = await HeadlessStreamSniffer.captureM3U8(from: targetURL, timeoutSeconds: 12) else {
+              let captured = await HeadlessStreamSniffer.captureM3U8(from: targetURL, referer: "\(Self.cdnLookupHost)/", timeoutSeconds: 14) else {
             return []
         }
         return [

@@ -31,8 +31,8 @@ struct HDVBSource {
             ]
         }
 
-        // Fallback to HeadlessStreamSniffer on the iframe
-        if let captured = await HeadlessStreamSniffer.captureM3U8(from: iframeURL, timeoutSeconds: 12) {
+        // Fallback to HeadlessStreamSniffer on the iframe with tartugi Referer
+        if let captured = await HeadlessStreamSniffer.captureM3U8(from: iframeURL, referer: "\(Self.cdnLookupHost)/", timeoutSeconds: 14) {
             return [
                 MediaLink(
                     title: "HDVB · HLS",

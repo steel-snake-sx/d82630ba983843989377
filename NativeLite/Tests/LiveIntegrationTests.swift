@@ -32,9 +32,17 @@ final class LiveIntegrationTests: XCTestCase {
         await OnlineSessionCache.shared.setCollaps(reference, imdbID: imdbID)
         var options = OnlineResolver.Configuration()
         options.cdnVideoHubEnabled = false
+        options.veoVeoEnabled = false
+        options.hdvbEnabled = false
+        options.vibixEnabled = false
+        options.zetflixDBEnabled = false
         options.hdRezkaEnabled = false
         options.filmixEnabled = false
         options.anixartKodikEnabled = false
+        options.animeLibEnabled = false
+        options.vidSrcEnabled = false
+        options.vidLinkEnabled = false
+        options.videasyEnabled = false
         options.jacRedEnabled = false
         let item = LibraryItem(id: "mal:anime:50608", title: "Tokyo Revengers: Christmas Showdown",
                                kind: .series, anime: true, year: 2023, episodeCount: 13)
@@ -483,5 +491,68 @@ final class LiveIntegrationTests: XCTestCase {
         let kept = DisplayQualityFilter.apply(all, settings: settings, source: \.s, voice: \.v, quality: \.q, url: \.u)
         let sourcesKept = Set(kept.map(\.s))
         XCTAssertEqual(sourcesKept, ["HDRezka", "Kodik", "AniLibria", "Collaps"])
+    }
+
+    @MainActor
+    func testLiveLampacNewSourcesIronManAndFrieren() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+
+        // 1. CDNVideoHub (Iron Man tt0371746)
+        let cdnPlaylist = try await CDNVideoHubPlayerSource(session: session).playlist(imdbID: "tt0371746")
+        let cdnCount = cdnPlaylist?.items.count ?? 0
+        var cdnResolved: [MediaLink] = []
+        if let firstItem = cdnPlaylist?.items.first {
+            cdnResolved = await CDNVideoHubPlayerSource(session: session).resolveStreams(for: [firstItem])
+        }
+        print("LIVE-CHECK CDNVideoHub tt0371746: items=\(cdnCount) links=\(cdnResolved.count) sample=\(cdnResolved.first?.url ?? "-")")
+        XCTAssertFalse(cdnResolved.isEmpty, "CDNVideoHub must resolve Iron Man stream with Origin/Referer headers")
+
+        // 2. VeoVeo (Iron Man tt0371746)
+        let veo = VeoVeoSource(session: session)
+        let veoMovieID = try await veo.resolveMovieID(imdbID: "tt0371746")
+        var veoLinks: [MediaLink] = []
+        if let veoMovieID {
+            let eps = try await veo.fetchEpisodes(movieID: veoMovieID)
+            veoLinks = await veo.links(from: eps, season: nil, episode: nil)
+        }
+        print("LIVE-CHECK VeoVeo tt0371746: movieID=\(veoMovieID ?? -1) links=\(veoLinks.count) sample=\(veoLinks.first?.url ?? "-")")
+        XCTAssertFalse(veoLinks.isEmpty, "VeoVeo must resolve Iron Man stream")
+
+        // 3. AnimeLib (Frieren)
+        let animeLib = AnimeLibSource(session: session)
+        let animeEntries = try await animeLib.search(query: "Frieren")
+        var animePlayerCount = 0
+        if let slug = animeEntries.first?.slug_url {
+            let eps = try await animeLib.episodes(slugURL: slug)
+            if let ep = eps.first {
+                animePlayerCount = (try? await animeLib.players(episodeID: ep.id).count) ?? 0
+            }
+        }
+        print("LIVE-CHECK AnimeLib Frieren: entries=\(animeEntries.count) players=\(animePlayerCount)")
+        XCTAssertGreaterThan(animePlayerCount, 0, "AnimeLib must find Frieren players")
+
+        // 4. HDVB (Iron Man tt0371746 via HeadlessStreamSniffer)
+        let hdvbLinks = await HDVBSource(session: session).resolve(imdbID: "tt0371746", season: nil, episode: nil)
+        print("LIVE-CHECK HDVB tt0371746: links=\(hdvbLinks.count) sample=\(hdvbLinks.first?.url ?? "-")")
+
+        // 5. Vibix (Iron Man tt0371746 via HeadlessStreamSniffer)
+        let vibixLinks = await VibixSource.resolve(imdbID: "tt0371746")
+        print("LIVE-CHECK Vibix tt0371746: links=\(vibixLinks.count) sample=\(vibixLinks.first?.url ?? "-")")
+
+        // 6. ZetflixDB (Iron Man tt0371746 via HeadlessStreamSniffer)
+        let zetLinks = await ZetflixDBSource(session: session).resolve(imdbID: "tt0371746")
+        print("LIVE-CHECK ZetflixDB tt0371746: links=\(zetLinks.count) sample=\(zetLinks.first?.url ?? "-")")
+
+        // 7-9. ENG sources (Iron Man tmdb 1726)
+        let vidSrcLinks = await VidSrcSource.resolve(tmdbID: 1726, season: nil, episode: nil)
+        print("LIVE-CHECK VidSrc tmdb1726: links=\(vidSrcLinks.count) sample=\(vidSrcLinks.first?.url ?? "-")")
+        let vidLinkLinks = await VidLinkSource.resolve(tmdbID: 1726, season: nil, episode: nil)
+        print("LIVE-CHECK VidLink tmdb1726: links=\(vidLinkLinks.count) sample=\(vidLinkLinks.first?.url ?? "-")")
+        let videasyLinks = await VideasySource.resolve(tmdbID: 1726, season: nil, episode: nil)
+        print("LIVE-CHECK Videasy tmdb1726: links=\(videasyLinks.count) sample=\(videasyLinks.first?.url ?? "-")")
+
+        let jsCapturedTotal = hdvbLinks.count + vibixLinks.count + zetLinks.count + vidSrcLinks.count + vidLinkLinks.count + videasyLinks.count
+        XCTAssertGreaterThan(jsCapturedTotal, 0, "At least one HeadlessStreamSniffer source should capture a live stream on iOS 18 Simulator")
     }
 }

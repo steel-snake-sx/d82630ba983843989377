@@ -1,11 +1,13 @@
 import Foundation
+import Network
 import UIKit
 import WebKit
 
-/// Offscreen `WKWebView` JS-interceptor for embed players (such as VidSrc / VidLink / Vibix)
+/// Offscreen `WKWebView` JS-interceptor for embed players (HDVB, Vibix, ZetflixDB, VidSrc, VidLink, Videasy)
 /// that dynamically assemble `.m3u8` / `.mp4` stream URLs in client-side JavaScript.
-/// Hooks `fetch`, `XMLHttpRequest`, and `HTMLMediaElement.src` across all frames,
-/// auto-clicks play buttons, and returns the first captured HLS stream URL.
+/// Hooks `fetch` (URL + response text), `XMLHttpRequest` (URL + `responseText`), and `HTMLMediaElement.src`
+/// across all frames, routes through local Xray HTTP proxy when active, auto-clicks play controls,
+/// and returns the first captured stream URL.
 @MainActor
 final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     struct CapturedStream: Sendable {
@@ -24,21 +26,21 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
     private static let handlerName = "streamSniffer"
     private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    static func captureM3U8(from url: URL, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
+    static func captureM3U8(from url: URL, referer: String? = nil, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
         let sniffer = HeadlessStreamSniffer()
-        return await sniffer.run(url: url, html: nil, timeoutSeconds: timeoutSeconds)
+        return await sniffer.run(url: url, html: nil, referer: referer, timeoutSeconds: timeoutSeconds)
     }
 
-    static func captureM3U8(html: String, baseURL: URL, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
+    static func captureM3U8(html: String, baseURL: URL, referer: String? = nil, timeoutSeconds: TimeInterval = 12) async -> CapturedStream? {
         let sniffer = HeadlessStreamSniffer()
-        return await sniffer.run(url: baseURL, html: html, timeoutSeconds: timeoutSeconds)
+        return await sniffer.run(url: baseURL, html: html, referer: referer, timeoutSeconds: timeoutSeconds)
     }
 
-    private func run(url: URL, html: String?, timeoutSeconds: TimeInterval) async -> CapturedStream? {
+    private func run(url: URL, html: String?, referer: String?, timeoutSeconds: TimeInterval) async -> CapturedStream? {
         let scheme = url.scheme ?? "https"
         let host = url.host ?? ""
         targetOrigin = "\(scheme)://\(host)"
-        targetReferer = "\(targetOrigin)/"
+        targetReferer = referer ?? "\(targetOrigin)/"
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -63,7 +65,15 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
-        config.websiteDataStore = .nonPersistent()
+        let store = WKWebsiteDataStore.nonPersistent()
+        if XrayCoreService.shared.isRunning,
+           let port = XrayCoreService.shared.activeHTTPPort,
+           let nwPort = NWEndpoint.Port(rawValue: port) {
+            store.proxyConfigurations = [
+                ProxyConfiguration(httpConnectProxy: .hostPort(host: .ipv4(.loopback), port: nwPort))
+            ]
+        }
+        config.websiteDataStore = store
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
@@ -138,8 +148,13 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
 
     private static func normalizedStreamURL(_ raw: String) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\/", with: "/")
         if text.hasPrefix("//") { text = "https:" + text }
-        guard text.lowercased().contains(".m3u8"),
+        let lower = text.lowercased()
+        guard (lower.contains(".m3u8") || lower.contains(".mp4")),
+              !lower.contains("pixel.png"),
+              !lower.contains("adfox"),
+              !lower.contains("/v/") ,
               let url = httpsURL(text) else { return nil }
         return url.absoluteString
     }
@@ -151,9 +166,23 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
 
       function report(u) {
         try {
-          if (typeof u === 'string' && u.toLowerCase().indexOf('.m3u8') !== -1) {
-            window.webkit.messageHandlers.streamSniffer.postMessage(u);
+          if (typeof u !== 'string') return;
+          const clean = u.replace(/\\\\\\//g, '/');
+          const lower = clean.toLowerCase();
+          if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('.mp4') !== -1) {
+            window.webkit.messageHandlers.streamSniffer.postMessage(clean);
           }
+        } catch (e) {}
+      }
+
+      function scanText(text) {
+        try {
+          if (typeof text !== 'string' || text.length < 10 || text.length > 2000000) return;
+          const normalized = text.replace(/\\\\\\//g, '/');
+          const m3u8 = normalized.match(/https?:\\/\\/[^\\s"'<>]+\\.m3u8[^\\s"'<>]*/i);
+          if (m3u8 && m3u8[0]) { report(m3u8[0]); return; }
+          const mp4 = normalized.match(/https?:\\/\\/[^\\s"'<>]+\\.mp4[^\\s"'<>]*/i);
+          if (mp4 && mp4[0]) { report(mp4[0]); }
         } catch (e) {}
       }
 
@@ -165,7 +194,12 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
             report(url);
           } catch (e) {}
           return origFetch.apply(this, arguments).then(function(resp) {
-            try { if (resp && resp.url) report(resp.url); } catch (e) {}
+            try {
+              if (resp && resp.url) report(resp.url);
+              if (resp && resp.clone) {
+                resp.clone().text().then(scanText).catch(function() {});
+              }
+            } catch (e) {}
             return resp;
           });
         };
@@ -174,7 +208,15 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
       if (window.XMLHttpRequest) {
         const origOpen = XMLHttpRequest.prototype.open;
         XMLHttpRequest.prototype.open = function(method, url) {
-          try { report(url); } catch (e) {}
+          try {
+            report(url);
+            this.addEventListener('load', function() {
+              try {
+                if (this.responseURL) report(this.responseURL);
+                if (typeof this.responseText === 'string') scanText(this.responseText);
+              } catch (e) {}
+            });
+          } catch (e) {}
           return origOpen.apply(this, arguments);
         };
       }
@@ -197,13 +239,28 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
       const timer = setInterval(function() {
         clicks++;
         try {
-          const btn = document.querySelector('button svg') ? document.querySelector('button svg').closest('button') : null;
-          const fallback = document.querySelector('.play, [aria-label*="Play" i], button');
-          const target = btn || fallback;
-          if (target) target.click();
+          document.querySelectorAll('video, source').forEach(function(el) {
+            if (el.src) report(el.src);
+            if (el.currentSrc) report(el.currentSrc);
+          });
+          const selectors = [
+            'button svg',
+            '.play, [class*="play" i], [aria-label*="play" i]',
+            'pjsdiv',
+            '[id^="player"]',
+            'button'
+          ];
+          for (const sel of selectors) {
+            const el = document.querySelector(sel);
+            if (el) {
+              const target = el.closest ? (el.closest('button') || el) : el;
+              target.click();
+              break;
+            }
+          }
         } catch (e) {}
-        if (clicks >= 6) clearInterval(timer);
-      }, 1200);
+        if (clicks >= 10) clearInterval(timer);
+      }, 900);
     })();
     """
 }
