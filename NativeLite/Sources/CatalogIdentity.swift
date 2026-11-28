@@ -26,6 +26,32 @@ enum CatalogIdentity {
         }
     }
 
+    /// Resolve an AniLibria record with a conflicting MAL claim only when a
+    /// single Shikimori row independently agrees on release metadata and title.
+    /// A normal exact MAL match is never reassigned by this search-only pass.
+    static func alignAnimeSearchReleases(_ items: [LibraryItem]) -> [LibraryItem] {
+        let anchors = items.filter { $0.id.hasPrefix("mal:anime:") && $0.catalogShikimoriID != nil }
+        return items.map { item in
+            guard item.aniLibriaIDs?.count == 1, item.catalogShikimoriID == nil,
+                  let claim = item.year, let kind = item.kind,
+                  let count = item.episodeCount, count > 0,
+                  anchors.contains(where: { $0.id == item.id }),
+                  !anchors.contains(where: { $0.id == item.id && compatible($0, item) }) else { return item }
+            let names = titleKeys(item)
+            let qualifiedSeason = PlaybackDiscoveryTarget.explicitSeason(
+                [item.title, item.originalTitle].compactMap { $0 } + (item.alternateTitles ?? []))
+            let matches = anchors.filter { candidate in
+                guard candidate.kind == kind, candidate.year == claim, candidate.episodeCount == count,
+                      !names.isDisjoint(with: titleKeys(candidate)) else { return false }
+                let season = PlaybackDiscoveryTarget.explicitSeason(
+                    [candidate.title, candidate.originalTitle].compactMap { $0 } + (candidate.alternateTitles ?? []))
+                return qualifiedSeason == nil || season == nil || qualifiedSeason == season
+            }
+            guard Set(matches.map(\.id)).count == 1, let verified = matches.first else { return item }
+            return copy(item, id: verified.id)
+        }
+    }
+
     private static func merge(_ items: [LibraryItem]) -> [(index: Int, item: LibraryItem)] {
         // Resolve links across the whole batch. If two IMDb IDs claim a TMDB
         // work, or one IMDb ID claims two TMDB works, do not choose a winner.

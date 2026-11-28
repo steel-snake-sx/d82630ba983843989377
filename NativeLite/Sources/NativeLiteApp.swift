@@ -1442,7 +1442,8 @@ private struct LibraryScreen: View {
 
     nonisolated private static func catalogCards(base: [LibraryItem], batches: [CatalogBatch], search: String) async -> [LibraryItem] {
         guard search.isEmpty else {
-            return CatalogTitleSearch.rank(CatalogIdentity.merged(base + batches.flatMap(\.items)), query: search)
+            let rows = CatalogIdentity.alignAnimeSearchReleases(base + batches.flatMap(\.items))
+            return CatalogTitleSearch.rank(CatalogIdentity.merged(rows), query: search)
         }
         let catalogs = batches.map { CatalogIdentityShelf(id: String($0.rank), title: "", items: $0.items) }
         return CatalogIdentity.merged(base + CatalogIdentityShelf.interleaved(catalogs))

@@ -86,6 +86,22 @@ final class CatalogIdentityTests: XCTestCase {
         )]).count, 3)
     }
 
+    func testSearchReconcilesPartTimerReleaseWithConflictingMALButDoesNotJoinOtherPart() {
+        let partOne = LibraryItem(id: "mal:anime:48413", title: "Повелитель тьмы на подработке!!",
+                                  kind: .series, anime: true, year: 2022, episodeCount: 12,
+                                  alternateTitles: ["Сатана на подработке! 2"], catalogShikimoriID: 48413)
+        let partTwo = LibraryItem(id: "mal:anime:53200", title: "Повелитель тьмы на подработке!! 2",
+                                  kind: .series, anime: true, year: 2023, episodeCount: 12,
+                                  alternateTitles: ["Сатана на подработке! 3"], catalogShikimoriID: 53200)
+        let incorrect = LibraryItem(id: partTwo.id, title: "Сатана на подработке! 2",
+                                    kind: .series, anime: true, year: 2022, episodeCount: 12, aniLibriaIDs: [9210])
+        let input = [partOne, partTwo, incorrect]
+        let output = CatalogIdentity.merged(CatalogIdentity.alignAnimeSearchReleases(input))
+        XCTAssertEqual(output.map(\.id), [partOne.id, partTwo.id])
+        XCTAssertEqual(output.first?.aniLibriaIDs, [9210])
+        XCTAssertNil(output.last?.aniLibriaIDs)
+    }
+
     func testCinemetaAcceptsOnlyExplicitTypedAliasAndKeepsMetadataSeparateFromPlayback() throws {
         let feed = Data("""
             {"metas":[
