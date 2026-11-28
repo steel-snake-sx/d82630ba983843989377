@@ -377,7 +377,7 @@ final class UXScreenTests: XCTestCase {
         XCTAssertTrue(app.buttons["ux-player-side-back"].isEnabled)
         XCTAssertTrue(app.buttons["ux-player-side-forward"].isEnabled)
         XCTAssertFalse(app.buttons["ux-player-side-next"].exists)
-        checkHiddenPlaybackTap(in: app)
+        checkPlaybackTaps(in: app, orientation: "portrait")
         capture("12-player-portrait")
         let quality = app.buttons["ux-player-quality"]
         XCTAssertTrue(quality.isHittable)
@@ -396,7 +396,7 @@ final class UXScreenTests: XCTestCase {
         rotate.tap()
         let plus = app.buttons["ux-speed-rail-plus"]
         XCTAssertTrue(plus.waitForExistence(timeout: 6))
-        checkHiddenPlaybackTap(in: app)
+        checkPlaybackTaps(in: app, orientation: "landscape")
         plus.tap()
         XCTAssertTrue(app.buttons["ux-speed-rail-value"].label.contains("25"))
         capture("13-player-landscape")
@@ -437,22 +437,37 @@ final class UXScreenTests: XCTestCase {
         capture("18-player-opposite-landscape")
     }
 
-    private func checkHiddenPlaybackTap(in app: XCUIApplication) {
+    private func checkPlaybackTaps(in app: XCUIApplication, orientation: String) {
         let toggle = app.buttons["ux-player-toggle-playback"]
         XCTAssertEqual(toggle.label, "Воспроизвести")
         let center = app.coordinate(withNormalizedOffset: CGVector(
             dx: (toggle.frame.midX - app.frame.minX) / app.frame.width,
             dy: (toggle.frame.midY - app.frame.minY) / app.frame.height
         ))
-        revealPlayerControls(in: app)
-        wait(for: [expectation(for: NSPredicate { _, _ in !toggle.exists }, evaluatedWith: nil)], timeout: 4)
+
+        func expect(_ description: String, inverted: Bool = false, _ predicate: @escaping () -> Bool) {
+            let assertion = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in predicate() }, object: nil)
+            assertion.expectationDescription = "\(orientation): \(description)"
+            assertion.isInverted = inverted
+            wait(for: [assertion], timeout: inverted ? 0.8 : 6)
+        }
+
         center.tap()
+        expect("visible center starts playback") { toggle.exists && toggle.label == "Пауза" }
         revealPlayerControls(in: app)
-        wait(for: [expectation(for: NSPredicate { _, _ in toggle.exists && toggle.label == "Пауза" }, evaluatedWith: nil)], timeout: 5)
-        revealPlayerControls(in: app)
-        wait(for: [expectation(for: NSPredicate { _, _ in !toggle.exists }, evaluatedWith: nil)], timeout: 4)
+        expect("controls hide while playing") { !toggle.exists }
         center.tap()
-        wait(for: [expectation(for: NSPredicate { _, _ in toggle.exists && toggle.label == "Воспроизвести" }, evaluatedWith: nil)], timeout: 5)
+        expect("hidden center pauses playback") { toggle.exists && toggle.label == "Воспроизвести" }
+        revealPlayerControls(in: app)
+        expect("controls hide while paused") { !toggle.exists }
+        center.tap()
+        // Let the exclusive tap recognizer settle before sending a second
+        // tap to the surrounding surface.
+        expect("resuming from the center keeps controls hidden", inverted: true) { toggle.exists }
+        revealPlayerControls(in: app)
+        expect("hidden center resumed playback") { toggle.exists && toggle.label == "Пауза" }
+        center.tap()
+        expect("visible center pauses playback") { toggle.exists && toggle.label == "Воспроизвести" }
     }
 
     private func launch(theme: String, largeText: Bool = false, extraArguments: [String] = []) -> XCUIApplication {

@@ -330,7 +330,7 @@ struct YouTubePlayerView: View {
                 .scaleEffect(transform.scale)
                 .offset(transform.offset)
                 .accessibilityHidden(true)
-            gestureSurface(safe: safe)
+            gestureSurface
             PlayerSubtitleOverlay(model: playback.subtitleModel, external: playback.externalCaption,
                                   padding: (controlsVisible && !screenLocked ? 92 : 18) + safe.bottom)
                 .padding(.leading, safe.leading)
@@ -363,6 +363,13 @@ struct YouTubePlayerView: View {
             } else if playback.isBuffering {
                 ProgressView().tint(.white).allowsHitTesting(false)
                     .accessibilityLabel("Буферизация")
+            }
+            if !screenLocked, playback.failure != .playback, playback.failure != .resume {
+                let content = CGRect(x: safe.leading, y: safe.top,
+                                     width: max(0, zoom.viewport.width - safe.leading - safe.trailing),
+                                     height: max(0, zoom.viewport.height - safe.top - safe.bottom))
+                let target = PlayerUXRules.transportTarget(in: content)
+                playbackTarget.position(x: target.midX, y: target.midY)
             }
             if !switchingEpisode && (nextCountdown != nil || !screenLocked && reachedEnd && hasNextEpisode && nextMode == .manual) {
                 nextPrompt(nextCountdown)
@@ -425,17 +432,11 @@ struct YouTubePlayerView: View {
         }
     }
 
-    private func gestureSurface(safe: EdgeInsets) -> some View {
+    private var gestureSurface: some View {
         GeometryReader { geometry in
-            let content = CGRect(x: safe.leading, y: safe.top,
-                                 width: max(0, geometry.size.width - safe.leading - safe.trailing),
-                                 height: max(0, geometry.size.height - safe.top - safe.bottom))
-            let center = PlayerUXRules.transportTarget(in: content)
             Rectangle().fill(.clear).contentShape(Rectangle())
-                .gesture(playerTaps(midX: geometry.size.width / 2) { location, step in
-                    if !controlsVisible, !screenLocked, center.contains(location), playback.failure == nil {
-                        togglePlayback()
-                    } else if !screenLocked, let seekFeedback, (seekFeedback > 0) == (step > 0) {
+                .gesture(playerTaps(midX: geometry.size.width / 2) { step in
+                    if !screenLocked, let seekFeedback, (seekFeedback > 0) == (step > 0) {
                         skip(step)
                     } else {
                         toggleControls()
@@ -445,13 +446,13 @@ struct YouTubePlayerView: View {
         .accessibilityHidden(true)
     }
 
-    private func playerTaps(midX: CGFloat, singleTap: @escaping (CGPoint, Int) -> Void) -> some Gesture {
+    private func playerTaps(midX: CGFloat, singleTap: @escaping (Int) -> Void) -> some Gesture {
         SpatialTapGesture(count: 2).exclusively(before: SpatialTapGesture()).onEnded { tap in
             switch tap {
             case .first(let value):
                 if !screenLocked { skip(value.location.x < midX ? -10 : 10) }
             case .second(let value):
-                singleTap(value.location, value.location.x < midX ? -10 : 10)
+                singleTap(value.location.x < midX ? -10 : 10)
             }
         }
     }
@@ -572,15 +573,23 @@ struct YouTubePlayerView: View {
             sideTransport(next: false)
             Color.clear
                 .frame(width: PlayerUXRules.transportTargetSize, height: PlayerUXRules.transportTargetSize)
-                .contentShape(Rectangle())
-                .gesture(playerTaps(midX: PlayerUXRules.transportTargetSize / 2) { _, _ in togglePlayback() })
-                .accessibilityElement()
-                .accessibilityAddTraits(.isButton)
-                .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
-                .accessibilityIdentifier("ux-player-toggle-playback")
-                .accessibilityAction { togglePlayback() }
+                .allowsHitTesting(false)
             sideTransport(next: true)
         }
+    }
+
+    // Keep the same recognizer when the surrounding controls animate in or out.
+    private var playbackTarget: some View {
+        Color.clear
+            .frame(width: PlayerUXRules.transportTargetSize, height: PlayerUXRules.transportTargetSize)
+            .contentShape(Rectangle())
+            .gesture(playerTaps(midX: PlayerUXRules.transportTargetSize / 2) { _ in togglePlayback() })
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
+            .accessibilityIdentifier("ux-player-toggle-playback")
+            .accessibilityAction { togglePlayback() }
+            .accessibilityHidden(!controlsVisible)
     }
 
     private func togglePlayback() {
