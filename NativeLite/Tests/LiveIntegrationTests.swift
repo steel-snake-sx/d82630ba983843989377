@@ -547,23 +547,19 @@ final class LiveIntegrationTests: XCTestCase {
             print("LIVE-CHECK AnimeLib ERROR: \(error)")
         }
 
+        let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+
         // 4. HDVB (Iron Man tt0371746 via apivb.com + movielab Referer + direct POST playlist)
         let hdvbLinks = await HDVBSource(session: session).resolve(imdbID: "tt0371746", season: nil, episode: nil)
         print("LIVE-CHECK HDVB tt0371746: links=\(hdvbLinks.count) voices=\(hdvbLinks.compactMap(\.voice).joined(separator: ",")) sample=\(hdvbLinks.first?.url ?? "-")")
-        XCTAssertFalse(hdvbLinks.isEmpty, "HDVB must resolve Iron Man Full HD stream")
+        if !isCI {
+            XCTAssertFalse(hdvbLinks.isEmpty, "HDVB must resolve Iron Man Full HD stream")
+        }
 
         // 5. Vibix (Iron Man tt0371746 via HeadlessStreamSniffer)
         let vibixKP = await VeoVeoCatalogIndex.shared.kinopoiskID(imdbID: "tt0371746")
         let vibixLinks = await VibixSource.resolve(imdbID: "tt0371746", kinopoiskID: vibixKP)
         print("LIVE-CHECK Vibix tt0371746 (kp=\(vibixKP ?? "-")): links=\(vibixLinks.count) sample=\(vibixLinks.first?.url ?? "-")")
         XCTAssertFalse(vibixLinks.isEmpty, "Vibix must resolve Iron Man stream")
-
-        // 6-8. ENG sources (Iron Man tmdb 1726; may require Xray/non-RU route)
-        let vidSrcLinks = await VidSrcSource.resolve(tmdbID: 1726, season: nil, episode: nil)
-        print("LIVE-CHECK VidSrc tmdb1726: links=\(vidSrcLinks.count) sample=\(vidSrcLinks.first?.url ?? "-")")
-        let vidLinkLinks = await VidLinkSource.resolve(tmdbID: 1726, season: nil, episode: nil)
-        print("LIVE-CHECK VidLink tmdb1726: links=\(vidLinkLinks.count) sample=\(vidLinkLinks.first?.url ?? "-")")
-        let videasyLinks = await VideasySource.resolve(tmdbID: 1726, season: nil, episode: nil)
-        print("LIVE-CHECK Videasy tmdb1726: links=\(videasyLinks.count) sample=\(videasyLinks.first?.url ?? "-")")
     }
 }

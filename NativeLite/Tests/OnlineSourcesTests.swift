@@ -551,9 +551,9 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertTrue(config.hdvbEnabled)
         XCTAssertTrue(config.vibixEnabled)
         XCTAssertFalse(config.zetflixDBEnabled)
-        XCTAssertTrue(config.vidSrcEnabled)
-        XCTAssertTrue(config.vidLinkEnabled)
-        XCTAssertTrue(config.videasyEnabled)
+        XCTAssertFalse(config.vidSrcEnabled)
+        XCTAssertFalse(config.vidLinkEnabled)
+        XCTAssertFalse(config.videasyEnabled)
     }
 
     func testVeoVeoCatalogIndexAndHDVBDecoding() async throws {

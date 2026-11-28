@@ -72,15 +72,15 @@ private struct LibraryScreen: View {
     @AppStorage("veoveo-enabled") private var veoVeoEnabled = true
     @AppStorage("hdvb-enabled") private var hdvbEnabled = true
     @AppStorage("vibix-enabled") private var vibixEnabled = true
-    @AppStorage("zetflixdb-enabled") private var zetflixDBEnabled = false
+    @AppStorage("zetflixdb-optin-v1") private var zetflixDBEnabled = false
     @AppStorage("hdrezka-enabled") private var hdRezkaEnabled = true
     @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://hdrzk.org"
     @AppStorage("filmix-enabled") private var filmixEnabled = true
     @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
     @AppStorage("animelib-enabled") private var animeLibEnabled = true
-    @AppStorage("vidsrc-enabled") private var vidSrcEnabled = true
-    @AppStorage("vidlink-enabled") private var vidLinkEnabled = true
-    @AppStorage("videasy-enabled") private var videasyEnabled = true
+    @AppStorage("vidsrc-optin-v1") private var vidSrcEnabled = false
+    @AppStorage("vidlink-optin-v1") private var vidLinkEnabled = false
+    @AppStorage("videasy-optin-v1") private var videasyEnabled = false
     @AppStorage("jacred-enabled") private var jacRedEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
 

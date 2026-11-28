@@ -271,9 +271,9 @@ struct OnlineResolver {
         var anixartKodikEnabled: Bool = true
         var aniLibriaEnabled: Bool = true
         var animeLibEnabled: Bool = true
-        var vidSrcEnabled: Bool = true
-        var vidLinkEnabled: Bool = true
-        var videasyEnabled: Bool = true
+        var vidSrcEnabled: Bool = false
+        var vidLinkEnabled: Bool = false
+        var videasyEnabled: Bool = false
         var kodikToken: String = ""
         var jacRedEnabled: Bool = true
         var tmdbToken: String = ""
