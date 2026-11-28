@@ -1,4 +1,5 @@
 import AVFoundation
+import Metal
 import SwiftUI
 import UIKit
 import XCTest
@@ -66,12 +67,18 @@ final class PlayerGeometryMediaTests: XCTestCase {
             previousWindow?.makeKeyAndVisible()
         }
 
-        let deadline = ContinuousClock.now + .seconds(10)
-        while fixture.transitions.isEmpty, ContinuousClock.now < deadline {
+        // Starting the engine on a cold simulator is separate from the
+        // countdown. Measure the transition from the observed end of video.
+        let playbackDeadline = ContinuousClock.now + .seconds(20)
+        while fixture.firstEpisodeEnded == nil, ContinuousClock.now < playbackDeadline {
             try await Task.sleep(for: .milliseconds(40))
         }
         let end = try XCTUnwrap(fixture.firstEpisodeEnded, "First episode did not reach the end")
-        let change = try XCTUnwrap(fixture.transitionStarted)
+        let transitionDeadline = end + .seconds(8)
+        while fixture.transitionStarted == nil, ContinuousClock.now < transitionDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let change = try XCTUnwrap(fixture.transitionStarted, "Countdown did not request the next episode")
         if immediate { XCTAssertLessThan(end.duration(to: change), .milliseconds(500)) }
         else { XCTAssertGreaterThanOrEqual(end.duration(to: change), .seconds(1)) }
         let transition = try XCTUnwrap(fixture.transitions.first, "First episode did not request the next episode")
@@ -83,6 +90,9 @@ final class PlayerGeometryMediaTests: XCTestCase {
 
     @MainActor
     func testLoopbackResumeAndSwitchRetainTheOldLaneUntilCommit() async throws {
+        #if targetEnvironment(simulator)
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "KSPlayer's FFmpeg renderer requires Metal.")
+        #endif
         let original = try Data(contentsOf: Self.clip(CGSize(width: 160, height: 90)))
         let replacement = try Data(contentsOf: Self.clip(CGSize(width: 160, height: 120)))
         let originalServer = TorrentHTTPServer(loader: RangeFixture(data: original),
