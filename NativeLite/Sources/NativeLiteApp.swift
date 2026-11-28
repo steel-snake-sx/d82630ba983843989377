@@ -848,6 +848,21 @@ private struct LibraryScreen: View {
                 address("HTTPS-видео или magnet", text: $streamInput).uxSettingInsets()
                 UXRule()
                 Button("Открыть") {
+                    #if DEBUG && targetEnvironment(simulator)
+                    if streamInput == "https://transport-fixture.invalid/video.mp4",
+                       let encoded = ProcessInfo.processInfo.environment["NATIVELITE_UX_TRANSPORT_FIXTURE"],
+                       let bytes = Data(base64Encoded: encoded) {
+                        let clip = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).mp4")
+                        do {
+                            try bytes.write(to: clip, options: .atomic)
+                            playback = PlayerLaunchItem(url: clip, title: "Видео", subtitle: nil, position: 0,
+                                                        context: nil, stop: { try? FileManager.default.removeItem(at: clip) })
+                        } catch {
+                            self.error = error.localizedDescription
+                        }
+                        return
+                    }
+                    #endif
                     play(MediaLink(title: "Видео", url: streamInput), nil, [])
                 }.uxSettingInsets()
                 .disabled(streamInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

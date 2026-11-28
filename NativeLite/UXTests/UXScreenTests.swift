@@ -354,14 +354,18 @@ final class UXScreenTests: XCTestCase {
         XCTAssertEqual(app.buttons["ux-player-toggle-playback"].label, "Воспроизвести")
     }
 
-    func testManualLandscapeAndSpeed() {
-        let app = launch(theme: "dark", extraArguments: ["-player-hide-controls-v1", "NO", "-player-side-button-action-v1", "episodes"])
+    func testManualLandscapeAndSpeed() throws {
+        let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "TransportFixture", withExtension: "mp4"))
+        let bytes = try Data(contentsOf: fixture)
+        let app = launch(theme: "dark",
+                         extraArguments: ["-player-hide-controls-v1", "NO", "-player-side-button-action-v1", "episodes"],
+                         environment: ["NATIVELITE_UX_TRANSPORT_FIXTURE": bytes.base64EncodedString()])
         tab("Настройки", in: app)
         app.staticTexts["Воспроизведение"].tap()
         let field = app.textFields["HTTPS-видео или magnet"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
-        field.typeText("https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4")
+        field.typeText("https://transport-fixture.invalid/video.mp4")
         app.buttons["Открыть"].tap()
 
         let rotate = app.buttons["ux-player-rotate"]
@@ -372,7 +376,8 @@ final class UXScreenTests: XCTestCase {
             let seconds = time.split(separator: ":").compactMap { Int($0) }
             return seconds.reduce(0) { $0 * 60 + $1 } >= 2
         }, evaluatedWith: nil)
-        wait(for: [playableFrame], timeout: 35)
+        playableFrame.expectationDescription = "Local MP4 playing before gesture tests"
+        wait(for: [playableFrame], timeout: 20)
         pausePlayer(in: app)
         XCTAssertTrue(app.buttons["ux-player-side-back"].isEnabled)
         XCTAssertTrue(app.buttons["ux-player-side-forward"].isEnabled)
@@ -440,6 +445,8 @@ final class UXScreenTests: XCTestCase {
     private func checkPlaybackTaps(in app: XCUIApplication, orientation: String) {
         let toggle = app.buttons["ux-player-toggle-playback"]
         XCTAssertEqual(toggle.label, "Воспроизвести")
+        XCTAssertEqual(toggle.frame.width, 64, accuracy: 1)
+        XCTAssertEqual(toggle.frame.height, 64, accuracy: 1)
         let center = app.coordinate(withNormalizedOffset: CGVector(
             dx: (toggle.frame.midX - app.frame.minX) / app.frame.width,
             dy: (toggle.frame.midY - app.frame.minY) / app.frame.height
@@ -470,8 +477,10 @@ final class UXScreenTests: XCTestCase {
         expect("visible center pauses playback") { toggle.exists && toggle.label == "Воспроизвести" }
     }
 
-    private func launch(theme: String, largeText: Bool = false, extraArguments: [String] = []) -> XCUIApplication {
+    private func launch(theme: String, largeText: Bool = false, extraArguments: [String] = [],
+                        environment: [String: String] = [:]) -> XCUIApplication {
         let app = XCUIApplication()
+        app.launchEnvironment = environment
         // Public Blender catalog and real Sintel media, with unrelated catalog
         // providers disabled to keep screenshot tests independent of credentials.
         app.launchArguments = [
