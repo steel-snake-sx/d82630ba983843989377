@@ -5,10 +5,10 @@ import Foundation
 enum CatalogTitleSearch {
     private static let locale = Locale(identifier: "en_US_POSIX")
     private static let yearSuffix = try! NSRegularExpression(
-        pattern: #"\s+[\[(]?\s*([12][0-9]{3})\s*[\])]?(?:\s+года)?\s*\z"#, options: .caseInsensitive
+        pattern: #"\s+[\[(]?\s*([12][0-9]{3})\s*[\])]?(?:\s+года)?[\p{P}\s]*\z"#, options: .caseInsensitive
     )
     private static let seasonSuffix = try! NSRegularExpression(
-        pattern: #"\s+(?:(?:season|сезон)\s+([0-9]{1,2})|([0-9]{1,2})(?:st|nd|rd|th|-й|-ый)?\s+(?:season|сезон)|s([0-9]{1,2}))\s*\z"#,
+        pattern: #"(?:\s|[:(\[])+(?:(?:season|сезон)\s+([0-9]{1,2})|([0-9]{1,2})(?:st|nd|rd|th|-й|-ый)?\s+(?:season|сезон)|s([0-9]{1,2}))[\p{P}\s]*\z"#,
         options: .caseInsensitive
     )
 
@@ -120,8 +120,11 @@ enum CatalogTitleSearch {
             return batches.sorted { $0.0 < $1.0 }
         }
         try Task.checkCancellation()
-        var ids = Set(rows.map(\.id))
-        return rows + batches.flatMap(\.1).filter { ids.insert($0.id).inserted }
+        // Keep conflicting representations with the same ID for identity
+        // validation. Only drop repeated identical rows from recovery probes.
+        var result = rows
+        for row in batches.flatMap(\.1) where !result.contains(row) { result.append(row) }
+        return result
     }
 
     static func score(for item: LibraryItem, query: [String]) -> Int? {
@@ -160,13 +163,25 @@ enum CatalogTitleSearch {
                     if let romanizedWords, romanizedWords[range].joined() == latin {
                         return (offset == 0 ? 150 : 250) + min(words.count - query.count, 49)
                     }
-                    if query.count == 1, joined.count >= 4, window.first?.hasPrefix(joined) == true {
-                        return 300 + min((window.first?.count ?? joined.count) - joined.count, 99)
+                    if let typed = query.last, let candidate = window.last, typed.count >= (query.count == 1 ? 4 : 5),
+                       window.dropLast().elementsEqual(query.dropLast()), candidate.hasPrefix(typed) {
+                        return 300 + min(candidate.count - typed.count, 99)
                     }
                     if joined.count >= 5, zip(window, query).allSatisfy({ left, right in
                         left == right || (right.count >= 5 && oneEditApart(left, right))
                     }), zip(window, query).filter({ $0.0 != $0.1 }).count == 1 {
                         return 400 + min(words.count - query.count, 99)
+                    }
+                    // A two-edit typo is only useful in a long, otherwise
+                    // identical phrase. A shared short word cannot anchor it.
+                    if query.count >= 3 {
+                        let pairs = Array(zip(window, query))
+                        let different = pairs.filter { $0.0 != $0.1 }
+                        if different.count == 1, let (left, right) = different.first, min(left.count, right.count) >= 6,
+                           pairs.contains(where: { $0.0 == $0.1 && $0.0.count >= 6 }),
+                           twoEditsApart(left, right) {
+                            return 500 + min(words.count - query.count, 99)
+                        }
                     }
                 }
             }
@@ -195,6 +210,28 @@ enum CatalogTitleSearch {
         if a.dropFirst(index + 1).elementsEqual(b.dropFirst(index + 1)) { return true }
         return index + 1 < a.count && a[index] == b[index + 1] && a[index + 1] == b[index]
             && a.dropFirst(index + 2).elementsEqual(b.dropFirst(index + 2))
+    }
+
+    private static func twoEditsApart(_ left: String, _ right: String) -> Bool {
+        guard abs(left.count - right.count) <= 2, max(left.count, right.count) <= 32 else { return false }
+        let a = Array(left), b = Array(right)
+        var previous = Array(0...b.count)
+        var beforePrevious = previous
+        for (i, first) in a.enumerated() {
+            var row = [i + 1]
+            for (j, second) in b.enumerated() {
+                let cost = first == second ? 0 : 1
+                var value = min(previous[j + 1] + 1, row[j] + 1, previous[j] + cost)
+                if i > 0, j > 0, first == b[j - 1], second == a[i - 1] {
+                    value = min(value, beforePrevious[j - 1] + 1)
+                }
+                row.append(value)
+            }
+            if row.min() ?? 3 > 2 { return false }
+            beforePrevious = previous
+            previous = row
+        }
+        return (previous.last ?? 3) <= 2
     }
 
     static func rank(_ items: [LibraryItem], query: String) -> [LibraryItem] {

@@ -37,6 +37,13 @@ enum CatalogIdentity {
             imdbClaims[item.id, default: []].insert(key)
         }
         let ambiguousAnime = ambiguousAniLibriaReleases(items)
+        var shikimoriClaims: [Int: Set<String>] = [:]
+        var malClaims: [String: Set<Int>] = [:]
+        for item in items where item.id.hasPrefix("mal:anime:") {
+            guard let shikimori = shikimoriID(item) else { continue }
+            shikimoriClaims[shikimori, default: []].insert(item.id)
+            malClaims[item.id, default: []].insert(shikimori)
+        }
 
         var groups: [(index: Int, items: [LibraryItem])] = []
         var index: [String: [Int]] = [:]
@@ -51,6 +58,10 @@ enum CatalogIdentity {
                let claims = tmdbClaims[key], claims.count == 1, let imdb = claims.first,
                imdbClaims[imdb]?.count == 1 {
                 target = imdb
+            } else if item.id.hasPrefix("shiki:"), let shikimori = shikimoriID(item),
+                      let claims = shikimoriClaims[shikimori], claims.count == 1, let mal = claims.first,
+                      malClaims[mal]?.count == 1 {
+                target = mal
             } else {
                 target = item.id
             }
@@ -68,7 +79,7 @@ enum CatalogIdentity {
         let originalIDs = Set(items.map(\.id))
         var canonicalMAL: [String: Int] = [:]
         for (index, group) in groups.enumerated() {
-            guard let first = group.items.first, first.id.hasPrefix("mal:anime:") else { continue }
+            guard let first = group.items.first(where: { $0.id.hasPrefix("mal:anime:") }) else { continue }
             if let previous = canonicalMAL[first.id],
                groups[previous].items.contains(where: { aniLibriaRelease($0) == nil }) { continue }
             if canonicalMAL[first.id] == nil || group.items.contains(where: { aniLibriaRelease($0) == nil }) {
@@ -86,6 +97,9 @@ enum CatalogIdentity {
             if let imdb, let localized = group.first(where: { tmdbKey($0) != nil }) {
                 id = imdb.id
                 base = localized
+            } else if let mal = group.first(where: { $0.id.hasPrefix("mal:anime:") && shikimoriID($0) != nil }) {
+                id = mal.id
+                base = mal
             } else {
                 id = first.id
                 base = first
@@ -95,7 +109,7 @@ enum CatalogIdentity {
                 let fallback = "anilibria:\(release)"
                 if !originalIDs.contains(fallback), !used.contains(fallback) { id = fallback }
             }
-            if (noncanonicalMAL && id == first.id) || !used.insert(id).inserted {
+            if canonicalMAL[id].map({ $0 != groupIndex }) == true || !used.insert(id).inserted {
                 let discriminator = "\(first.kind?.rawValue ?? "unknown"):\(first.year ?? 0):\(first.episodeCount ?? 0)"
                 let prefix = "catalog-conflict:\(id):\(discriminator)"
                 id = prefix
@@ -152,6 +166,7 @@ enum CatalogIdentity {
         guard compatible(lhs, rhs) else { return false }
         if lhs.id == rhs.id { return true }
         if sameLegacyAniLibriaRelease(lhs, rhs) || sameLegacyAniLibriaRelease(rhs, lhs) { return true }
+        if sameShikimoriRelease(lhs, rhs) || sameShikimoriRelease(rhs, lhs) { return true }
         if let tmdb = tmdbKey(lhs) { return bridge(rhs) == tmdb }
         if let tmdb = tmdbKey(rhs) { return bridge(lhs) == tmdb }
         return false
@@ -179,13 +194,27 @@ enum CatalogIdentity {
         if let left = lhs.kind, let right = rhs.kind, left != right { return false }
         if lhs.id != rhs.id, (tmdbKey(lhs) != nil && bridge(rhs) != nil || tmdbKey(rhs) != nil && bridge(lhs) != nil),
            !yearsAgree(lhs, rhs) { return false }
-        if lhs.id.hasPrefix("mal:anime:") && rhs.id.hasPrefix("mal:anime:") {
+        if let left = shikimoriID(lhs), let right = shikimoriID(rhs), left != right { return false }
+        if lhs.id.hasPrefix("mal:anime:") && rhs.id.hasPrefix("mal:anime:") ||
+            sameShikimoriRelease(lhs, rhs) || sameShikimoriRelease(rhs, lhs) {
             guard lhs.kind != nil, lhs.kind == rhs.kind, yearsAgree(lhs, rhs) else { return false }
             if conflictsWithVerifiedAnimeRelease(lhs) || conflictsWithVerifiedAnimeRelease(rhs) { return false }
             if let left = lhs.episodeCount, let right = rhs.episodeCount,
                left > 0, right > 0, left != right { return false }
         }
         return true
+    }
+
+    private static func sameShikimoriRelease(_ shiki: LibraryItem, _ mal: LibraryItem) -> Bool {
+        guard shiki.id.hasPrefix("shiki:"), mal.id.hasPrefix("mal:anime:"),
+              let id = shikimoriID(shiki) else { return false }
+        return id == mal.catalogShikimoriID
+    }
+
+    static func shikimoriID(_ item: LibraryItem) -> Int? {
+        if let id = item.catalogShikimoriID, id > 0 { return id }
+        guard item.id.hasPrefix("shiki:"), let id = Int(item.id.dropFirst("shiki:".count)), id > 0 else { return nil }
+        return id
     }
 
     static func yearsAgree(_ lhs: LibraryItem, _ rhs: LibraryItem) -> Bool {

@@ -39,8 +39,7 @@ struct PlaybackDiscoveryTarget: Sendable {
         self.item = item
         self.titles = titles ?? OnlineResolver.titleCandidates(for: item)
         self.malID = malID ?? Self.malID(for: item)
-        let prefix = "shiki:"
-        self.shikimoriID = shikimoriID ?? (item.id.hasPrefix(prefix) ? Int(item.id.dropFirst(prefix.count)) : nil) ?? item.kodik?.shikimoriID
+        self.shikimoriID = shikimoriID ?? CatalogIdentity.shikimoriID(item) ?? item.kodik?.shikimoriID
         self.local = local
         self.global = global
         self.releaseScoped = releaseScoped ?? Self.isReleaseCard(item)

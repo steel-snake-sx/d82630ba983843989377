@@ -68,6 +68,24 @@ final class CatalogIdentityTests: XCTestCase {
                        "provider:2:4")
     }
 
+    func testExplicitShikimoriBridgeRetainsCanonicalIDAndDoesNotMergeSplitRelease() {
+        let legacy = LibraryItem(id: "shiki:100", title: "Localized show", kind: .series, anime: true,
+                                 year: 2023, episodeCount: 24)
+        let mapped = LibraryItem(id: "mal:anime:101", title: "Original show", kind: .series, anime: true,
+                                 year: 2023, episodeCount: 24, catalogShikimoriID: 100)
+        let split = LibraryItem(id: "mal:anime:102", title: "Original show", kind: .series, anime: true,
+                                year: 2023, episodeCount: 12, catalogShikimoriID: 102)
+        let rows = CatalogIdentity.merged([legacy, mapped, split])
+        XCTAssertEqual(rows.map(\.id), [mapped.id, split.id])
+        XCTAssertEqual(rows.first?.alternateTitles, [legacy.title])
+        XCTAssertTrue(CatalogIdentity.matches(legacy, mapped))
+        XCTAssertFalse(CatalogIdentity.matches(legacy, split))
+        XCTAssertEqual(CatalogIdentity.merged([legacy, mapped, LibraryItem(
+            id: "mal:anime:103", title: "Unverified claim", kind: .series, anime: true,
+            year: 2023, episodeCount: 24, catalogShikimoriID: 100
+        )]).count, 3)
+    }
+
     func testCinemetaAcceptsOnlyExplicitTypedAliasAndKeepsMetadataSeparateFromPlayback() throws {
         let feed = Data("""
             {"metas":[

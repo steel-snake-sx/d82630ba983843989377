@@ -56,6 +56,21 @@ final class CatalogTitleSearchTests: XCTestCase {
         XCTAssertEqual(CatalogTitleSearch.rank(rows, query: "Sousou no Frieren").map(\.id), ["frieren"])
     }
 
+    func testPartTimerSearchKeepsSeparateSeasonsAndFiltersNoisyProviderHits() {
+        let first = LibraryItem(id: "mal:anime:15809", title: "Повелитель тьмы на подработке!",
+                                kind: .series, year: 2013, alternateTitles: ["Сатана на подработке!"])
+        let second = LibraryItem(id: "mal:anime:48413", title: "Повелитель тьмы на подработке!!",
+                                 kind: .series, year: 2022, alternateTitles: ["Сатана на подработке! 2"])
+        let secondPart = LibraryItem(id: "mal:anime:53200", title: "Повелитель тьмы на подработке!! 2",
+                                     kind: .series, year: 2023, alternateTitles: ["Сатана на подработке! 3"])
+        let unrelated = LibraryItem(id: "mal:anime:36784", title: "Братец на подработке!")
+        let rows = CatalogIdentity.merged([unrelated, first, second, first, secondPart])
+        for term in ["Страна на подработке", "Сатана на подработке!", "Сатана на подработ"] {
+            XCTAssertEqual(CatalogTitleSearch.rank(rows, query: term).map(\.id),
+                           [first.id, second.id, secondPart.id], term)
+        }
+    }
+
     func testVerifiedDuplicatesKeepNamesAndRemakesRemainDistinct() {
         let localized = LibraryItem(id: "tmdb:movie:557", title: "Человек-паук", kind: .movie, year: 2002)
         let reference = StremioReference(type: "movie", itemID: "tt0145487")
@@ -81,7 +96,8 @@ final class CatalogTitleSearchTests: XCTestCase {
         for query in [
             "Tokyo Revengers 2026", "Токийские мстители (2026)", "Токийские мстители 2026 года",
             "Tokyo Revengers Season 4", "Токийские мстители 4-й сезон", "Tokyo Revengers S4 (2026)",
-            "Tokyo Revengers (2026) 4th Season", "Tokyo Revengers: War of the Three Titans Arc"
+            "Tokyo Revengers (2026) 4th Season", "Tokyo Revengers: War of the Three Titans Arc",
+            "Tokyo Revengers: Season 4!", "Tokyo Revengers (Season 4)"
         ] {
             XCTAssertEqual(CatalogTitleSearch.rank(rows, query: query).map(\.id), [arc.id], query)
         }

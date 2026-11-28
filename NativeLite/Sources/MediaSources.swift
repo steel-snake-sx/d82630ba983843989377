@@ -78,6 +78,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
     var catalogTMDBID: Int?
     var alternateTitles: [String]?
     var catalogClassification: CatalogClassification?
+    var catalogShikimoriID: Int?
 
     static func animeID(mal: Int?, fallback: String) -> String {
         guard let mal, mal > 0 else { return fallback }
@@ -123,6 +124,7 @@ struct LibraryItem: Codable, Identifiable, Equatable {
             result[i].originalTitle = result[i].originalTitle ?? item.originalTitle
             result[i].backdrop = result[i].backdrop ?? item.backdrop
             result[i].catalogTMDBID = result[i].catalogTMDBID ?? item.catalogTMDBID
+            result[i].catalogShikimoriID = result[i].catalogShikimoriID ?? item.catalogShikimoriID
             if let classification = item.catalogClassification {
                 result[i].catalogClassification = result[i].catalogClassification?.merging(classification) ?? classification
             }
@@ -422,7 +424,10 @@ struct TMDBCatalog {
             return .init(id: .init(scope: scope, value: genre.id), title: title, kind: .genre)
         }
         guard !facets.isEmpty else { throw MediaLocationError.invalidCatalog }
-        let ratings = try await JSONDecoder().decode(CertificationList.self, from: certifications).certifications["RU"] ?? []
+        // Genres are usable even on a route where the separate age-rating
+        // endpoint is unavailable. Cancellation must still cancel the refresh.
+        let ratings = (try? await JSONDecoder().decode(CertificationList.self, from: certifications).certifications["RU"]) ?? []
+        try Task.checkCancellation()
         return CatalogTaxonomy(facets: facets, ratings: ratings.sorted { $0.order < $1.order }
             .compactMap { Self.regionalRating($0.certification, scope: scope) })
     }
