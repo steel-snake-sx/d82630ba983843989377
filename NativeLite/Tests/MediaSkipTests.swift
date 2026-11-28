@@ -4,11 +4,13 @@ import XCTest
 final class MediaSkipTests: XCTestCase {
     func testIndependentSkipSettingsAndLegacyAdvanceMigration() {
         let settings = MediaSkipPreferences(openingMode: .countdown, endingMode: .automatic,
-                                            openingDelay: 5, endingDelay: 10)
+                                            openingDelay: 5, endingDelay: 10,
+                                            recapMode: .countdown, creditsMode: .off, recapDelay: 10)
         XCTAssertEqual(settings.delay(for: .opening), 5)
-        XCTAssertEqual(settings.delay(for: .recap), 5)
+        XCTAssertEqual(settings.delay(for: .recap), 10)
         XCTAssertEqual(settings.delay(for: .ending), 0)
-        XCTAssertEqual(settings.delay(for: .credits), 0)
+        XCTAssertNil(settings.delay(for: .credits))
+        XCTAssertEqual(MediaSkipPreferences(openingMode: .countdown).delay(for: .opening), 5)
         XCTAssertEqual(MediaSkipMode.countdown.automaticDelay(0), 0)
         XCTAssertNil(MediaSkipMode.manual.automaticDelay(10))
         XCTAssertEqual(NextEpisodeSettings.mode("", fallback: true), .countdown)
@@ -45,7 +47,32 @@ final class MediaSkipTests: XCTestCase {
             XCTAssertTrue(accuracy.allowsAutomaticSkip(confirmed: true))
             XCTAssertEqual(accuracy.allowsAutomaticSkip(confirmed: false), accuracy == .extended)
         }
-        XCTAssertFalse(MediaSkipPreferences(openingMode: .off, endingMode: .off, accuracy: .extended).usesExternalSegments)
+        XCTAssertFalse(MediaSkipPreferences(openingMode: .off, endingMode: .off, accuracy: .extended,
+                                            recapMode: .off, creditsMode: .off).usesExternalSegments)
+    }
+
+    @MainActor
+    func testTimelineRequiresDistinctAlignedFramesAndRejectsDurationOnly() throws {
+        let frames = try (0..<4).map { bit in
+            try XCTUnwrap(SkipTimelineComparison.Frame(
+                pixels: (0..<256).map { ($0 >> bit) & 1 == 1 ? 56 : 188 }, aspect: 16.0 / 9))
+        }
+        let transcodes = try frames.map { frame in
+            try XCTUnwrap(SkipTimelineComparison.Frame(pixels: frame.pixels.map { $0 * 0.99 + 4 }, aspect: frame.aspect))
+        }
+        XCTAssertTrue(SkipTimelineComparison.agrees(Array(zip(frames, transcodes))))
+        XCTAssertFalse(SkipTimelineComparison.agrees(Array(zip(frames, transcodes.reversed()))))
+        XCTAssertFalse(SkipTimelineComparison.agrees(Array(repeating: (frames[0], transcodes[0]), count: 4)))
+        let blank = try XCTUnwrap(SkipTimelineComparison.Frame(pixels: Array(repeating: 20, count: 256), aspect: 16.0 / 9))
+        XCTAssertFalse(blank.matches(blank))
+
+        let opening = try XCTUnwrap(MediaSkipInterval(kind: .opening, start: 20, end: 106))
+        let recap = try XCTUnwrap(MediaSkipInterval(kind: .recap, start: 0, end: 20))
+        let raw: [ReferenceSkipSegment] = [.init(interval: opening, duration: 1400), .init(interval: recap, matchedRequest: 1_400_000)]
+        XCTAssertTrue(ReferenceSkipSegment.verified(raw, duration: 1400).isEmpty)
+        let compared = raw + [.init(interval: opening, comparedDuration: 1400)]
+        XCTAssertEqual(ReferenceSkipSegment.verified(compared, duration: 1400), [opening])
+        XCTAssertTrue(ReferenceSkipSegment.verified(compared, duration: 1403).isEmpty)
     }
 
     func testSkipDBRejectsAdjustedDifferentEpisodesAndMissingDuration() throws {

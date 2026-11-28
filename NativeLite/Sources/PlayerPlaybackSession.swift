@@ -284,7 +284,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
         func referenceSkipInterval(at time: Double, duration: Double) -> MediaSkipInterval? {
             if checkedSkipDuration != duration {
-                applicableSkipIntervals = ReferenceSkipSegment.applicable(referenceSkipSegments, duration: duration)
+                applicableSkipIntervals = ReferenceSkipSegment.verified(referenceSkipSegments, duration: duration)
                 checkedSkipDuration = duration
             }
             return applicableSkipIntervals.first { $0.contains(time) }
@@ -668,12 +668,33 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     var canUseReferenceSkipSegments: Bool {
-        isReady && !isSwitching && active?.skipMetadata == nil
+        isReady && !isSwitching && active?.sawDisplay == true && active?.skipMetadata == nil &&
+            !Self.isTorrentRoute(active?.route.url ?? item.url)
     }
 
-    func setReferenceSkipSegments(_ segments: [ReferenceSkipSegment], for source: PlaybackAlternative) {
-        guard !didClose, canUseReferenceSkipSegments, variant.sameVariant(as: source) else { return }
-        active?.referenceSkipSegments = segments
+    func verifyReferenceSkipSegments(_ reference: PlaybackAlternative, for source: PlaybackAlternative,
+                                     duration: Double) async {
+        guard !didClose, canUseReferenceSkipSegments, variant.sameVariant(as: source),
+              let lane = active, let metadata = reference.skipMetadata,
+              metadata.trust(for: reference.url.absoluteString, duration: metadata.referenceDuration) == .providerMatched,
+              httpsURL(source.url.absoluteString) != nil else { return }
+        if metadata.trust(for: source.url.absoluteString, duration: duration) == .providerMatched,
+           reference.headers == source.headers {
+            lane.skipMetadata = metadata
+            updateSkipInterval()
+            return
+        }
+        guard skipPreferences.usesExternalSegments, abs(metadata.referenceDuration - duration) <= 2,
+              let route = await Self.openRoute(for: reference, trace: PlaybackStartupTrace()) else { return }
+        defer { route.close() }
+        guard !Task.isCancelled, active === lane, !isSwitching else { return }
+        let referenceAsset = AVURLAsset(url: route.url, options: ["AVURLAssetHTTPHeaderFieldsKey": route.headers])
+        let streamAsset = AVURLAsset(url: lane.route.url, options: ["AVURLAssetHTTPHeaderFieldsKey": lane.route.headers])
+        let intervals = await SkipTimelineComparison.verify(reference: referenceAsset, stream: streamAsset,
+                                                            metadata: metadata, duration: duration)
+        guard !Task.isCancelled, active === lane, !isSwitching else { return }
+        DebugDiagnosticsStore.log("Пропуск", "stream=\(source.sourceName) evidence=frame-comparison confirmed=\(intervals.count)")
+        lane.referenceSkipSegments = intervals.map { .init(interval: $0, comparedDuration: duration) }
         updateSkipInterval()
     }
 

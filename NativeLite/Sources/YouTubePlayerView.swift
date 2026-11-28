@@ -43,8 +43,12 @@ struct YouTubePlayerView: View {
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage(MediaSkipAccuracy.key) private var mediaSkipAccuracy = MediaSkipAccuracy.balanced
     @AppStorage(MediaSkipMode.endingKey) private var endingModeValue = ""
-    @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
-    @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
+    @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = MediaSkipMode.defaultDelay
+    @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = MediaSkipMode.defaultDelay
+    @AppStorage(MediaSkipMode.recapKey) private var recapSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipMode.creditsKey) private var creditsSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipMode.recapDelayKey) private var recapSkipDelay = MediaSkipMode.defaultDelay
+    @AppStorage(MediaSkipMode.creditsDelayKey) private var creditsSkipDelay = MediaSkipMode.defaultDelay
     @AppStorage(ExternalSubtitleLanguage.key) private var subtitleLanguage = ExternalSubtitleLanguage.any
     @AppStorage(ExternalSubtitleLanguage.autoSearchKey) private var autoSearchExternalSubtitles = false
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
@@ -106,6 +110,7 @@ struct YouTubePlayerView: View {
     private struct SkipLookupKey: Equatable {
         let variant: String
         let milliseconds: Int64
+        let reference: MediaSkipMetadata?
     }
 
     private struct SubtitleLoadKey: Equatable {
@@ -213,38 +218,56 @@ struct YouTubePlayerView: View {
 
     private var skipPreferences: MediaSkipPreferences {
         .init(openingMode: mediaSkipMode, endingMode: MediaSkipMode(rawValue: endingModeValue) ?? mediaSkipMode,
-               openingDelay: openingSkipDelay, endingDelay: endingSkipDelay, accuracy: mediaSkipAccuracy)
+              openingDelay: openingSkipDelay, endingDelay: endingSkipDelay, accuracy: mediaSkipAccuracy,
+              recapMode: recapSkipMode, creditsMode: creditsSkipMode, recapDelay: recapSkipDelay, creditsDelay: creditsSkipDelay)
+    }
+
+    private var skipReference: PlaybackAlternative? {
+        let candidates = (item.alternatives + liveAlternatives.playerOptions).filter { $0.skipMetadata != nil }
+        guard let first = candidates.first?.skipMetadata,
+              candidates.allSatisfy({ source in
+                  guard let metadata = source.skipMetadata else { return false }
+                  return metadata.provider == first.provider && metadata.episodeID == first.episodeID &&
+                      metadata.referenceDuration == first.referenceDuration && metadata.intervals == first.intervals
+              }) else { return nil }
+        return candidates.first(where: { $0.url == playback.variant.url && $0.headers == playback.variant.headers })
+            ?? candidates.min(by: { ($0.height ?? Int.max) < ($1.height ?? Int.max) })
     }
 
     private var skipLookupKey: SkipLookupKey? {
-        guard skipPreferences.usesExternalSegments, playback.canUseReferenceSkipSegments,
-              let context = item.context,
-              context.metadataLookup != nil || context.subtitleVideo.flatMap(SkipDBSource.Target.init) != nil,
-              let milliseconds = ReferenceSkipSegment.Evidence.milliseconds(playback.times.duration),
-              milliseconds > 0 else { return nil }
-        return .init(variant: playback.variant.id, milliseconds: milliseconds)
+        let candidate = skipReference
+        let reference = candidate?.skipMetadata
+        let sharedStream = candidate?.url == playback.variant.url && candidate?.headers == playback.variant.headers
+        guard playback.canUseReferenceSkipSegments,
+               sharedStream || (skipPreferences.usesExternalSegments && (reference != nil ||
+                   item.context?.metadataLookup != nil || item.context?.subtitleVideo.flatMap(SkipDBSource.Target.init) != nil)),
+               let milliseconds = ReferenceSkipSegment.Evidence.milliseconds(playback.times.duration),
+               milliseconds > 0 else { return nil }
+        return .init(variant: playback.variant.id, milliseconds: milliseconds, reference: reference)
     }
 
     private func findSkipSegments(_ key: SkipLookupKey) async {
-        guard let context = item.context else { return }
         let source = playback.variant
         let duration = Double(key.milliseconds) / 1000
-        var segments: [ReferenceSkipSegment] = []
+        if let reference = skipReference, reference.skipMetadata == key.reference {
+            await playback.verifyReferenceSkipSegments(reference, for: source, duration: duration)
+            return
+        }
+        guard let context = item.context else { return }
         let direct = context.subtitleVideo.flatMap(SkipDBSource.Target.init)
         let isAnime = PlaybackDiscoveryTarget.isReleaseCard(context.item) || context.item.anime == true
         let plan = if isAnime || direct == nil { await context.metadataLookup?.load(session: session) }
                    else { nil as PlaybackDiscoveryPlan? }
         guard !Task.isCancelled, skipLookupKey == key else { return }
-        if let release = plan?.release {
-            segments = (try? await AniSkipSource(session: session).segments(for: release, duration: duration)) ?? []
-        }
+        async let aniSkip: [ReferenceSkipSegment] = if let release = plan?.release {
+            (try? await AniSkipSource(session: session).segments(for: release, duration: duration)) ?? []
+        } else { [] }
+        async let skipDB: [ReferenceSkipSegment] = if let target = direct ?? plan?.subtitleVideos.compactMap(SkipDBSource.Target.init).first {
+            (try? await SkipDBSource(session: session).segments(for: target, milliseconds: key.milliseconds)) ?? []
+        } else { [] }
+        let (anime, general) = await (aniSkip, skipDB)
         guard !Task.isCancelled, skipLookupKey == key else { return }
-        if ReferenceSkipSegment.applicable(segments, duration: duration).isEmpty,
-           let target = direct ?? plan?.subtitleVideos.compactMap(SkipDBSource.Target.init).first {
-            segments = (try? await SkipDBSource(session: session).segments(for: target, milliseconds: key.milliseconds)) ?? []
-        }
-        guard !Task.isCancelled, skipLookupKey == key else { return }
-        playback.setReferenceSkipSegments(segments, for: source)
+        DebugDiagnosticsStore.log("Пропуск", "AniSkip=\(anime.count) SkipDB=\(general.count) evidence=duration-only")
     }
 
     private var nextMode: MediaSkipMode { NextEpisodeSettings.mode(nextModeValue, fallback: legacyAutoNext) }
@@ -1130,9 +1153,13 @@ struct YouTubePlayerView: View {
                         MediaSkipAccuracyPicker(accuracy: $mediaSkipAccuracy)
                         PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
                                                  delay: $openingSkipDelay, delays: MediaSkipMode.delays)
-                        PlaybackAutomationPicker(title: "Эндинги и титры", mode: Binding(
+                        PlaybackAutomationPicker(title: "Эндинги", mode: Binding(
                             get: { skipPreferences.endingMode }, set: { endingModeValue = $0.rawValue }
                         ), delay: $endingSkipDelay, delays: MediaSkipMode.delays)
+                        PlaybackAutomationPicker(title: "Повтор предыдущих событий", mode: $recapSkipMode,
+                                                 delay: $recapSkipDelay, delays: MediaSkipMode.delays)
+                        PlaybackAutomationPicker(title: "Титры", mode: $creditsSkipMode,
+                                                 delay: $creditsSkipDelay, delays: MediaSkipMode.delays)
                     }
                 }
                 if !playback.nativeAudio.isEmpty {

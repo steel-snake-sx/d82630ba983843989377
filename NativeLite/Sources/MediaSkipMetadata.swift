@@ -3,8 +3,13 @@ import Foundation
 enum MediaSkipMode: String, CaseIterable {
     static let key = "player-media-skip-v1"
     static let endingKey = "player-ending-skip-v1"
+    static let recapKey = "player-recap-skip-v1"
+    static let creditsKey = "player-credits-skip-v1"
     static let openingDelayKey = "player-opening-skip-delay-v1"
     static let endingDelayKey = "player-ending-skip-delay-v1"
+    static let recapDelayKey = "player-recap-skip-delay-v1"
+    static let creditsDelayKey = "player-credits-skip-delay-v1"
+    static let defaultDelay = 5
     static let delays = [0, 3, 5, 10]
     case off, manual, automatic, countdown
 
@@ -40,23 +45,41 @@ enum NextEpisodeSettings {
 struct MediaSkipPreferences: Equatable {
     var openingMode = MediaSkipMode.manual
     var endingMode = MediaSkipMode.manual
-    var openingDelay = 3
-    var endingDelay = 3
+    var openingDelay = MediaSkipMode.defaultDelay
+    var endingDelay = MediaSkipMode.defaultDelay
     var accuracy = MediaSkipAccuracy.balanced
+    var recapMode = MediaSkipMode.manual
+    var creditsMode = MediaSkipMode.manual
+    var recapDelay = MediaSkipMode.defaultDelay
+    var creditsDelay = MediaSkipMode.defaultDelay
 
     var usesExternalSegments: Bool {
-        accuracy != .strict && (openingMode != .off || endingMode != .off)
+        accuracy != .strict && MediaSkipInterval.Kind.allCases.contains { mode(for: $0) != .off }
     }
 
-    func mode(for kind: MediaSkipInterval.Kind) -> MediaSkipMode { kind.isEnding ? endingMode : openingMode }
+    func mode(for kind: MediaSkipInterval.Kind) -> MediaSkipMode {
+        switch kind {
+        case .opening: openingMode
+        case .ending: endingMode
+        case .recap: recapMode
+        case .credits: creditsMode
+        }
+    }
+
     func delay(for kind: MediaSkipInterval.Kind) -> Int? {
-        mode(for: kind).automaticDelay(kind.isEnding ? endingDelay : openingDelay)
+        let seconds = switch kind {
+        case .opening: openingDelay
+        case .ending: endingDelay
+        case .recap: recapDelay
+        case .credits: creditsDelay
+        }
+        return mode(for: kind).automaticDelay(seconds)
     }
 }
 
 enum MediaSkipAccuracy: String, CaseIterable {
     static let key = "player-media-skip-accuracy-v1"
-    static let explanation = "Одинаковая длительность не гарантирует одинаковый монтаж. Строгий — только подтверждённая версия; сбалансированный — кнопка для совпадения по эпизоду и длительности; расширенный допускает и автопропуск таких меток. Допуск: AniSkip — 1 с, SkipDB — 2 с."
+    static let explanation = "Строгий — метки, привязанные к потоку. Сбалансированный — также кнопка после проверки кадров другой версии. Расширенный разрешает автопропуск после такой проверки. Совпадение по длительности недостаточно."
     case strict, balanced, extended
 
     func allowsAutomaticSkip(confirmed: Bool) -> Bool { confirmed || self == .extended }
@@ -76,10 +99,11 @@ struct ReferenceSkipSegment: Hashable, Sendable {
     enum Evidence: Hashable, Sendable {
         case referenceDuration(Double)
         case providerDurationMatch(requestMilliseconds: Int64)
+        case comparedFrames(duration: Double)
 
         func matches(_ duration: Double) -> Bool {
             switch self {
-            case .referenceDuration(let reference):
+            case .referenceDuration(let reference), .comparedFrames(let reference):
                 abs(reference - duration) <= 1
             case .providerDurationMatch(let request):
                 Self.milliseconds(duration) == request
@@ -103,6 +127,18 @@ struct ReferenceSkipSegment: Hashable, Sendable {
     init(interval: MediaSkipInterval, matchedRequest: Int64) {
         self.interval = interval
         evidence = .providerDurationMatch(requestMilliseconds: matchedRequest)
+    }
+
+    init(interval: MediaSkipInterval, comparedDuration: Double) {
+        self.interval = interval
+        evidence = .comparedFrames(duration: comparedDuration)
+    }
+
+    static func verified(_ segments: [Self], duration: Double) -> [MediaSkipInterval] {
+        applicable(segments.filter {
+            if case .comparedFrames = $0.evidence { return true }
+            return false
+        }, duration: duration)
     }
 
     static func applicable(_ segments: [Self], duration: Double) -> [MediaSkipInterval] {

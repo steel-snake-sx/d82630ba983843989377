@@ -48,8 +48,12 @@ private struct LibraryScreen: View {
     @AppStorage(MediaSkipMode.key) private var mediaSkipMode = MediaSkipMode.manual
     @AppStorage(MediaSkipAccuracy.key) private var mediaSkipAccuracy = MediaSkipAccuracy.balanced
     @AppStorage(MediaSkipMode.endingKey) private var endingSkipMode = ""
-    @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
-    @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
+    @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = MediaSkipMode.defaultDelay
+    @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = MediaSkipMode.defaultDelay
+    @AppStorage(MediaSkipMode.recapKey) private var recapSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipMode.creditsKey) private var creditsSkipMode = MediaSkipMode.manual
+    @AppStorage(MediaSkipMode.recapDelayKey) private var recapSkipDelay = MediaSkipMode.defaultDelay
+    @AppStorage(MediaSkipMode.creditsDelayKey) private var creditsSkipDelay = MediaSkipMode.defaultDelay
     @AppStorage(ExternalSubtitleLanguage.key) private var subtitleLanguage = ExternalSubtitleLanguage.any
     @AppStorage(ExternalSubtitleLanguage.autoSearchKey) private var autoSearchExternalSubtitles = false
     #if NATIVE_TORRENT
@@ -834,10 +838,16 @@ private struct LibraryScreen: View {
                 PlaybackAutomationPicker(title: "Опенинги и заставки", mode: $mediaSkipMode,
                                          delay: $openingSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
                 UXRule()
-                PlaybackAutomationPicker(title: "Эндинги и титры", mode: Binding(
+                PlaybackAutomationPicker(title: "Эндинги", mode: Binding(
                     get: { MediaSkipMode(rawValue: endingSkipMode) ?? mediaSkipMode },
                     set: { endingSkipMode = $0.rawValue }
                 ), delay: $endingSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
+                UXRule()
+                PlaybackAutomationPicker(title: "Повтор предыдущих событий", mode: $recapSkipMode,
+                                         delay: $recapSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
+                UXRule()
+                PlaybackAutomationPicker(title: "Титры", mode: $creditsSkipMode,
+                                         delay: $creditsSkipDelay, delays: MediaSkipMode.delays).uxSettingInsets()
                 UXRule()
                 PlaybackAutomationPicker(title: "Следующая серия", mode: Binding(
                     get: { NextEpisodeSettings.mode(episodeMode, fallback: autoplay) },
