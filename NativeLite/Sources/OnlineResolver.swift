@@ -847,7 +847,7 @@ struct OnlineResolver {
     }
 
     private func resolveAnimeLib(target: PlaybackDiscoveryTarget, onLinks: DeliverLinks,
-                                 onRegionDenial: @Sendable () -> Void) async -> (String, [MediaLink], String?) {
+                                 onRegionDenial: @escaping @Sendable () -> Void) async -> (String, [MediaLink], String?) {
         let source = AnimeLibSource(session: session)
         let trace = SourceDiscoveryLog.current
         let selected = target.releaseScoped ? target.local : target.global
@@ -1080,7 +1080,7 @@ struct OnlineResolver {
                         selectedMatch = Self.pickRezkaMatch(
                             from: matches,
                             titles: target.queries(limit: 4),
-                            year: target.year,
+                            year: target.item.year,
                             season: targetSeason,
                             isSeries: isLikelySeries
                         )
