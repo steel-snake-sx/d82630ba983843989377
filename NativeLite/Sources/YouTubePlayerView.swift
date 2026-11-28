@@ -259,12 +259,16 @@ struct YouTubePlayerView: View {
         let plan = if isAnime || direct == nil { await context.metadataLookup?.load(session: session) }
                    else { nil as PlaybackDiscoveryPlan? }
         guard !Task.isCancelled, skipLookupKey == key else { return }
-        async let aniSkip: [ReferenceSkipSegment] = if let release = plan?.release {
-            (try? await AniSkipSource(session: session).segments(for: release, duration: duration)) ?? []
-        } else { [] }
-        async let skipDB: [ReferenceSkipSegment] = if let target = direct ?? plan?.subtitleVideos.compactMap(SkipDBSource.Target.init).first {
-            (try? await SkipDBSource(session: session).segments(for: target, milliseconds: key.milliseconds)) ?? []
-        } else { [] }
+        let release = plan?.release
+        let skipTarget = direct ?? plan?.subtitleVideos.compactMap(SkipDBSource.Target.init).first
+        async let aniSkip: [ReferenceSkipSegment] = {
+            guard let release else { return [] }
+            return (try? await AniSkipSource(session: session).segments(for: release, duration: duration)) ?? []
+        }()
+        async let skipDB: [ReferenceSkipSegment] = {
+            guard let skipTarget else { return [] }
+            return (try? await SkipDBSource(session: session).segments(for: skipTarget, milliseconds: key.milliseconds)) ?? []
+        }()
         let (anime, general) = await (aniSkip, skipDB)
         guard !Task.isCancelled, skipLookupKey == key else { return }
         DebugDiagnosticsStore.log("Пропуск", "AniSkip=\(anime.count) SkipDB=\(general.count) evidence=duration-only")
