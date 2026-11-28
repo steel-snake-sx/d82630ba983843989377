@@ -5,8 +5,9 @@ struct ExternalSubtitle: Codable, Hashable, Sendable {
     let url: String
 }
 
-enum ExternalSubtitleLanguage: String, CaseIterable {
+enum ExternalSubtitleLanguage: String, CaseIterable, Sendable {
     static let key = "player-external-subtitle-language-v1"
+    static let autoSearchKey = "player-external-subtitle-auto-search-v1"
     case any, russian, english
 
     var title: String {
@@ -23,6 +24,73 @@ enum ExternalSubtitleLanguage: String, CaseIterable {
         case "en", "eng": self = .english
         default: return nil
         }
+    }
+}
+
+struct SubtitleSearchResult: Sendable {
+    enum Match: Int, Sendable {
+        case metadata, identifier, fileHash
+
+        var label: String {
+            switch self {
+            case .fileHash: "Точный хеш"
+            case .identifier: "По ID"
+            case .metadata: "По названию и году"
+            }
+        }
+    }
+
+    let id: String
+    let url: String
+    let language: ExternalSubtitleLanguage
+    let provider: String
+    let release: String?
+    let match: Match
+    var matchingReleaseName = false
+    var durationDifference: Double?
+    var trusted = false
+    var priority = 0
+
+    var subtitle: ExternalSubtitle {
+        let timing = durationDifference.map { abs($0) <= 1 ? "±1 с по длительности" : "Другая длительность" }
+        let details = [match.label, timing].compactMap { $0 }.joined(separator: " · ")
+        let title = [language.title, provider, release, details].compactMap { $0 }.joined(separator: " · ")
+        return .init(label: title, url: url)
+    }
+
+    static func tracks(from results: [Self], excluding urls: Set<String>) -> [ExternalSubtitle] {
+        let sorted = results.sorted { lhs, rhs in
+            if lhs.match != rhs.match { return lhs.match.rawValue > rhs.match.rawValue }
+            if lhs.matchingReleaseName != rhs.matchingReleaseName { return lhs.matchingReleaseName }
+            let a = lhs.durationRank
+            let b = rhs.durationRank
+            if a != b { return a > b }
+            if lhs.language != rhs.language { return lhs.language == .russian }
+            if lhs.trusted != rhs.trusted { return lhs.trusted }
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            return (lhs.release ?? "", lhs.id, lhs.url) < (rhs.release ?? "", rhs.id, rhs.url)
+        }
+        var ids = Set<String>()
+        var seen = urls
+        var counts: [ExternalSubtitleLanguage: Int] = [:]
+        return sorted.compactMap { result in
+            guard counts[result.language, default: 0] < 12, !seen.contains(result.url),
+                  ids.insert(result.id).inserted else { return nil }
+            seen.insert(result.url)
+            counts[result.language, default: 0] += 1
+            return result.subtitle
+        }
+    }
+
+    private var durationRank: Int {
+        guard let durationDifference else { return 1 }
+        return abs(durationDifference) <= 1 ? 2 : 0
+    }
+
+    static func safeLabel(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let clean = String(value.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        return CatalogIdentity.nonblank(String(clean.prefix(100)))
     }
 }
 

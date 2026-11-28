@@ -79,6 +79,7 @@ struct PlaybackAlternative: StreamPickerVariant {
     var container: PlaybackContainer? = nil
     var skipMetadata: MediaSkipMetadata? = nil
     var subtitleFile: StremioSubtitleFile? = nil
+    var subtitleReleaseName: String? = nil
 
     var sourceName: String { source ?? title }
     var group: DetailSourceGroup {
@@ -111,7 +112,8 @@ extension PlaybackAlternative {
                   quality: StreamQuality.declaredLabel(for: link), subtitles: link.nativeSubtitles,
                   source: source, preference: metadata?.preference,
                    headers: NetworkManager.playbackHeaders(for: url, hint: source), container: link.playbackContainer,
-                   skipMetadata: link.skipMetadata, subtitleFile: link.subtitleFile)
+                    skipMetadata: link.skipMetadata, subtitleFile: link.subtitleFile,
+                    subtitleReleaseName: link.subtitleReleaseName)
     }
 }
 
@@ -134,6 +136,7 @@ struct PlayerLaunchItem: Identifiable {
     var skipMetadata: MediaSkipMetadata? = nil
     var startupTrace: PlaybackStartupTrace? = nil
     var subtitleFile: StremioSubtitleFile? = nil
+    var subtitleReleaseName: String? = nil
     var torrentSubtitleFile: (() async throws -> StremioSubtitleFile)? = nil
 
     var isOffline: Bool { url.isFileURL }
@@ -147,7 +150,8 @@ struct PlayerLaunchItem: Identifiable {
             url: original, voice: currentVoice, quality: currentQuality ?? context?.declaredQuality,
             subtitles: subtitles, source: source, preference: context?.variant, headers: headers,
             container: container ?? existing?.container, skipMetadata: skipMetadata ?? existing?.skipMetadata,
-            subtitleFile: subtitleFile ?? existing?.subtitleFile
+            subtitleFile: subtitleFile ?? existing?.subtitleFile,
+            subtitleReleaseName: subtitleReleaseName ?? existing?.subtitleReleaseName
         )
     }
 }
@@ -192,6 +196,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     @Published private(set) var failure: Failure?
     @Published private(set) var externalSubtitle: ExternalSubtitle?
     @Published private(set) var matchedSubtitles: [ExternalSubtitle] = []
+    @Published private(set) var subtitleTracksReady = false
     @Published private(set) var externalCaption: String?
     @Published private(set) var nativeSubtitles: [PlayerNativeTrack] = []
     @Published private(set) var selectedNativeSubtitle: Int?
@@ -629,8 +634,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
     }
 
     func installMatchingSubtitles(_ tracks: [ExternalSubtitle], for source: PlaybackAlternative) {
-        guard !didClose, !isSwitching, variant.sameVariant(as: source), variant.subtitleFile == source.subtitleFile,
-              variant.subtitles.isEmpty, nativeSubtitles.isEmpty, subtitleModel.subtitleInfos.isEmpty else { return }
+        guard !didClose, !isSwitching, variant.sameVariant(as: source), variant.subtitleFile == source.subtitleFile else { return }
         matchedSubtitles = tracks
     }
 
@@ -946,6 +950,7 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
 
     private func setupSubtitles(in lane: Lane, preference: PlayerSubtitlePreference?) {
         subtitleTask?.cancel()
+        subtitleTracksReady = false
         subtitleModel.selectedSubtitleInfo = nil
         subtitleModel.url = lane.route.url
         nativeSubtitleGroup = nil
@@ -956,6 +961,9 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         setExternalSubtitle(lane.variant.subtitles.first { $0 == external }
             ?? (replacements.count == 1 ? replacements.first : nil))
         subtitleTask = Task { @MainActor [weak self, weak lane] in
+            defer {
+                if let self, let lane, !Task.isCancelled, active === lane { subtitleTracksReady = true }
+            }
             if let item = (lane?.layer.player as? KSAVPlayer)?.player.currentItem {
                 guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible),
                       let self, let lane, !Task.isCancelled, active === lane else { return }

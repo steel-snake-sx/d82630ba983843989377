@@ -1130,16 +1130,19 @@ struct MediaDetailScreen: View {
 
     private func subtitleReference(for episode: Episode?) -> StremioReference? {
         let request = lookup(for: episode?.id)
-        if let id = request.stremioID, let reference = item.stremio {
+        if let reference = item.stremio,
+           let id = requiresEpisode ? episode?.id.value(in: .stremio) : reference.itemID {
             let pattern = reference.type == "series" ? #"\A(?:tt[0-9]+:[0-9]+:[0-9]+|kitsu:[0-9]+:[0-9]+)\z"#
                 : #"\A(?:tt[0-9]+|kitsu:[0-9]+)\z"#
-            if id.range(of: pattern, options: .regularExpression) != nil {
+            if id.range(of: pattern, options: .regularExpression) != nil,
+               id == reference.itemID || id.hasPrefix(reference.itemID + ":") {
                 return .init(type: reference.type, itemID: id)
             }
         }
         guard let imdb = request.imdbID, CatalogIdentity.imdbID(imdb) else { return nil }
         if !requiresEpisode { return .init(type: "movie", itemID: imdb) }
-        guard let episode, let season = episode.season.flatMap(Int.init), season > 0,
+        guard !PlaybackDiscoveryTarget.isReleaseCard(item), item.anime != true,
+              let episode, case .catalog = episode.id.track, let season = episode.season.flatMap(Int.init), season > 0,
               let number = episode.number.flatMap(Int.init), number > 0 else { return nil }
         return .init(type: "series", itemID: "\(imdb):\(season):\(number)")
     }

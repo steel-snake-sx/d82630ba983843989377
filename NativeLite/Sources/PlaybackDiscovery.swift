@@ -24,7 +24,12 @@ struct PlaybackDiscoveryTarget: Sendable {
     var durationMinutes: Int?
 
     var verifiedReleaseEpisode: Int? {
-        guard releaseScoped, let malID, malID > 0, let local, local.season == 1,
+        guard let malID, malID > 0 else { return nil }
+        return releaseEpisode
+    }
+
+    var releaseEpisode: Int? {
+        guard releaseScoped, let local, local.season == 1,
               let count = item.episodeCount, local.number > 0, local.number <= count else { return nil }
         return local.number
     }
@@ -132,18 +137,36 @@ struct PlaybackDiscoveryTarget: Sendable {
 
 /// Reuse source discovery's catalog mapping for metadata requested after the
 /// player starts. No streaming provider URLs are needed for this lookup.
-struct PlaybackMetadataLookup: Sendable {
+actor PlaybackMetadataLookup {
     let item: LibraryItem
     let imdbID: String?
     let local: PlaybackDiscoveryTarget.Episode?
     let displayed: PlaybackDiscoveryTarget.Episode?
     let tmdbOrder: Bool
     let tmdbToken: String
+    private var loading: Task<PlaybackDiscoveryPlan, Never>?
+
+    init(item: LibraryItem, imdbID: String?, local: PlaybackDiscoveryTarget.Episode?,
+         displayed: PlaybackDiscoveryTarget.Episode?, tmdbOrder: Bool, tmdbToken: String) {
+        self.item = item
+        self.imdbID = imdbID
+        self.local = local
+        self.displayed = displayed
+        self.tmdbOrder = tmdbOrder
+        self.tmdbToken = tmdbToken
+    }
 
     func load(session: URLSession) async -> PlaybackDiscoveryPlan {
-        await PlaybackDiscoveryPlan.load(item: item, imdbID: imdbID, local: local, displayed: displayed,
-                                         tmdbOrder: tmdbOrder, session: session, tmdbToken: tmdbToken, runID: UUID()) { _ in }
+        if let loading { return await loading.value }
+        let task = Task(priority: .utility) {
+            await PlaybackDiscoveryPlan.load(item: item, imdbID: imdbID, local: local, displayed: displayed,
+                                             tmdbOrder: tmdbOrder, session: session, tmdbToken: tmdbToken, runID: UUID()) { _ in }
+        }
+        loading = task
+        return await task.value
     }
+
+    func cancel() { loading?.cancel(); loading = nil }
 }
 
 struct PlaybackDiscoveryWork: Sendable {
@@ -180,6 +203,26 @@ struct PlaybackDiscoveryPlan: Sendable {
     var release: PlaybackDiscoveryTarget?
     var imdbID: String?
     var kitsuID: Int?
+    var anilistID: Int?
+
+    var subtitleVideos: [StremioReference] {
+        var videos: [StremioReference] = []
+        if let kitsuID, kitsuID > 0, let release {
+            if release.item.kind == .movie {
+                videos.append(.init(type: "movie", itemID: "kitsu:\(kitsuID)"))
+            } else if let episode = release.verifiedReleaseEpisode {
+                videos.append(.init(type: "series", itemID: "kitsu:\(kitsuID):\(episode)"))
+            }
+        }
+        if let imdbID, CatalogIdentity.imdbID(imdbID) {
+            if target.item.kind == .movie {
+                videos.append(.init(type: "movie", itemID: imdbID))
+            } else if let global = target.global, global.season > 0, global.number > 0 {
+                videos.append(.init(type: "series", itemID: "\(imdbID):\(global.season):\(global.number)"))
+            }
+        }
+        return videos
+    }
 
     static func load(item: LibraryItem, imdbID: String?, local: PlaybackDiscoveryTarget.Episode?,
                      displayed: PlaybackDiscoveryTarget.Episode?, tmdbOrder: Bool, session: URLSession,
@@ -305,6 +348,7 @@ struct PlaybackDiscoveryPlan: Sendable {
         if let mal = plan.release?.malID {
             guard let rows = index.byMAL[mal], rows.count == 1, let ids = rows.first else { return plan }
             plan.kitsuID = ids.kitsu_id
+            plan.anilistID = ids.anilist_id
             if item.kind == .movie {
                 let imdb = Set((ids.imdb_id ?? []).filter(CatalogIdentity.imdbID))
                 if ids.themoviedb_id?.movie?.count == 1, imdb.count == 1, let candidate = imdb.first,
@@ -313,7 +357,7 @@ struct PlaybackDiscoveryPlan: Sendable {
                     plan.imdbID = candidate
                     plan = .init(target: .init(item: updated, titles: PlaybackDiscoveryTarget.names(names + verified.names),
                                                local: nil, global: nil),
-                                 release: plan.release, imdbID: candidate, kitsuID: plan.kitsuID)
+                                  release: plan.release, imdbID: candidate, kitsuID: plan.kitsuID, anilistID: plan.anilistID)
                 }
             } else if let local, let global = index.global(local, for: ids, order: .tvdb),
                       let franchise = await details(ids.themoviedb_id?.tv, isSeries: true),
@@ -323,7 +367,7 @@ struct PlaybackDiscoveryPlan: Sendable {
                 franchiseItem.year = franchise.first_air_date.flatMap { Int($0.prefix(4)) }
                 let target = PlaybackDiscoveryTarget(item: franchiseItem, titles: PlaybackDiscoveryTarget.names(franchise.names),
                                                      local: local, global: global, releaseScoped: false)
-                plan = .init(target: target, release: plan.release, imdbID: imdb, kitsuID: plan.kitsuID)
+                plan = .init(target: target, release: plan.release, imdbID: imdb, kitsuID: plan.kitsuID, anilistID: plan.anilistID)
                 metadataLog.attempt("mapped_tvdb", "\(ids.tvdb_id ?? 0):\(global.season):\(global.number)")
             }
             return plan
@@ -364,9 +408,10 @@ struct PlaybackDiscoveryPlan: Sendable {
         release.durationMinutes = work.duration
         plan.release = release
         plan.kitsuID = ids.kitsu_id
+        plan.anilistID = ids.anilist_id
         if let exact, let global = index.global(exact, for: ids, order: .tvdb) {
             plan = .init(target: .init(item: updated, titles: names, local: local, global: global, releaseScoped: false),
-                         release: release, imdbID: suppliedID ?? catalogIMDb, kitsuID: plan.kitsuID)
+                         release: release, imdbID: suppliedID ?? catalogIMDb, kitsuID: plan.kitsuID, anilistID: plan.anilistID)
         } else if tmdbOrder, item.kind == .series {
             plan.imdbID = nil
         }

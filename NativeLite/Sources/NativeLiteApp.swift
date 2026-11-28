@@ -51,6 +51,7 @@ private struct LibraryScreen: View {
     @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
     @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
     @AppStorage(ExternalSubtitleLanguage.key) private var subtitleLanguage = ExternalSubtitleLanguage.any
+    @AppStorage(ExternalSubtitleLanguage.autoSearchKey) private var autoSearchExternalSubtitles = false
     #if NATIVE_TORRENT
     @AppStorage(TorrentPeerWait.key) private var torrentPeerWait = TorrentPeerWait.defaultSeconds
     @State private var customPeerWait = ""
@@ -367,6 +368,7 @@ private struct LibraryScreen: View {
                     stop: stop,
                     startupTrace: trace,
                     subtitleFile: request.subtitleFile,
+                    subtitleReleaseName: request.subtitleReleaseName,
                     torrentSubtitleFile: subtitleFile
                 )
             }
@@ -843,11 +845,14 @@ private struct LibraryScreen: View {
                 ), delay: $episodeDelay, delays: NextEpisodeSettings.delays).uxSettingInsets()
             }
             UXSettingsSection("Субтитры") {
-                Picker("Язык внешних субтитров", selection: $subtitleLanguage) {
+                Picker("Предпочтительный язык внешних субтитров", selection: $subtitleLanguage) {
                     ForEach(ExternalSubtitleLanguage.allCases, id: \.self) { language in
                         Text(language.title).tag(language)
                     }
                 }.uxSettingInsets()
+                UXRule()
+                Toggle("Искать внешние субтитры, если нет дорожек", isOn: $autoSearchExternalSubtitles)
+                    .uxSettingInsets()
             }
             UXSettingsSection("Прямое воспроизведение") {
                 address("HTTPS-видео или magnet", text: $streamInput).uxSettingInsets()
@@ -1054,7 +1059,7 @@ private struct LibraryScreen: View {
     private static let builtInStremioPresets: [(title: String, url: String)] = [
         ("Torrentio RU (RuTor / Rutracker / YTS)", "https://torrentio.strem.fun/providers=yts,eztv,rutor,rutracker,nyaasi|language=russian/manifest.json"),
         ("Comet (торрент-агрегатор)", "https://comet.feels.legal/eyJlbmFibGVUb3JyZW50Ijp0cnVlLCJtYXhSZXN1bHRzUGVyUmVzb2x1dGlvbiI6OCwibGFuZ3VhZ2VzIjp7InByZWZlcnJlZCI6WyJydSIsImVuIl19LCJkZWR1cGxpY2F0ZVN0cmVhbXMiOnRydWV9/manifest.json"),
-        ("OpenSubtitles v3+ (RU/EN)", "https://opensubtitles.stremio.homes/en%7Cru/ai-translated=false%7Cfrom=all/manifest.json"),
+        ("OpenSubtitles v3+ (RU/EN)", StremioEndpoint.openSubtitlesURL),
         ("AniLibria Stremio", "https://anilibria-stremio.online/manifest.json")
     ]
 
@@ -1599,7 +1604,8 @@ private struct LibraryScreen: View {
                         source: source,
                         preference: metadata?.preference,
                         headers: NetworkManager.playbackHeaders(for: altURL, hint: source),
-                         container: alt.playbackContainer, skipMetadata: alt.skipMetadata, subtitleFile: alt.subtitleFile
+                          container: alt.playbackContainer, skipMetadata: alt.skipMetadata, subtitleFile: alt.subtitleFile,
+                          subtitleReleaseName: alt.subtitleReleaseName
                     )
                 }
                 func launch(_ playbackURL: URL, stop: (() -> Void)? = nil) {
@@ -1614,7 +1620,7 @@ private struct LibraryScreen: View {
                         alternatives: mappedAlts, currentVoice: link.voice, currentQuality: StreamQuality.declaredLabel(for: link),
                         headers: launchHeaders, stop: stop, originalURL: url,
                         currentSource: sourceHint, container: link.playbackContainer, skipMetadata: link.skipMetadata,
-                        startupTrace: trace, subtitleFile: link.subtitleFile
+                         startupTrace: trace, subtitleFile: link.subtitleFile, subtitleReleaseName: link.subtitleReleaseName
                     )
                 }
                 if StreamProxyServer.shouldProxy(url: url, sourceHint: sourceHint) {
@@ -1640,7 +1646,8 @@ private struct LibraryScreen: View {
                 torrentRequest = TorrentRequest(url: url, index: link.torrentFileIndex,
                                                 position: position, context: context,
                                                 subtitles: link.nativeSubtitles, trace: trace,
-                                                subtitleFile: link.torrentFileIndex == nil ? nil : link.subtitleFile)
+                                                 subtitleFile: link.torrentFileIndex == nil ? nil : link.subtitleFile,
+                                                 subtitleReleaseName: link.torrentFileIndex == nil ? nil : link.subtitleReleaseName)
                 #else
                 _ = url
                 throw MediaLocationError.torrentNeedsEngine
@@ -1942,5 +1949,6 @@ private struct TorrentRequest: Identifiable {
     var subtitles: [ExternalSubtitle] = []
     var trace = PlaybackStartupTrace()
     var subtitleFile: StremioSubtitleFile? = nil
+    var subtitleReleaseName: String? = nil
 }
 #endif

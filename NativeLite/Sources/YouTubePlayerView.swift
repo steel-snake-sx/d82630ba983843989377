@@ -47,6 +47,7 @@ struct YouTubePlayerView: View {
     @AppStorage(MediaSkipMode.openingDelayKey) private var openingSkipDelay = 3
     @AppStorage(MediaSkipMode.endingDelayKey) private var endingSkipDelay = 3
     @AppStorage(ExternalSubtitleLanguage.key) private var subtitleLanguage = ExternalSubtitleLanguage.any
+    @AppStorage(ExternalSubtitleLanguage.autoSearchKey) private var autoSearchExternalSubtitles = false
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
     @State private var qualitySettings = DisplayQualitySettings.load()
     @State private var showsHiddenQuality = false
@@ -86,7 +87,8 @@ struct YouTubePlayerView: View {
     @State private var subtitleLookup: Task<Void, Never>?
     @State private var subtitleLookupEmpty = false
     @State private var subtitleLookupUnavailable = false
-    @State private var metadataPlan: PlaybackDiscoveryPlan?
+    @State private var searchedSubtitleVariant: String?
+    @State private var subtitleLanguageOverride: ExternalSubtitleLanguage?
     @State private var videoZoom: PlayerZoom?
     @GestureState private var pinch: MagnifyGesture.Value?
 
@@ -145,15 +147,8 @@ struct YouTubePlayerView: View {
             .task(id: skipLookupKey, priority: .utility) {
                 guard let key = skipLookupKey, let lookup = item.context?.metadataLookup else { return }
                 let source = playback.variant
-                let plan: PlaybackDiscoveryPlan
-                if let metadataPlan {
-                    plan = metadataPlan
-                } else {
-                    plan = await lookup.load(session: session)
-                    guard !Task.isCancelled else { return }
-                    metadataPlan = plan
-                }
-                guard let release = plan.release,
+                let plan = await lookup.load(session: session)
+                guard !Task.isCancelled, let release = plan.release,
                       let segments = try? await AniSkipSource(session: session).segments(for: release, duration: key.duration),
                       !Task.isCancelled, skipLookupKey == key else { return }
                 playback.setReferenceSkipSegments(segments, for: source)
@@ -174,8 +169,14 @@ struct YouTubePlayerView: View {
             .onChange(of: playback.isSwitching) { _, switching in
                 if switching { cancelSubtitleLookup() }
             }
-            .onChange(of: sheet) { _, value in
-                if value != .subtitles { cancelSubtitleLookup() }
+            .onChange(of: automaticSubtitleVariant, initial: true) { _, id in
+                if id != nil { findSubtitles(automatic: true) }
+            }
+            .onChange(of: selectedSubtitleLanguage) {
+                cancelSubtitleLookup()
+                searchedSubtitleVariant = nil
+                playback.installMatchingSubtitles([], for: playback.variant)
+                if sheet == .subtitles { findSubtitles() }
             }
             .task(id: prefetchPreference, priority: .utility) {
                 guard let preference = prefetchPreference,
@@ -352,6 +353,7 @@ struct YouTubePlayerView: View {
         nextTask?.cancel()
         episodeRequest?.cancel()
         cancelSubtitleLookup()
+        if let lookup = item.context?.metadataLookup { Task { await lookup.cancel() } }
         if !sharesRotation { playerRotation.stop() }
         playback.close()
     }
@@ -1020,16 +1022,25 @@ struct YouTubePlayerView: View {
         case .subtitles:
             panelNavigation("Субтитры") {
                 PlayerSubtitlesRows(playback: playback, model: playback.subtitleModel) { sheet = nil }
-                if canFindSubtitles && playback.matchedSubtitles.isEmpty {
+                if canFindSubtitles {
                     Section("Внешние субтитры") {
-                        if subtitleLookup != nil { ProgressView("Ищем по версии видео…") }
-                        else if subtitleLookupUnavailable {
-                            Text("Не удалось проверить точную версию видео.").foregroundStyle(.secondary)
-                        } else if subtitleLookupEmpty {
-                            Text("Не найдено субтитров для этой версии.").foregroundStyle(.secondary)
+                        Picker("Язык поиска", selection: Binding(
+                            get: { selectedSubtitleLanguage }, set: { subtitleLanguageOverride = $0 }
+                        )) {
+                            ForEach(ExternalSubtitleLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
                         }
-                        Button("Найти субтитры для этой версии") { findSubtitles() }
+                        if subtitleLookup != nil { ProgressView("Ищем субтитры…") }
+                        else if subtitleLookupUnavailable {
+                            Text("Часть каталогов недоступна. Можно повторить поиск.").foregroundStyle(.secondary)
+                        } else if subtitleLookupEmpty {
+                            Text("Подходящих субтитров не найдено.").foregroundStyle(.secondary)
+                        }
+                        Button(playback.matchedSubtitles.isEmpty ? "Найти субтитры" : "Повторить поиск") { findSubtitles() }
                             .disabled(subtitleLookup != nil)
+                        if !playback.matchedSubtitles.isEmpty {
+                            Text("Для дорожек без точного хеша проверьте синхронизацию вручную.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -1312,60 +1323,65 @@ struct YouTubePlayerView: View {
     }
 
     private var canFindSubtitles: Bool {
-        guard let context = item.context, context.subtitleVideo != nil, !context.subtitleEndpoints.isEmpty else { return false }
-        return playback.isReady && !playback.isSwitching &&
-            (playback.variant.subtitleFile != nil || torrentSubtitleProbe != nil ||
-             httpsURL(playback.variant.url.absoluteString) != nil) &&
-            playback.variant.container != .hls && playback.variant.url.pathExtension.lowercased() != "m3u8" &&
-            playback.variant.subtitles.isEmpty && playback.nativeSubtitles.isEmpty && playback.subtitleModel.subtitleInfos.isEmpty
+        guard let context = item.context, context.subtitleVideo != nil || context.metadataLookup != nil else { return false }
+        return playback.isReady && !playback.isSwitching
+    }
+
+    private var selectedSubtitleLanguage: ExternalSubtitleLanguage { subtitleLanguageOverride ?? subtitleLanguage }
+
+    private var automaticSubtitleVariant: String? {
+        guard autoSearchExternalSubtitles, canFindSubtitles, playback.subtitleTracksReady,
+              playback.isPlaying, !playback.isBuffering, playback.variant.subtitles.isEmpty,
+              playback.nativeSubtitles.isEmpty, playback.subtitleModel.subtitleInfos.isEmpty,
+              searchedSubtitleVariant != playback.variant.id else { return nil }
+        return playback.variant.id
     }
 
     private var torrentSubtitleProbe: (() async throws -> StremioSubtitleFile)? {
         playback.variant.sameVariant(as: item.initialVariant) ? item.torrentSubtitleFile : nil
     }
 
-    private func findSubtitles() {
-        guard subtitleLookup == nil, canFindSubtitles, let context = item.context,
-              let video = context.subtitleVideo else { return }
+    private func findSubtitles(automatic: Bool = false) {
+        guard subtitleLookup == nil, canFindSubtitles, let context = item.context else { return }
         let source = playback.variant
-        let endpoints = context.subtitleEndpoints
-        let language = subtitleLanguage
+        let language = selectedSubtitleLanguage
         let session = session
         let torrentProbe = torrentSubtitleProbe
+        let endpoints = ([try? StremioEndpoint(StremioEndpoint.openSubtitlesURL)].compactMap { $0 } + context.subtitleEndpoints)
+        var manifests = Set<URL>()
+        let search = ExternalSubtitleSearch(session: session,
+                                            endpoints: Array(endpoints.filter { manifests.insert($0.manifest).inserted }.prefix(4)),
+                                            directVideo: context.subtitleVideo, metadata: context.metadataLookup,
+                                            language: language, releaseName: source.subtitleReleaseName,
+                                            duration: playback.times.duration, suppliedHash: source.subtitleFile)
+        let probe: (() async -> StremioSubtitleFile?)? = if source.subtitleFile != nil {
+            nil
+        } else if let torrentProbe {
+            { try? await torrentProbe() }
+        } else if !automatic, source.container != .hls, source.url.pathExtension.lowercased() != "m3u8",
+                  httpsURL(source.url.absoluteString) != nil {
+            { try? await StremioSubtitleFile.probe(source.url, headers: source.headers, sourceHint: source.sourceName, session: session) }
+        } else {
+            nil
+        }
         subtitleLookupEmpty = false
         subtitleLookupUnavailable = false
+        searchedSubtitleVariant = source.id
         subtitleLookup = Task {
-            let file: StremioSubtitleFile
-            do {
-                if let supplied = source.subtitleFile {
-                    file = supplied
-                } else if let torrentProbe {
-                    file = try await torrentProbe()
-                } else {
-                    file = try await StremioSubtitleFile.probe(source.url, headers: source.headers,
-                                                               sourceHint: source.sourceName, session: session)
+            var results: [SubtitleSearchResult] = []
+            let suppliedURLs = Set(source.subtitles.map(\.url))
+            for await update in search.updates(probe: probe) {
+                guard !Task.isCancelled, !playback.isSwitching, playback.variant.sameVariant(as: source) else { return }
+                switch update {
+                case .tracks(let tracks):
+                    results += tracks
+                    playback.installMatchingSubtitles(SubtitleSearchResult.tracks(from: results, excluding: suppliedURLs), for: source)
+                case .failed:
+                    subtitleLookupUnavailable = true
                 }
-            } catch {
-                guard !Task.isCancelled else { return }
-                subtitleLookupUnavailable = true
-                subtitleLookup = nil
-                return
-            }
-            let tracks = await withTaskGroup(of: [ExternalSubtitle].self) { group in
-                for endpoint in endpoints {
-                    group.addTask {
-                        let addon = StremioSource(session: session, endpoint: endpoint)
-                        return (try? await addon.matchingSubtitles(video: video, file: file, language: language)) ?? []
-                    }
-                }
-                var seen = Set<String>()
-                var tracks: [ExternalSubtitle] = []
-                for await batch in group { tracks += batch.filter { seen.insert($0.url).inserted } }
-                return Array(tracks.prefix(12))
             }
             guard !Task.isCancelled else { return }
-            playback.installMatchingSubtitles(tracks, for: source)
-            subtitleLookupEmpty = tracks.isEmpty
+            subtitleLookupEmpty = results.isEmpty
             subtitleLookup = nil
         }
     }

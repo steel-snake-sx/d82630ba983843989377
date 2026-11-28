@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-struct StremioReference: Codable, Equatable {
+struct StremioReference: Codable, Equatable, Sendable {
     let type: String
     let itemID: String
     var scope: String?
@@ -21,7 +21,8 @@ struct StremioReference: Codable, Equatable {
     }
 }
 
-struct StremioEndpoint: Equatable {
+struct StremioEndpoint: Equatable, Sendable {
+    static let openSubtitlesURL = "https://opensubtitles.stremio.homes/en%7Cru/ai-translated=false%7Cfrom=all/manifest.json"
     let manifest: URL
     var identity: String { PlaybackVariantPreference.digest(manifest.absoluteString) }
 
@@ -36,12 +37,13 @@ struct StremioEndpoint: Equatable {
     }
 
     func url(resource: String, type: String, id: String, search: String = "", genre: String? = nil,
-             subtitleFile: StremioSubtitleFile? = nil) throws -> URL {
+             subtitleFile: StremioSubtitleFile? = nil, subtitleFilename: String? = nil) throws -> URL {
         guard ["catalog", "meta", "stream", "subtitles"].contains(resource),
               ["movie", "series"].contains(type), !id.isEmpty, id.utf8.count <= 256,
               id != ".", id != "..", !id.contains("/"), !id.contains("\\"),
               genre == nil || (resource == "catalog" && search.isEmpty && genre?.isEmpty == false),
-              (resource == "subtitles") == (subtitleFile != nil),
+              (subtitleFile == nil && subtitleFilename == nil) || resource == "subtitles",
+              resource != "subtitles" || (search.isEmpty && genre == nil),
               var parts = URLComponents(url: manifest, resolvingAgainstBaseURL: false) else {
             throw MediaLocationError.invalidCatalog
         }
@@ -55,9 +57,16 @@ struct StremioEndpoint: Equatable {
         }
         let prefix = String(parts.percentEncodedPath[...separator])
         let extra: String
-        if let subtitleFile {
-            let size = subtitleFile.bytes.map { "&videoSize=\($0)" } ?? ""
-            extra = "/videoHash=\(subtitleFile.hash)\(size)"
+        if resource == "subtitles" {
+            var fields: [String] = []
+            if let subtitleFile {
+                fields.append("videoHash=\(subtitleFile.hash)")
+                if let size = subtitleFile.bytes { fields.append("videoSize=\(size)") }
+            }
+            if let name = Self.releaseName(subtitleFilename)?.addingPercentEncoding(withAllowedCharacters: unreserved) {
+                fields.append("filename=\(name)")
+            }
+            extra = fields.isEmpty ? "" : "/" + fields.joined(separator: "&")
         } else if let genre {
             guard genre.utf8.count <= 120, let value = genre.addingPercentEncoding(withAllowedCharacters: unreserved) else {
                 throw MediaLocationError.invalidCatalog
@@ -69,6 +78,13 @@ struct StremioEndpoint: Equatable {
         parts.percentEncodedPath = "\(prefix)\(resource)/\(type)/\(identifier)\(extra).json"
         guard let url = parts.url else { throw MediaLocationError.invalidCatalog }
         return url
+    }
+
+    static func releaseName(_ name: String?) -> String? {
+        guard let name = CatalogIdentity.nonblank(name), name.utf8.count <= 240,
+              name.rangeOfCharacter(from: .controlCharacters) == nil,
+              !name.contains("/"), !name.contains("\\"), !name.contains("?") else { return nil }
+        return name
     }
 }
 
@@ -270,7 +286,7 @@ struct StremioSource {
 
     private struct Stream: Decodable {
         enum Keys: CodingKey { case name, title, description, url, infoHash, fileIdx, sources, subtitles, behaviorHints }
-        enum HintKeys: CodingKey { case proxyHeaders, bingeGroup, videoHash, videoSize }
+        enum HintKeys: CodingKey { case proxyHeaders, bingeGroup, videoHash, videoSize, filename }
         enum SubtitleKeys: CodingKey { case url, lang, label }
         let link: MediaLink?
 
@@ -295,17 +311,20 @@ struct StremioSource {
             let needsHeaders: Bool
             let continuityID: String?
             let subtitleFile: StremioSubtitleFile?
+            let subtitleReleaseName: String?
             if let hints = try? row.nestedContainer(keyedBy: HintKeys.self, forKey: .behaviorHints) {
                 needsHeaders = hints.contains(.proxyHeaders) && (try? hints.decodeNil(forKey: .proxyHeaders)) != true
                 continuityID = (try? hints.decode(String.self, forKey: .bingeGroup)).flatMap {
                     $0.utf8.count <= 256 ? PlaybackVariantPreference.nonempty($0) : nil
                 }
                 subtitleFile = StremioSubtitleFile(hash: try? hints.decode(String.self, forKey: .videoHash),
-                                                    bytes: try? hints.decode(Int64.self, forKey: .videoSize))
+                                                     bytes: try? hints.decode(Int64.self, forKey: .videoSize))
+                subtitleReleaseName = StremioEndpoint.releaseName(try? hints.decode(String.self, forKey: .filename))
             } else {
                 needsHeaders = row.contains(.behaviorHints) && (try? row.decodeNil(forKey: .behaviorHints)) != true
                 continuityID = nil
                 subtitleFile = nil
+                subtitleReleaseName = nil
             }
             let subtitles = Self.subtitles(in: row)
 
@@ -313,11 +332,14 @@ struct StremioSource {
                 switch location {
                 case .stream(let direct) where !needsHeaders:
                     link = MediaLink(title: label, url: direct.absoluteString, quality: quality,
-                                      externalSubtitles: subtitles, continuityID: continuityID, subtitleFile: subtitleFile)
+                                      externalSubtitles: subtitles, continuityID: continuityID, subtitleFile: subtitleFile,
+                                      subtitleReleaseName: subtitleReleaseName)
                     return
                 case .torrent(let torrent) where validIndex && (!needsHeaders || torrent.scheme?.lowercased() == "magnet"):
                     link = MediaLink(title: label, url: torrent.absoluteString, quality: quality,
-                                     torrentFileIndex: fileIndex, externalSubtitles: subtitles)
+                                     torrentFileIndex: fileIndex, externalSubtitles: subtitles,
+                                     subtitleFile: fileIndex == nil ? nil : subtitleFile,
+                                     subtitleReleaseName: fileIndex == nil ? nil : subtitleReleaseName)
                     return
                 default: break
                 }
@@ -335,7 +357,9 @@ struct StremioSource {
                 }
             }
             link = MediaLink(title: label, url: Self.magnet(hash: hash, sources: sources),
-                             quality: quality, torrentFileIndex: fileIndex, externalSubtitles: subtitles)
+                             quality: quality, torrentFileIndex: fileIndex, externalSubtitles: subtitles,
+                             subtitleFile: fileIndex == nil ? nil : subtitleFile,
+                             subtitleReleaseName: fileIndex == nil ? nil : subtitleReleaseName)
         }
 
         private static func subtitles(in row: KeyedDecodingContainer<Keys>) -> [ExternalSubtitle]? {
@@ -382,12 +406,15 @@ struct StremioSource {
         }
     }
 
-    func matchingSubtitles(video: StremioReference, file: StremioSubtitleFile,
-                           language: ExternalSubtitleLanguage) async throws -> [ExternalSubtitle] {
-        let manifest = try await manifest()
+    func searchSubtitles(manifest: StremioManifest, video: StremioReference, file: StremioSubtitleFile?, releaseName: String?,
+                         language: ExternalSubtitleLanguage) async throws -> [SubtitleSearchResult] {
         guard manifest.provides("subtitles", item: video) else { return [] }
-        let url = try endpoint.url(resource: "subtitles", type: video.type, id: video.itemID, subtitleFile: file)
-        return Self.matchingSubtitles(try await decode(SubtitleResponse.self, at: url), file: file, language: language)
+        let url = try endpoint.url(resource: "subtitles", type: video.type, id: video.itemID,
+                                   subtitleFile: file, subtitleFilename: releaseName)
+        return Self.subtitleResults(try await decode(SubtitleResponse.self, at: url), video: video, file: file,
+                                    releaseName: releaseName, language: language,
+                                    provider: SubtitleSearchResult.safeLabel(manifest.name) ?? endpoint.manifest.host ?? "Stremio",
+                                    providerID: manifest.id)
     }
 
     private struct SubtitleResponse: Decodable {
@@ -396,28 +423,60 @@ struct StremioSource {
             let lang: String?
             let lang_code: String?
             let moviehash: String?
+            let id: String?
+            let sub_id: Int?
+            let label: String?
+            let title: String?
+            let movieReleaseName: String?
+            let subtitleFileName: String?
+            let from_trusted: Bool?
+            let ai_translated: Bool?
+            let season: Int?
+            let episode: Int?
         }
         let subtitles: [CatalogClassification.Field<Entry>]
     }
 
     static func decodeMatchingSubtitles(_ data: Data, file: StremioSubtitleFile,
                                        language: ExternalSubtitleLanguage) throws -> [ExternalSubtitle] {
-        matchingSubtitles(try JSONDecoder().decode(SubtitleResponse.self, from: data), file: file, language: language)
+        try decodeSubtitleResults(data, video: .init(type: "movie", itemID: ""), file: file, language: language)
+            .filter { $0.match == .fileHash }
+            .map { .init(label: "\($0.language.title) · OpenSubtitles", url: $0.url) }
     }
 
-    private static func matchingSubtitles(_ response: SubtitleResponse, file: StremioSubtitleFile,
-                                          language: ExternalSubtitleLanguage) -> [ExternalSubtitle] {
-        // OpenSubtitles v3+ can fall back to the IMDb/Kitsu ID. Reject those
-        // rows: the request having a hash is not proof that the result matched it.
+    static func decodeSubtitleResults(_ data: Data, video: StremioReference, file: StremioSubtitleFile?,
+                                      language: ExternalSubtitleLanguage, releaseName: String? = nil) throws -> [SubtitleSearchResult] {
+        subtitleResults(try JSONDecoder().decode(SubtitleResponse.self, from: data), video: video, file: file,
+                        releaseName: releaseName, language: language, provider: "OpenSubtitles", providerID: "opensubtitles")
+    }
+
+    private static func subtitleResults(_ response: SubtitleResponse, video: StremioReference, file: StremioSubtitleFile?,
+                                        releaseName: String?, language: ExternalSubtitleLanguage,
+                                        provider: String, providerID: String) -> [SubtitleSearchResult] {
+        let coordinates = video.itemID.split(separator: ":")
+        let imdbSeries = video.type == "series" && coordinates.count == 3 && coordinates[0].hasPrefix("tt")
+        let releaseKey = releaseName.map { CatalogTitleSearch.tokens(($0 as NSString).deletingPathExtension) }
         var seen = Set<String>()
-        return Array(response.subtitles.prefix(400).compactMap { row -> ExternalSubtitle? in
-            guard let entry = row.value, entry.moviehash?.lowercased() == file.hash,
+        return response.subtitles.prefix(400).compactMap { row in
+            guard let entry = row.value, entry.ai_translated != true,
+                  !imdbSeries || (entry.season == nil || entry.season == Int(coordinates[1])),
+                  !imdbSeries || (entry.episode == nil || entry.episode == Int(coordinates[2])),
                   let lang = ExternalSubtitleLanguage(providerCode: entry.lang_code ?? entry.lang),
                   language == .any || language == lang,
                   entry.url.utf8.count <= 8192, let url = httpsURL(entry.url)?.absoluteString,
                   seen.insert(url).inserted else { return nil }
-            return ExternalSubtitle(label: "\(lang.title) · OpenSubtitles", url: url)
-        }.prefix(12))
+            let release = SubtitleSearchResult.safeLabel(entry.movieReleaseName ?? entry.title ?? entry.subtitleFileName ?? entry.label)
+            let matchingName = releaseKey.map { key in
+                !key.isEmpty && [entry.subtitleFileName, entry.movieReleaseName, entry.title].compactMap { $0 }.contains {
+                    CatalogTitleSearch.tokens($0) == key || CatalogTitleSearch.tokens(($0 as NSString).deletingPathExtension) == key
+                }
+            } ?? false
+            let matchesHash = file.map { entry.moviehash?.lowercased() == $0.hash } ?? false
+            let identifier = entry.sub_id.map(String.init) ?? entry.id ?? url
+            return .init(id: "\(providerID):\(lang.rawValue):\(identifier)", url: url, language: lang,
+                         provider: provider, release: release, match: matchesHash ? .fileHash : .identifier,
+                         matchingReleaseName: matchingName, trusted: entry.from_trusted == true)
+        }
     }
 
     private func decode<T: Decodable>(_ type: T.Type, at url: URL) async throws -> T {

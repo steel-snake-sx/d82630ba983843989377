@@ -92,6 +92,50 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertEqual(try StremioSource.decodeMatchingSubtitles(data, file: file, language: .any).count, 2)
     }
 
+    func testSubtitleIDFallbackRanksVerifiedHashAndFiltersConflictingEpisode() throws {
+        let video = StremioReference(type: "series", itemID: "tt1234567:2:4")
+        let endpoint = try StremioEndpoint("https://subtitles.example/settings/manifest.json")
+        XCTAssertEqual(try endpoint.url(resource: "subtitles", type: video.type, id: video.itemID).absoluteString,
+                       "https://subtitles.example/settings/subtitles/series/tt1234567%3A2%3A4.json")
+        let data = Data(#"""
+        {"subtitles":[
+          {"id":"id","lang":"rus","episode":4,"season":2,"title":"Release.WEB","url":"https://subtitles.example/candidate"},
+          {"id":"en","lang":"eng","url":"https://subtitles.example/english"},
+          {"id":"wrong","lang":"rus","episode":4,"season":1,"url":"https://subtitles.example/wrong"},
+          {"id":"hash","lang":"rus","moviehash":"abcdef1234567890","url":"https://subtitles.example/exact"}]}
+        """#.utf8)
+        let file = StremioSubtitleFile(hash: "abcdef1234567890", bytes: nil)
+        let results = try StremioSource.decodeSubtitleResults(data, video: video, file: file, language: .any,
+                                                              releaseName: "Release.WEB.mkv")
+        let ranked = SubtitleSearchResult.tracks(from: results + results, excluding: [])
+        XCTAssertEqual(ranked.map(\.url), ["https://subtitles.example/exact", "https://subtitles.example/candidate",
+                                           "https://subtitles.example/english"])
+        XCTAssertTrue(ranked[0].label.contains("Точный хеш"))
+        XCTAssertTrue(ranked[1].label.contains("По ID"))
+        let withoutFile = try StremioSource.decodeSubtitleResults(data, video: video, file: nil, language: .russian)
+        XCTAssertEqual(withoutFile.map(\.match), [.identifier, .identifier])
+    }
+
+    func testAnime365RejectsConflictingSeasonIDAndAmbiguousText() throws {
+        let data = Data(#"""
+        [
+          {"id":1,"myAnimeListId":10,"anilistId":20,"isActive":1,"year":2020,"type":"tv","numberOfEpisodes":12,"allTitles":["Local Part 2"]},
+          {"id":2,"myAnimeListId":11,"anilistId":21,"isActive":1,"year":2020,"type":"tv","numberOfEpisodes":12,"allTitles":["Local Part 2"]},
+          {"id":3,"isActive":1,"year":2020,"type":"tv","numberOfEpisodes":12,"allTitles":["Local Part 2"]},
+          {"id":4,"isActive":1,"year":2020,"type":"tv","numberOfEpisodes":12,"allTitles":["Local Part 2"]}
+        ]
+        """#.utf8)
+        let rows = try JSONDecoder().decode([Anime365SubtitleSource.Series].self, from: data)
+        let release = PlaybackDiscoveryTarget(item: .init(id: "mal:anime:11", title: "Local Part 2", kind: .series,
+                                                          year: 2020, episodeCount: 12),
+                                               local: .init(season: 1, number: 4), global: .init(season: 2, number: 16))
+        XCTAssertEqual(release.verifiedReleaseEpisode, 4)
+        XCTAssertEqual(Anime365SubtitleSource.series(in: rows, release: release, anilistID: 21)?.series.id, 2)
+        XCTAssertNil(Anime365SubtitleSource.series(in: [rows[0]], release: release, anilistID: 21))
+        XCTAssertNil(Anime365SubtitleSource.series(in: Array(rows.suffix(2)), release: release, anilistID: 21))
+        XCTAssertEqual(Anime365SubtitleSource.series(in: [rows[2]], release: release, anilistID: 21)?.match, .metadata)
+    }
+
     func testVTTParsesCueIdentifiersSettingsAndOverlapsAsPlainText() throws {
         let vtt = """
         WEBVTT

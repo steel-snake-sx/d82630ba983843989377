@@ -12,6 +12,7 @@ actor AnimePlaybackMappings {
         }
         let anidb_id: Int
         let mal_id: Int?
+        var anilist_id: Int? = nil
         let kitsu_id: Int?
         let tvdb_id: Int?
         let imdb_id: [String]?
