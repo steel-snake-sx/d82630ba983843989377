@@ -141,6 +141,7 @@ struct MediaDetailScreen: View {
         let output: AsyncStream<[ResolutionUpdate]>.Continuation
         private var updates: [ResolutionUpdate] = []
         private var scheduled: Task<Void, Never>?
+        private var deliveredSource = false
 
         init(output: AsyncStream<[ResolutionUpdate]>.Continuation) {
             self.output = output
@@ -148,6 +149,12 @@ struct MediaDetailScreen: View {
 
         func append(_ update: ResolutionUpdate) {
             updates.append(update)
+            if !deliveredSource && !update.variants.isEmpty {
+                deliveredSource = true
+                scheduled?.cancel()
+                flush()
+                return
+            }
             guard scheduled == nil else { return }
             scheduled = Task {
                 do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
@@ -1479,10 +1486,14 @@ struct MediaDetailScreen: View {
 
     private func refresh(_ request: Lookup, id: UUID, warmed: PrefetchedEpisode?) async {
         guard request == lookup, resolutionTaskID == id, !Task.isCancelled else { return }
+        let trace = PlaybackStartupTrace()
+        trace.mark(.sourceSearchStarted)
         if let cached = cachedResolutions.first(where: {
             $0.request == request && Date().timeIntervalSince($0.updatedAt) < 120
         }) {
             resolution = cached
+            if !cached.combined.isEmpty { trace.mark(.sourceSearchFirst, count: cached.combined.count) }
+            trace.mark(.sourceSearchFinished, count: cached.combined.count)
             continuePlayback(for: request, resolved: cached.variants)
             return
         }
@@ -1496,6 +1507,8 @@ struct MediaDetailScreen: View {
         var seenResults = Set(results)
         var seenEntries: [DetailSourceGroup: Set<MediaLink>] = [:]
         entries = entries.filter { seenEntries[$0.group, default: []].insert($0.link).inserted }
+        var observedSource = !entries.isEmpty
+        if observedSource { trace.mark(.sourceSearchFirst, count: entries.count) }
         var problems: [String] = previous?.warnings ?? []
         var pendingSources = Set<DetailSourceGroup>()
         defer {
@@ -1539,6 +1552,10 @@ struct MediaDetailScreen: View {
                                             warnings: problems, pending: pendingSources, completed: false)
                 }
             }
+            if !observedSource && !entries.isEmpty {
+                observedSource = true
+                trace.mark(.sourceSearchFirst, count: entries.count)
+            }
             if let pending = continuation,
                pending.target == request.episodeID,
                let preference = pending.transition.preference,
@@ -1549,6 +1566,7 @@ struct MediaDetailScreen: View {
         }
 
         guard !Task.isCancelled, request == lookup, resolutionTaskID == id else { return }
+        trace.mark(.sourceSearchFinished, count: entries.count)
         resolvingRequest = nil
         let completed = Resolution(request: request, variants: results, combined: entries,
                                    warnings: problems, pending: [], completed: true)

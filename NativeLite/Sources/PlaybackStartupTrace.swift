@@ -9,6 +9,7 @@ struct PlaybackStartupTrace: Sendable {
         case engineOpen, engineReady, engineFailed, engineRetry, firstFrame, stablePlayback
         case dns, tcp, tls, demuxOpen, streamInfo, readVideo, decodeVideo, bufferReady
         case sourceLookup, sourceResolved, upstreamResponse, upstreamRetry
+        case sourceSearchStarted, sourceSearchFirst, sourceSearchFinished
     }
 
     let id = UUID()
