@@ -432,6 +432,7 @@ struct OnlineResolver {
                                 return ("HDVB", cached, nil)
                             }
                             let links = await HDVBSource(session: session).resolve(imdbID: imdb, season: s, episode: e)
+                            SourceDiscoveryLog.current?.results(links.count)
                             if !links.isEmpty { await OnlineSessionCache.shared.setHDVB(links, key: cacheKey) }
                             return ("HDVB", links, nil)
                         }
@@ -449,6 +450,7 @@ struct OnlineResolver {
                                 return ("Vibix", cached, nil)
                             }
                             let links = await VibixSource.resolve(imdbID: imdb)
+                            SourceDiscoveryLog.current?.results(links.count)
                             if !links.isEmpty { await OnlineSessionCache.shared.setVibix(links, key: imdb) }
                             return ("Vibix", links, nil)
                         }
@@ -466,6 +468,7 @@ struct OnlineResolver {
                                 return ("ZetflixDB", cached, nil)
                             }
                             let links = await ZetflixDBSource(session: session).resolve(imdbID: imdb)
+                            SourceDiscoveryLog.current?.results(links.count)
                             if !links.isEmpty { await OnlineSessionCache.shared.setZetflixDB(links, key: imdb) }
                             return ("ZetflixDB", links, nil)
                         }
@@ -581,6 +584,7 @@ struct OnlineResolver {
                             }
                             SourceDiscoveryLog.current?.attempt("tmdb", String(tmdbID))
                             let links = await VidSrcSource.resolve(tmdbID: tmdbID, season: s, episode: e)
+                            SourceDiscoveryLog.current?.results(links.count)
                             if !links.isEmpty {
                                 await OnlineSessionCache.shared.setVidSrc(links, key: cacheKey)
                             }
@@ -605,6 +609,7 @@ struct OnlineResolver {
                                 return ("VidLink", cached, nil)
                             }
                             let links = await VidLinkSource.resolve(tmdbID: tmdbID, season: s, episode: e)
+                            SourceDiscoveryLog.current?.results(links.count)
                             if !links.isEmpty { await OnlineSessionCache.shared.setVidLink(links, key: cacheKey) }
                             return ("VidLink", links, nil)
                         }
@@ -627,6 +632,7 @@ struct OnlineResolver {
                                 return ("Videasy", cached, nil)
                             }
                             let links = await VideasySource.resolve(tmdbID: tmdbID, season: s, episode: e)
+                            SourceDiscoveryLog.current?.results(links.count)
                             if !links.isEmpty { await OnlineSessionCache.shared.setVideasy(links, key: cacheKey) }
                             return ("Videasy", links, nil)
                         }

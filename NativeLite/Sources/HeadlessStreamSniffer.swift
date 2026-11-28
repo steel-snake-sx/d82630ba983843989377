@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import WebKit
 
 /// Offscreen `WKWebView` JS-interceptor for embed players (such as VidSrc / VidLink / Vibix)
@@ -66,9 +67,20 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
 
-        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 180), configuration: config)
         wv.customUserAgent = Self.userAgent
+        wv.alpha = 0.01
+        wv.isUserInteractionEnabled = false
         wv.navigationDelegate = self
+        if let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) ?? UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first {
+            window.addSubview(wv)
+        }
         self.webView = wv
 
         if let html {
@@ -118,6 +130,7 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         webView?.stopLoading()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: Self.handlerName)
         webView?.navigationDelegate = nil
+        webView?.removeFromSuperview()
         webView = nil
         continuation?.resume(returning: result)
         continuation = nil
