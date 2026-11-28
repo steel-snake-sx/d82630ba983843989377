@@ -444,6 +444,7 @@ final class UXScreenTests: XCTestCase {
 
     private func checkPlaybackTaps(in app: XCUIApplication, orientation: String) {
         let toggle = app.buttons["ux-player-toggle-playback"]
+        let controls = app.buttons["ux-player-rotate"]
         XCTAssertEqual(toggle.label, "Воспроизвести")
         XCTAssertEqual(toggle.frame.width, 64, accuracy: 1)
         XCTAssertEqual(toggle.frame.height, 64, accuracy: 1)
@@ -452,29 +453,26 @@ final class UXScreenTests: XCTestCase {
             dy: (toggle.frame.midY - app.frame.minY) / app.frame.height
         ))
 
-        func expect(_ description: String, inverted: Bool = false, _ predicate: @escaping () -> Bool) {
+        func expect(_ description: String, _ predicate: @escaping () -> Bool) {
             let assertion = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in predicate() }, object: nil)
             assertion.expectationDescription = "\(orientation): \(description)"
-            assertion.isInverted = inverted
-            wait(for: [assertion], timeout: inverted ? 0.8 : 6)
+            wait(for: [assertion], timeout: 6)
         }
 
         center.tap()
-        expect("visible center starts playback") { toggle.exists && toggle.label == "Пауза" }
+        expect("visible center starts playback") { controls.exists && toggle.label == "Пауза" }
         revealPlayerControls(in: app)
-        expect("controls hide while playing") { !toggle.exists }
+        expect("controls hide while playing") { !controls.exists }
         center.tap()
-        expect("hidden center pauses playback") { toggle.exists && toggle.label == "Воспроизвести" }
+        expect("hidden center pauses playback and reveals controls") { controls.exists && toggle.label == "Воспроизвести" }
         revealPlayerControls(in: app)
-        expect("controls hide while paused") { !toggle.exists }
+        expect("controls hide while paused") { !controls.exists }
         center.tap()
-        // Let the exclusive tap recognizer settle before sending a second
-        // tap to the surrounding surface.
-        expect("resuming from the center keeps controls hidden", inverted: true) { toggle.exists }
+        expect("hidden center resumes playback without revealing controls") { !controls.exists && toggle.label == "Пауза" }
         revealPlayerControls(in: app)
-        expect("hidden center resumed playback") { toggle.exists && toggle.label == "Пауза" }
+        expect("surrounding controls are visible again") { controls.exists }
         center.tap()
-        expect("visible center pauses playback") { toggle.exists && toggle.label == "Воспроизвести" }
+        expect("visible center pauses playback") { controls.exists && toggle.label == "Воспроизвести" }
     }
 
     private func launch(theme: String, largeText: Bool = false, extraArguments: [String] = [],

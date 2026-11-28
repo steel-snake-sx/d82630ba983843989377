@@ -590,7 +590,6 @@ struct YouTubePlayerView: View {
             .accessibilityLabel(playback.isPlaying ? "Пауза" : "Воспроизвести")
             .accessibilityIdentifier("ux-player-toggle-playback")
             .accessibilityAction { togglePlayback() }
-            .accessibilityHidden(!controlsVisible)
     }
 
     private func togglePlayback() {

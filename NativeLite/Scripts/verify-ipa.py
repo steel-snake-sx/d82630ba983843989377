@@ -6,6 +6,14 @@ import plistlib
 from pathlib import Path
 from zipfile import ZipFile
 
+
+def sha256_stream(stream):
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("ipa", type=Path)
 parser.add_argument("--commit", required=True, help="full Git commit from the build run")
@@ -78,7 +86,7 @@ with ZipFile(args.ipa) as ipa:
         # The packager records this digest only after checking the device link
         # map. Bind that build evidence to the executable inside this archive.
         with ipa.open(root + "NativeLite") as executable:
-            if link_digest != hashlib.file_digest(executable, "sha256").hexdigest():
+            if link_digest != sha256_stream(executable):
                 raise SystemExit("Native torrent link evidence does not match the executable")
         for name, digest in torrent_notices.items():
             entry = notices + name
@@ -88,7 +96,7 @@ with ZipFile(args.ipa) as ipa:
         raise SystemExit("Unexpected native torrent metadata or notices; use --with-torrent for that variant")
 
 with args.ipa.open("rb") as file:
-    sha256 = hashlib.file_digest(file, "sha256").hexdigest()
+    sha256 = sha256_stream(file)
 if args.sha256 and args.sha256.lower() != sha256:
     raise SystemExit("IPA SHA-256 does not match")
 print(f"Verified {args.display_name} {version} ({args.build}), commit {args.commit}")
