@@ -8,6 +8,8 @@
 раннер запущен из этого worktree. `integration/native-lite` на `c684d819`
 не является продолжением ветки HeavyWater. Код итогового кандидата
 IPA 1131 — `9839063dac0be53f2b5d43a072043c5368fc713e`.
+Финальный исходный коммит сборки 1131 с исправлением вкладки «Поиск» —
+`ceff2d675dbf27b00004f7a477d32924d74acfb4`.
 
 ## Поиск и источники
 
@@ -15,6 +17,12 @@ IPA 1131 — `9839063dac0be53f2b5d43a072043c5368fc713e`.
   фильмов, сериалов и аниме динамические. TMDB теперь сохраняет жанры,
   даже если отдельный запрос возрастных маркировок не удался. Сохранён
   существующий 24-часовой кэш с использованием прежнего списка при сбое.
+* На вкладке «Поиск» 1130 показывала фильтры только после ввода текста;
+  загрузчик также завершался для любого пустого запроса. Кнопка теперь
+  доступна сразу под строкой, рядом с «По жанрам». Применение фильтров
+  запускает выдачу внутри «Поиска» с пустой строкой. Сброс возвращает
+  историю; текстовый поиск сохраняет выбранные фильтры. Добавлен UI-тест;
+  повторный прогон финального коммита **NOT TESTED** по согласованию.
 * Поисковый рейтинг учитывает пунктуацию рядом с сезонным уточнением,
   незаконченный последний токен устойчивого названия и опечатки в длинной
   фразе. Shikimori по «Страна на подработке» вернул 24 записи, включая
@@ -116,8 +124,9 @@ AniLibria 480p/720p/1080p оказались обычными HLS без I-frame
 
 ### Изменённые файлы
 
-* Каталог: `NativeLite/Sources/AnimeSources.swift`, `CatalogIdentity.swift`,
-  `CatalogTitleSearch.swift`, `MediaSources.swift`, `NativeLiteApp.swift`.
+* Каталог: `NativeLite/Sources/AnimeSources.swift`, `CatalogFiltersViews.swift`,
+  `CatalogIdentity.swift`, `CatalogTitleSearch.swift`, `CatalogViews.swift`,
+  `MediaSources.swift`, `NativeLiteApp.swift`.
 * Источники: `NativeLite/Sources/HDRezkaSource.swift`, `MediaDetailScreen.swift`,
   `OnlineResolver.swift`, `PlaybackDiscovery.swift`, `StremioSource.swift`.
 * Плеер и субтитры: `NativeLite/Sources/ExternalSubtitle.swift`,
@@ -125,7 +134,8 @@ AniLibria 480p/720p/1080p оказались обычными HLS без I-frame
   `PlayerPlaybackSession.swift`, `SkipTimelineComparison.swift`,
   `YouTubePlayerView.swift`.
 * Тесты: `NativeLite/Tests/CatalogIdentityTests.swift`, `CatalogTitleSearchTests.swift`,
-  `ExternalSubtitleTests.swift`, `MediaSkipTests.swift`, `PlaybackDiscoveryTests.swift`.
+  `ExternalSubtitleTests.swift`, `MediaSkipTests.swift`, `PlaybackDiscoveryTests.swift`,
+  `NativeLite/UXTests/CatalogFiltersTestsUX.swift`.
 * Версия проекта: `NativeLite/project.yml`; отчёт: `ITERATIONS.md`.
 
 ---
