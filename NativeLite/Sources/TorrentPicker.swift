@@ -19,7 +19,7 @@ struct TorrentPicker: View {
     let session: URLSession
     let peerWaitSeconds: Int
     let initialTrace: PlaybackStartupTrace
-    let start: (URL, PlaybackStartupTrace, @escaping () -> Void) -> Void
+    let start: (URL, PlaybackStartupTrace, @escaping () async throws -> StremioSubtitleFile, @escaping () -> Void) -> Void
 
     var body: some View {
         DetailSheet(title: "Файлы раздачи") {
@@ -130,7 +130,7 @@ struct TorrentPicker: View {
                 try Task.checkCancellation()
                 guard self.engine === engine, !handedOff else { server.stop(); engine.close(); return }
                 handedOff = true
-                start(localURL, trace) {
+                start(localURL, trace, { try await engine.subtitleFile(for: selected.file) }) {
                     server.stop()
                     engine.close()
                 }

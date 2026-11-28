@@ -7,41 +7,21 @@ final class TorrentHTTPServerTests: XCTestCase {
         let contents: Data
         let onRead: (() -> Void)?
         let onClose: (() -> Void)?
-        let readableRanges: [Range<Int>]
 
-        init(contents: Data = Data(), onRead: (() -> Void)? = nil, onClose: (() -> Void)? = nil,
-             readableRanges: [Range<Int>] = []) {
+        init(contents: Data = Data(), onRead: (() -> Void)? = nil, onClose: (() -> Void)? = nil) {
             self.contents = contents
             self.onRead = onRead
             self.onClose = onClose
-            self.readableRanges = readableRanges
         }
 
         func readChunk(offset: Int64, length: Int32, transfer: UUID) async -> TorrentChunk {
             onRead?()
             guard !contents.isEmpty else { return .pending }
             let start = Int(offset)
-            let range = start..<min(contents.count, start + Int(length))
-            guard readableRanges.isEmpty || readableRanges.contains(where: {
-                $0.lowerBound <= range.lowerBound && range.upperBound <= $0.upperBound
-            }) else { return .failed(-1) }
-            return .data(contents.subdata(in: range))
+            return .data(contents.subdata(in: start..<min(contents.count, start + Int(length))))
         }
 
         func endRead(_ transfer: UUID) { onClose?() }
-    }
-
-    func testSubtitleMovieHashUsesOnlyVerifiedBoundaryRangesOfSelectedTorrentFile() async throws {
-        var data = Data(repeating: 0, count: 200_000)
-        data[0] = 1
-        data[134_464] = 2
-        let source = FileFixture(contents: data, readableRanges: [0..<65_536, 134_464..<200_000])
-        let server = TorrentHTTPServer(loader: source, fileSize: Int64(data.count), fileExtension: "mkv")
-        let url = try await server.start()
-        defer { server.stop() }
-
-        let file = try await StremioSubtitleFile.probe(url, headers: [:], sourceHint: "Torrent", session: .shared)
-        XCTAssertEqual(file, StremioSubtitleFile(hash: "0000000000030d43", bytes: 200_000))
     }
 
     func testParallelDisjointRangesThroughTheRealLoopbackServer() async throws {

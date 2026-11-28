@@ -355,7 +355,7 @@ private struct LibraryScreen: View {
             queuedTorrentPlayback = nil
         }) { request in
             TorrentPicker(url: request.url, preferredIndex: request.index, session: Self.session,
-                          peerWaitSeconds: torrentPeerWait, initialTrace: request.trace) { localURL, trace, stop in
+                          peerWaitSeconds: torrentPeerWait, initialTrace: request.trace) { localURL, trace, subtitleFile, stop in
                 queuedTorrentPlayback = PlayerLaunchItem(
                     url: localURL,
                     title: request.context?.item.title ?? "Торрент",
@@ -364,7 +364,9 @@ private struct LibraryScreen: View {
                     context: request.context,
                     subtitles: request.subtitles,
                     stop: stop,
-                    startupTrace: trace
+                    startupTrace: trace,
+                    subtitleFile: request.subtitleFile,
+                    torrentSubtitleFile: subtitleFile
                 )
             }
         }
@@ -1634,7 +1636,8 @@ private struct LibraryScreen: View {
                 #if NATIVE_TORRENT
                 torrentRequest = TorrentRequest(url: url, index: link.torrentFileIndex,
                                                 position: position, context: context,
-                                                 subtitles: link.nativeSubtitles, trace: trace)
+                                                subtitles: link.nativeSubtitles, trace: trace,
+                                                subtitleFile: link.torrentFileIndex == nil ? nil : link.subtitleFile)
                 #else
                 _ = url
                 throw MediaLocationError.torrentNeedsEngine
@@ -1935,5 +1938,6 @@ private struct TorrentRequest: Identifiable {
     let context: WatchContext?
     var subtitles: [ExternalSubtitle] = []
     var trace = PlaybackStartupTrace()
+    var subtitleFile: StremioSubtitleFile? = nil
 }
 #endif

@@ -134,6 +134,7 @@ struct PlayerLaunchItem: Identifiable {
     var skipMetadata: MediaSkipMetadata? = nil
     var startupTrace: PlaybackStartupTrace? = nil
     var subtitleFile: StremioSubtitleFile? = nil
+    var torrentSubtitleFile: (() async throws -> StremioSubtitleFile)? = nil
 
     var isOffline: Bool { url.isFileURL }
 

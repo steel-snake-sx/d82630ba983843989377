@@ -27,7 +27,7 @@ enum ExternalSubtitleLanguage: String, CaseIterable {
 }
 
 struct StremioSubtitleFile: Codable, Hashable, Sendable {
-    private static let blockSize = 64 * 1024
+    static let blockSize = 64 * 1024
     let hash: String
     let bytes: Int64?
 
@@ -50,21 +50,25 @@ struct StremioSubtitleFile: Codable, Hashable, Sendable {
         self = validated
     }
 
-    static func canProbe(_ url: URL) -> Bool {
-        httpsURL(url.absoluteString) != nil ||
-            (url.scheme == "http" && url.host == "127.0.0.1" && url.port != nil)
-    }
-
     static func probe(_ url: URL, headers: [String: String], sourceHint: String,
                       session: URLSession) async throws -> Self {
-        guard canProbe(url) else { throw MediaLocationError.invalidURL }
-        let loopback = url.scheme == "http"
-        if !loopback && session === NetworkManager.sourceSession {
+        guard httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
+        if session === NetworkManager.sourceSession {
             return try await RoutedNetworkCore.shared.fetchRouted(for: url, sourceHint: sourceHint) { routed in
                 try await readFile(url, headers: headers, session: routed)
             }
         }
-        return try await readFile(url, headers: headers, session: loopback ? .shared : session)
+        return try await readFile(url, headers: headers, session: session)
+    }
+
+    static func fromVerifiedTorrentBytes(length: Int64, read: (Int64) async throws -> Data) async throws -> Self {
+        guard length >= Int64(blockSize * 2) else { throw MediaLocationError.invalidCatalog }
+        try Task.checkCancellation()
+        let first = try await read(0)
+        try Task.checkCancellation()
+        let last = try await read(length - Int64(blockSize))
+        try Task.checkCancellation()
+        return try makeHash(length: length, first: first, last: last)
     }
 
     private static func readFile(_ url: URL, headers: [String: String], session: URLSession) async throws -> Self {
@@ -81,7 +85,11 @@ struct StremioSubtitleFile: Codable, Hashable, Sendable {
         if let tag = head.tag, !tag.hasPrefix("W/") { request.setValue(tag, forHTTPHeaderField: "If-Range") }
         let (last, tail) = try await readBlock(request, from: tailStart, session: session)
         guard head == tail else { throw MediaLocationError.invalidCatalog }
+        return try makeHash(length: length, first: first, last: last)
+    }
 
+    private static func makeHash(length: Int64, first: Data, last: Data) throws -> Self {
+        guard first.count == blockSize, last.count == blockSize else { throw MediaLocationError.invalidCatalog }
         // OpenSubtitles moviehash: length plus little-endian 64-bit words,
         // with wrapping addition over the first and last 64 KiB.
         var value = UInt64(length)
@@ -110,7 +118,7 @@ struct StremioSubtitleFile: Codable, Hashable, Sendable {
         let (bytes, response) = try await session.bytes(for: request)
         defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse, let final = http.url,
-              request.url?.scheme == "http" ? final == request.url : final.scheme == "https" else {
+              httpsURL(final.absoluteString) != nil else {
             throw MediaLocationError.invalidURL
         }
         guard http.statusCode == 206 else { throw MediaLocationError.http(http.statusCode) }
@@ -119,7 +127,7 @@ struct StremioSubtitleFile: Codable, Hashable, Sendable {
         let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
         guard range.hasPrefix(prefix), let total = Int64(range.dropFirst(prefix.count)), total > end,
               http.expectedContentLength == -1 || http.expectedContentLength == Int64(blockSize),
-              http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity" == "identity" else {
+              (http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity") == "identity" else {
             throw MediaLocationError.invalidCatalog
         }
         let mime = http.mimeType?.lowercased() ?? ""

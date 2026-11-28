@@ -331,6 +331,53 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
         await readChunk(offset: offset, length: length, transfer: transfer, recordAvailability: true)
     }
 
+    func subtitleFile(for selected: File) async throws -> StremioSubtitleFile {
+        try await StremioSubtitleFile.fromVerifiedTorrentBytes(length: selected.bytes) { offset in
+            let deadline = ContinuousClock.now + .milliseconds(350)
+            var block = Data()
+            while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                let requested = StremioSubtitleFile.blockSize - block.count
+                let chunk = await self.readVerifiedOnly(offset: offset + Int64(block.count),
+                                                        length: requested, selected: selected.id)
+                switch chunk {
+                case .data(let bytes):
+                    block.append(bytes)
+                    if block.count == StremioSubtitleFile.blockSize { return block }
+                case .pending:
+                    try await Task.sleep(for: .milliseconds(35))
+                case .eof, .failed:
+                    throw Failure.noData
+                }
+            }
+            throw Failure.noData
+        }
+    }
+
+    private func readVerifiedOnly(offset: Int64, length: Int, selected: Int32) async -> TorrentChunk {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                guard let handle = self.activeHandle, self.file?.id == selected else {
+                    continuation.resume(returning: .failed(-3))
+                    return
+                }
+                // This native call can read a verified piece from disk. It
+                // never adds a request to httpReads or changes peer deadlines.
+                var data = Data(count: length)
+                let result = data.withUnsafeMutableBytes {
+                    lite_torrent_read(handle, offset, $0.baseAddress, Int32(length))
+                }
+                if result > 0 && result <= length {
+                    continuation.resume(returning: .data(Data(data.prefix(Int(result)))))
+                } else if result == -2 {
+                    continuation.resume(returning: .pending)
+                } else {
+                    continuation.resume(returning: .failed(result))
+                }
+            }
+        }
+    }
+
     private func readChunk(offset: Int64, length: Int32, transfer: UUID, recordAvailability: Bool) async -> TorrentChunk {
         await withCheckedContinuation { continuation in
             queue.async {

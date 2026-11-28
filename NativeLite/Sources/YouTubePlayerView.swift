@@ -1269,9 +1269,14 @@ struct YouTubePlayerView: View {
     private var canFindSubtitles: Bool {
         guard let context = item.context, context.subtitleVideo != nil, !context.subtitleEndpoints.isEmpty else { return false }
         return playback.isReady && !playback.isSwitching &&
-            (playback.variant.subtitleFile != nil || StremioSubtitleFile.canProbe(playback.variant.url)) &&
+            (playback.variant.subtitleFile != nil || torrentSubtitleProbe != nil ||
+             httpsURL(playback.variant.url.absoluteString) != nil) &&
             playback.variant.container != .hls && playback.variant.url.pathExtension.lowercased() != "m3u8" &&
             playback.variant.subtitles.isEmpty && playback.nativeSubtitles.isEmpty && playback.subtitleModel.subtitleInfos.isEmpty
+    }
+
+    private var torrentSubtitleProbe: (() async throws -> StremioSubtitleFile)? {
+        playback.variant.sameVariant(as: item.initialVariant) ? item.torrentSubtitleFile : nil
     }
 
     private func findSubtitles() {
@@ -1281,6 +1286,7 @@ struct YouTubePlayerView: View {
         let endpoints = context.subtitleEndpoints
         let language = subtitleLanguage
         let session = session
+        let torrentProbe = torrentSubtitleProbe
         subtitleLookupEmpty = false
         subtitleLookupUnavailable = false
         subtitleLookup = Task {
@@ -1288,6 +1294,8 @@ struct YouTubePlayerView: View {
             do {
                 if let supplied = source.subtitleFile {
                     file = supplied
+                } else if let torrentProbe {
+                    file = try await torrentProbe()
                 } else {
                     file = try await StremioSubtitleFile.probe(source.url, headers: source.headers,
                                                                sourceHint: source.sourceName, session: session)

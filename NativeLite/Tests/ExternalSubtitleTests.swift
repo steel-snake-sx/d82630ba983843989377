@@ -3,6 +3,52 @@ import XCTest
 @testable import NativeLite
 
 final class ExternalSubtitleTests: XCTestCase {
+    func testTorrentHashReadsOnlyVerifiedBoundariesAndUsesLittleEndianWrappingSum() async throws {
+        var reads: [Int64] = []
+        let file = try await StremioSubtitleFile.fromVerifiedTorrentBytes(length: 200_000) { offset in
+            reads.append(offset)
+            var bytes = Data(repeating: 0, count: 65_536)
+            if offset == 0 {
+                bytes.replaceSubrange(0..<8, with: repeatElement(UInt8.max, count: 8))
+            } else {
+                bytes[1] = 1
+            }
+            return bytes
+        }
+        XCTAssertEqual(reads, [0, 134_464])
+        XCTAssertEqual(file, StremioSubtitleFile(hash: "0000000000030e3f", bytes: 200_000))
+
+        do {
+            _ = try await StremioSubtitleFile.fromVerifiedTorrentBytes(length: 200_000) { offset in
+                // Only the beginning is already verified. The lookup must fail
+                // rather than substituting bytes from the middle of the file.
+                if offset == 0 { return Data(repeating: 0, count: 65_536) }
+                throw URLError(.resourceUnavailable)
+            }
+            XCTFail("Accepted a torrent without verified tail bytes")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .resourceUnavailable)
+        }
+    }
+
+    func testHTTPMovieHashCancelsFullResponseBeforeReadingItsBody() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SubtitleRangeFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "https://no-range-stream.example/video.mp4"))
+        let stopped = expectation(description: "Full response cancelled before it could send its body")
+        SubtitleRangeFixture.observeCancellation { stopped.fulfill() }
+        defer { SubtitleRangeFixture.observeCancellation(nil) }
+        do {
+            _ = try await StremioSubtitleFile.probe(url, headers: ["Referer": "https://provider.example/"],
+                                                   sourceHint: "Fixture", session: session)
+            XCTFail("A response with status 200 was accepted")
+        } catch MediaLocationError.http(200) {
+            await fulfillment(of: [stopped], timeout: 2)
+        }
+    }
+
     func testHTTPMovieHashUsesOnlyTwoExactRangesAndRejectsInvalidResponses() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [SubtitleRangeFixture.self]
@@ -123,6 +169,13 @@ final class ExternalSubtitleTests: XCTestCase {
 }
 
 private final class SubtitleRangeFixture: URLProtocol {
+    private static let lock = NSLock()
+    private static var cancellation: (() -> Void)?
+
+    static func observeCancellation(_ action: (() -> Void)?) {
+        lock.withLock { cancellation = action }
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix(".example") == true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
@@ -134,6 +187,13 @@ private final class SubtitleRangeFixture: URLProtocol {
               first || (range == "bytes=134464-199999" && request.value(forHTTPHeaderField: "If-Range") == "\"v1\"") else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
+        }
+        if url.host == "no-range-stream.example" {
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+                "Content-Length": "2000000000", "Content-Type": "video/mp4"
+            ])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            return // Hold the body indefinitely; the reader must cancel at headers.
         }
         let wrongRange = url.host == "wrong-range.example"
         let tag = !first && url.host == "changed-file.example" ? "\"v2\"" : "\"v1\""
@@ -149,5 +209,9 @@ private final class SubtitleRangeFixture: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        if request.url?.host == "no-range-stream.example" {
+            Self.lock.withLock { Self.cancellation }?()
+        }
+    }
 }
