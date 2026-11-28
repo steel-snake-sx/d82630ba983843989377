@@ -116,6 +116,34 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertEqual(withoutFile.map(\.match), [.identifier, .identifier])
     }
 
+    func testMetadataResultsDoNotWaitForTheHashProbeAndCancellingStopsIt() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SubtitleSearchFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let endpoint = try StremioEndpoint("https://subtitle-fixture.example/manifest.json")
+        let search = ExternalSubtitleSearch(session: session, endpoints: [endpoint],
+                                            directVideo: .init(type: "series", itemID: "tt1234567:2:4"), metadata: nil,
+                                            language: .any, releaseName: nil, duration: 1400, suppliedHash: nil)
+        let found = expectation(description: "ID results arrive before hash")
+        let stopped = expectation(description: "Probe stops when caller leaves")
+        let task = Task {
+            for await update in search.updates(probe: {
+                do { try await Task.sleep(for: .seconds(60)) } catch { stopped.fulfill() }
+                return nil
+            }) {
+                guard case .tracks(let results) = update, !results.isEmpty else { continue }
+                XCTAssertEqual(results.map(\.match), [.identifier, .identifier])
+                XCTAssertEqual(results.map(\.language), [.russian, .english])
+                found.fulfill()
+            }
+        }
+        await fulfillment(of: [found], timeout: 4)
+        task.cancel()
+        await fulfillment(of: [stopped], timeout: 4)
+        await task.value
+    }
+
     func testAnime365RejectsConflictingSeasonIDAndAmbiguousText() throws {
         let data = Data(#"""
         [
@@ -245,6 +273,31 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertNotNil(PlaybackVariantPreference(source: .addon(manifestDigest: a.identity), link: link,
                                                    continuityID: link.continuityID))
     }
+}
+
+private final class SubtitleSearchFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "subtitle-fixture.example" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let json: String
+        switch url.path {
+        case "/manifest.json":
+            json = #"{"id":"fixture","name":"Fixture","resources":["subtitles"],"types":["series"],"idPrefixes":["tt"]}"#
+        case "/subtitles/series/tt1234567:2:4.json":
+            json = #"{"subtitles":[{"lang":"rus","url":"https://tracks.example/ru.srt"},{"lang":"eng","url":"https://tracks.example/en.srt"}]}"#
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class SubtitleRangeFixture: URLProtocol {
