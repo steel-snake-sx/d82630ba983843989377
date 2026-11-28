@@ -27,6 +27,7 @@ enum ExternalSubtitleLanguage: String, CaseIterable {
 }
 
 struct StremioSubtitleFile: Codable, Hashable, Sendable {
+    private static let blockSize = 64 * 1024
     let hash: String
     let bytes: Int64?
 
@@ -47,6 +48,92 @@ struct StremioSubtitleFile: Codable, Hashable, Sendable {
             throw DecodingError.dataCorruptedError(forKey: .hash, in: fields, debugDescription: "Invalid OpenSubtitles hash")
         }
         self = validated
+    }
+
+    static func canProbe(_ url: URL) -> Bool {
+        httpsURL(url.absoluteString) != nil ||
+            (url.scheme == "http" && url.host == "127.0.0.1" && url.port != nil)
+    }
+
+    static func probe(_ url: URL, headers: [String: String], sourceHint: String,
+                      session: URLSession) async throws -> Self {
+        guard canProbe(url) else { throw MediaLocationError.invalidURL }
+        let loopback = url.scheme == "http"
+        if !loopback && session === NetworkManager.sourceSession {
+            return try await RoutedNetworkCore.shared.fetchRouted(for: url, sourceHint: sourceHint) { routed in
+                try await readFile(url, headers: headers, session: routed)
+            }
+        }
+        return try await readFile(url, headers: headers, session: loopback ? .shared : session)
+    }
+
+    private static func readFile(_ url: URL, headers: [String: String], session: URLSession) async throws -> Self {
+        let count = Int64(blockSize)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.allHTTPHeaderFields = headers
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("bytes=0-\(count - 1)", forHTTPHeaderField: "Range")
+        let (first, head) = try await readBlock(request, from: 0, session: session)
+        let length = head.total
+        guard length >= count * 2 else { throw MediaLocationError.invalidCatalog }
+        let tailStart = length - count
+        request.setValue("bytes=\(tailStart)-\(length - 1)", forHTTPHeaderField: "Range")
+        if let tag = head.tag, !tag.hasPrefix("W/") { request.setValue(tag, forHTTPHeaderField: "If-Range") }
+        let (last, tail) = try await readBlock(request, from: tailStart, session: session)
+        guard head == tail else { throw MediaLocationError.invalidCatalog }
+
+        // OpenSubtitles moviehash: length plus little-endian 64-bit words,
+        // with wrapping addition over the first and last 64 KiB.
+        var value = UInt64(length)
+        for data in [first, last] {
+            data.withUnsafeBytes { buffer in
+                for offset in stride(from: 0, to: blockSize, by: MemoryLayout<UInt64>.size) {
+                    value &+= UInt64(littleEndian: buffer.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                }
+            }
+        }
+        guard let file = Self(hash: String(format: "%016llx", value), bytes: length) else {
+            throw MediaLocationError.invalidCatalog
+        }
+        return file
+    }
+
+    private struct Resource: Equatable {
+        let url: URL
+        let total: Int64
+        let tag: String?
+        let modified: String?
+    }
+
+    private static func readBlock(_ request: URLRequest, from offset: Int64,
+                                  session: URLSession) async throws -> (Data, Resource) {
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, let final = http.url,
+              request.url?.scheme == "http" ? final == request.url : final.scheme == "https" else {
+            throw MediaLocationError.invalidURL
+        }
+        guard http.statusCode == 206 else { throw MediaLocationError.http(http.statusCode) }
+        let end = offset + Int64(blockSize) - 1
+        let prefix = "bytes \(offset)-\(end)/"
+        let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+        guard range.hasPrefix(prefix), let total = Int64(range.dropFirst(prefix.count)), total > end,
+              http.expectedContentLength == -1 || http.expectedContentLength == Int64(blockSize),
+              http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity" == "identity" else {
+            throw MediaLocationError.invalidCatalog
+        }
+        let mime = http.mimeType?.lowercased() ?? ""
+        guard !mime.contains("mpegurl"), !mime.hasPrefix("text/"), mime != "application/json" else {
+            throw MediaLocationError.invalidCatalog
+        }
+        var data = Data(capacity: blockSize)
+        for try await byte in bytes {
+            guard data.count < blockSize else { throw MediaLocationError.invalidCatalog }
+            data.append(byte)
+        }
+        guard data.count == blockSize else { throw MediaLocationError.invalidCatalog }
+        return (data, Resource(url: final, total: total, tag: http.value(forHTTPHeaderField: "ETag"),
+                               modified: http.value(forHTTPHeaderField: "Last-Modified")))
     }
 }
 

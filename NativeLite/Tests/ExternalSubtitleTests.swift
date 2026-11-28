@@ -3,6 +3,29 @@ import XCTest
 @testable import NativeLite
 
 final class ExternalSubtitleTests: XCTestCase {
+    func testHTTPMovieHashUsesOnlyTwoExactRangesAndRejectsInvalidResponses() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SubtitleRangeFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let url = try XCTUnwrap(URL(string: "https://valid.example/video.mp4"))
+        let file = try await StremioSubtitleFile.probe(url, headers: ["Referer": "https://provider.example/"],
+                                                      sourceHint: "Fixture", session: session)
+        XCTAssertEqual(file, StremioSubtitleFile(hash: "0000000000030d43", bytes: 200_000))
+
+        for host in ["full-response", "wrong-range", "changed-file"] {
+            let invalid = try XCTUnwrap(URL(string: "https://\(host).example/video.mp4"))
+            do {
+                _ = try await StremioSubtitleFile.probe(invalid, headers: ["Referer": "https://provider.example/"],
+                                                       sourceHint: "Fixture", session: session)
+                XCTFail("Accepted an invalid byte-range response: \(host)")
+            } catch {
+                XCTAssertTrue(error is MediaLocationError)
+            }
+        }
+    }
+
     func testStremioSubtitleLookupsRejectIDOnlyAndWrongReleaseResults() throws {
         let media = Data(#"{"streams":[{"url":"https://test.example/file.mp4","behaviorHints":{"videoHash":"ABCDEF1234567890","videoSize":123456}}]}"#.utf8)
         let file = try XCTUnwrap(StremioSource.decodeStreams(media).first?.subtitleFile)
@@ -97,4 +120,34 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertNotNil(PlaybackVariantPreference(source: .addon(manifestDigest: a.identity), link: link,
                                                    continuityID: link.continuityID))
     }
+}
+
+private final class SubtitleRangeFixture: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix(".example") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let range = request.value(forHTTPHeaderField: "Range")
+        let first = range == "bytes=0-65535"
+        guard request.value(forHTTPHeaderField: "Referer") == "https://provider.example/",
+              first || (range == "bytes=134464-199999" && request.value(forHTTPHeaderField: "If-Range") == "\"v1\"") else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let wrongRange = url.host == "wrong-range.example"
+        let tag = !first && url.host == "changed-file.example" ? "\"v2\"" : "\"v1\""
+        let status = url.host == "full-response.example" ? 200 : 206
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [
+            "Content-Range": first || wrongRange ? "bytes 0-65535/200000" : "bytes 134464-199999/200000",
+            "Content-Length": "65536", "Content-Type": "video/mp4", "ETag": tag
+        ])!
+        var data = Data(repeating: 0, count: 65_536)
+        data[0] = first ? 1 : 2
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
