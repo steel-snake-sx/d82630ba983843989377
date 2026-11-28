@@ -469,12 +469,10 @@ struct OnlineResolver {
                         inFlight[name, default: 1] -= 1
                         if inFlight[name] == 0 {
                             let states = providerStates[name] ?? []
-                            let warning: String?
-                            if states.contains(.found) { warning = nil }
-                            else if states.contains(.timeout) { warning = "\(name): истекло время поиска." }
-                            else if states.contains(.apiError) || states.contains(.unavailable) {
-                                warning = "\(name): не удалось проверить источник."
-                            } else { warning = nil }
+                            let order: [SourceDiscoveryLog.Outcome] = [.timeout, .dns, .network, .unavailable, .http,
+                                .parsing, .apiError, .wrongEpisode, .wrongSeason, .rejected, .filtered, .noPlayableLinks]
+                            let warning = states.contains(.found) ? nil :
+                                order.first(where: states.contains)?.warning.map { "\(name): \($0)" }
                             continuation.yield(.init(sourceName: name, warning: warning, phase: .finished))
                         }
                     }

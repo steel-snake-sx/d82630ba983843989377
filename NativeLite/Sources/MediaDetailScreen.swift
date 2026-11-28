@@ -1624,7 +1624,7 @@ struct MediaDetailScreen: View {
         let runOnline = (onlySource == nil || onlineSource != nil) && (!requiresEpisode || episodeNum != nil)
         let torrentOnly = !runOnline && onlySource == nil && request.onlineConfig.jacRedEnabled
         let runID = UUID()
-        let canMapAddons = (stremioTarget == nil || stremioTarget?.ref.isGlobal == true) && !endpoints.isEmpty &&
+        let canMapAddons = !endpoints.isEmpty &&
             (onlySource == nil || { if case .addon = onlySource { return true }; return false }()) &&
             (PlaybackDiscoveryTarget.isReleaseCard(item) || request.imdbID != nil ||
              item.catalogTMDBID != nil || Self.extractTMDBID(from: item.id) != nil) &&
@@ -1677,7 +1677,8 @@ struct MediaDetailScreen: View {
                     }
 
                     if stremioTarget != nil || canMapAddons {
-                        let allowed = stremioTarget.map { $0.ref.allowedEndpoints(endpoints) } ?? endpoints
+                        let directEndpoints = stremioTarget?.ref.allowedEndpoints(endpoints) ?? []
+                        let allowed = canMapAddons ? endpoints : directEndpoints
                         for endpoint in allowed {
                             let host = endpoint.manifest.host ?? "Stremio"
                             let provider = VariantSource.addon(manifestDigest: endpoint.identity, name: host)
@@ -1688,60 +1689,61 @@ struct MediaDetailScreen: View {
                                                                season: seasonNum, episode: episodeNum)
                                 defer {
                                     let outcome = trace.finish()
-                                    let warning: String?
-                                    switch outcome {
-                                    case .timeout: warning = "\(host): истекло время поиска."
-                                    case .unavailable, .apiError: warning = "\(host): не удалось проверить источник."
-                                    default: warning = nil
-                                    }
-                                    continuation.yield(.init(source: provider, phase: .finished, warning: warning))
+                                     continuation.yield(.init(source: provider, phase: .finished,
+                                                              warning: trace.warning(for: outcome)))
                                 }
                                 guard !Task.isCancelled else { return }
-                                let source = StremioSource(session: session, endpoint: endpoint)
-                                do {
-                                    let manifest = try await source.manifest()
-                                    var targets: [(ref: StremioReference, videoID: String?)] = []
-                                    if let stremioTarget { targets.append(stremioTarget) }
-                                    let type = episodeRequired ? "series" : "movie"
-                                    let supportsKitsu = manifest.providesExplicitPrefix("kitsu", type: type)
-                                    var attemptedIDs = Set<String>()
-                                    func tryTargets() async -> Bool {
-                                        for target in targets {
+                                 let source = StremioSource(session: session, endpoint: endpoint)
+                                 do {
+                                     trace.attempt("manifest", host)
+                                     let manifest = try await source.manifest()
+                                     guard manifest.hasStreams else { trace.notApplicable(); return }
+                                     let direct = directEndpoints.contains(endpoint) ? stremioTarget : nil
+                                     let type = episodeRequired ? "series" : "movie"
+                                     let supportsKitsu = manifest.providesExplicitPrefix("kitsu", type: type)
+                                     var attemptedIDs = Set<String>()
+                                     var returned = Set<MediaLink>()
+                                     func tryTargets(_ targets: [(ref: StremioReference, videoID: String?)]) async {
+                                         for target in targets {
                                             let streamID = target.videoID ?? target.ref.itemID
                                             let reference = StremioReference(type: target.ref.type, itemID: streamID)
-                                            guard manifest.provides("stream", item: reference), attemptedIDs.insert(streamID).inserted,
-                                                  !Task.isCancelled else { continue }
-                                            trace.attempt("video", streamID)
-                                            let links: [MediaLink]
-                                            do { links = try await source.streams(target.ref, videoID: target.videoID) }
-                                            catch { trace.failure(error); continue }
-                                            trace.results(links.count)
-                                            trace.addLinks(links.count)
-                                            if !links.isEmpty {
+                                             guard attemptedIDs.insert(streamID).inserted, !Task.isCancelled else { continue }
+                                             guard manifest.provides("stream", item: reference) else {
+                                                 trace.filter(1, reason: "manifest-type-or-id-prefix")
+                                                 continue
+                                             }
+                                             trace.attempt("video", streamID)
+                                             let links: [MediaLink]
+                                             do {
+                                                 links = try await SourceDiscoveryLog.$current.withValue(trace) {
+                                                     try await source.streams(target.ref, videoID: target.videoID)
+                                                 }
+                                             }
+                                             catch { trace.failure(error); continue }
+                                             let fresh = links.filter { returned.insert($0).inserted }
+                                             trace.filter(links.count - fresh.count, reason: "duplicate-rendition")
+                                             trace.addLinks(fresh.count)
+                                             if !fresh.isEmpty {
                                                 let name = manifest.name.trimmingCharacters(in: .whitespacesAndNewlines)
                                                 let label = name.isEmpty ? host : String(name.prefix(120))
-                                                let actual = VariantSource.addon(manifestDigest: endpoint.identity, name: label)
-                                                continuation.yield(.init(source: actual, phase: .result,
-                                                                         variants: links.map { Variant(source: actual, link: $0) }))
-                                                return true
-                                            }
-                                        }
-                                        return false
-                                    }
-                                    if await tryTargets() { return }
-                                    if canMapAddons, (stremioTarget == nil || supportsKitsu), let plan = await discovery?.plan.value {
-                                        if let imdb = plan.imdbID, !episodeRequired || plan.target.global != nil {
-                                            let video = plan.target.global.map { "\(imdb):\($0.season):\($0.number)" }
-                                            targets.append((.init(type: type, itemID: imdb), video))
-                                        }
-                                        if supportsKitsu, let kitsu = plan.kitsuID, !episodeRequired || plan.release?.local != nil {
-                                            let id = "kitsu:\(kitsu)"
-                                            let video = plan.release?.local.map { "\(id):\($0.number)" }
-                                            targets.append((.init(type: type, itemID: id), video))
-                                        }
-                                        _ = await tryTargets()
-                                    }
-                                    if targets.isEmpty { trace.missingIdentity() }
+                                                 let actual = VariantSource.addon(manifestDigest: endpoint.identity, name: label)
+                                                 continuation.yield(.init(source: actual, phase: .result,
+                                                                          variants: fresh.map { Variant(source: actual, link: $0) }))
+                                             }
+                                         }
+                                     }
+                                     if let direct { await tryTargets([direct]) }
+                                     if canMapAddons, (direct?.ref.isGlobal != true || supportsKitsu),
+                                        let plan = await discovery?.plan.value {
+                                         let mapped = plan.subtitleVideos.compactMap { reference -> (StremioReference, String?)? in
+                                             guard reference.type == type else { return nil }
+                                             let isKitsu = reference.itemID.hasPrefix("kitsu:")
+                                             guard !isKitsu || supportsKitsu else { return nil }
+                                             return (reference, episodeRequired ? reference.itemID : nil)
+                                         }
+                                         await tryTargets(mapped)
+                                     }
+                                     if attemptedIDs.isEmpty { trace.missingIdentity() }
                                 } catch {
                                     trace.failure(error)
                                 }

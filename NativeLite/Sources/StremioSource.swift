@@ -139,6 +139,15 @@ struct StremioManifest: Decodable {
     let idPrefixes: [String]?
     let catalogs: [Catalog]?
 
+    var hasStreams: Bool {
+        resources.contains {
+            switch $0 {
+            case .name(let name): name == "stream"
+            case .rules(let rules): rules.name == "stream"
+            }
+        }
+    }
+
     func provides(_ resource: String, item: StremioReference) -> Bool {
         resources.contains { entry in
             let declared: String
@@ -271,11 +280,24 @@ struct StremioSource {
                 let response = try decoder.container(keyedBy: CodingKeys.self)
                 var rows = try response.nestedUnkeyedContainer(forKey: .streams)
                 var links: [MediaLink] = []
+                var malformed = 0
+                var unsupported = 0
                 while !rows.isAtEnd, rows.currentIndex < 150 {
                     // A malformed or unsupported row must not hide other playable streams.
                     let row = try rows.superDecoder()
-                    if let stream = try? Stream(from: row), let link = stream.link {
-                        links.append(link)
+                    guard let stream = try? Stream(from: row) else { malformed += 1; continue }
+                    guard let link = stream.link else { unsupported += 1; continue }
+                    links.append(link)
+                }
+                if let trace = SourceDiscoveryLog.current {
+                    trace.results(rows.count ?? rows.currentIndex)
+                    trace.filter(unsupported, reason: "unsupported-stream-or-headers")
+                    trace.filter(max(0, (rows.count ?? rows.currentIndex) - rows.currentIndex), reason: "response-limit")
+                    if malformed > 0 {
+                        trace.filter(malformed, reason: "malformed-stream-row")
+                        if links.isEmpty && unsupported == 0 {
+                            trace.failure(MediaLocationError.invalidCatalog)
+                        }
                     }
                 }
                 streams = links

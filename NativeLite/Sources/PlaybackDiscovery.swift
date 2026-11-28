@@ -438,12 +438,33 @@ final class SourceDiscoveryLog: @unchecked Sendable {
     private var rejected = 0
     private var delivered = 0
     private var problem: Outcome?
+    private var httpStatus: Int?
+    private var filtered = 0
     private var reasons: Set<String> = []
     private var completedSearch = false
 
-    enum Outcome: String {
-        case found, confirmed, notFound, wrongSeason, wrongEpisode, rejected, noPlayableLinks
-        case unavailable, timeout, apiError, cancelled, missingIdentity, notApplicable
+    enum Outcome: String, Sendable {
+        case found, confirmed, notFound, wrongSeason, wrongEpisode, rejected, noPlayableLinks, filtered
+        case unavailable, dns, network, timeout, http, parsing, apiError, cancelled, missingIdentity, notApplicable
+
+        var warning: String? {
+            switch self {
+            case .notFound: "произведение отсутствует."
+            case .wrongSeason: "найдено, но нужный сезон отсутствует."
+            case .wrongEpisode: "найдено, но нужный эпизод отсутствует."
+            case .rejected: "кандидаты отклонены при сопоставлении."
+            case .noPlayableLinks, .filtered: "найдено, но нет поддерживаемых вариантов."
+            case .unavailable: "сервер недоступен или ограничил доступ."
+            case .dns: "не удалось разрешить имя сервера (DNS)."
+            case .network: "ошибка сетевого соединения."
+            case .timeout: "истекло время поиска."
+            case .http: "ошибка HTTP."
+            case .parsing: "не удалось разобрать ответ."
+            case .apiError: "не удалось проверить источник."
+            case .missingIdentity: "нет проверенного идентификатора произведения или эпизода."
+            case .found, .confirmed, .cancelled, .notApplicable: nil
+            }
+        }
     }
 
     init(id: UUID, provider: String, item: LibraryItem, season: Int?, episode: Int?) {
@@ -476,20 +497,40 @@ final class SourceDiscoveryLog: @unchecked Sendable {
     func failure(_ error: Error) {
         if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
         let status: Int? = if case MediaLocationError.http(let status) = error { status } else { nil }
-        let kind = NetworkFailureKind.classify(error)
+        let underlying = error as NSError
         let outcome: Outcome
-        switch kind {
-        case .timeout, .tlsTimeout: outcome = .timeout
-        case .dnsBlocked, .connectionReset, .antiBotOrGeo: outcome = .unavailable
-        default:
-            if let status, [401, 403, 429, 451, 502, 503, 504].contains(status) { outcome = .unavailable }
-            else if let urlError = error as? URLError,
-                    [.cannotConnectToHost, .notConnectedToInternet, .cannotFindHost].contains(urlError.code) {
-                outcome = .unavailable
-            } else { outcome = .apiError }
+        if let status {
+            outcome = [502, 503, 504].contains(status) ? .unavailable : .http
+        } else if error is DecodingError {
+            outcome = .parsing
+        } else if case MediaLocationError.invalidCatalog = error {
+            outcome = .parsing
+        } else if underlying.domain == NSURLErrorDomain {
+            switch underlying.code {
+            case NSURLErrorTimedOut: outcome = .timeout
+            case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: outcome = .dns
+            case NSURLErrorCannotConnectToHost, NSURLErrorResourceUnavailable: outcome = .unavailable
+            default: outcome = .network
+            }
+        } else if NetworkFailureKind.classify(error) == .antiBotOrGeo {
+            outcome = .unavailable
+        } else {
+            outcome = .apiError
         }
-        lock.withLock { problem = outcome }
-        write("event=error outcome=\(outcome.rawValue) code=\(status ?? (error as? URLError)?.errorCode ?? 0)")
+        lock.withLock { problem = outcome; httpStatus = status }
+        write("event=error outcome=\(outcome.rawValue) domain=\(Self.value(underlying.domain)) code=\(underlying.code) http=\(status.map(String.init) ?? "-")")
+    }
+
+    func filter(_ count: Int, reason: String) {
+        guard count > 0 else { return }
+        lock.withLock { filtered += count }
+        write("event=filtered count=\(count) reason=\(Self.value(reason))")
+    }
+
+    func warning(for outcome: Outcome) -> String? {
+        guard let message = outcome.warning else { return nil }
+        let status = lock.withLock { outcome == problem ? httpStatus : nil }
+        return status.map { "\(provider): \(message) (HTTP \($0))" } ?? "\(provider): \(message)"
     }
 
     func addLinks(_ count: Int) { lock.withLock { delivered += count } }
@@ -507,21 +548,20 @@ final class SourceDiscoveryLog: @unchecked Sendable {
             else if reasons.contains(PlaybackDiscoveryTarget.Rejection.season.rawValue) { outcome = .wrongSeason }
             else if reasons.contains(PlaybackDiscoveryTarget.Rejection.unavailable.rawValue) { outcome = .unavailable }
             else if rejected > 0 { outcome = .rejected }
+            else if filtered > 0 { outcome = .filtered }
             else if received > 0 { outcome = .noPlayableLinks }
             else if completedSearch { outcome = .notFound }
             else { outcome = .unavailable }
-            return (outcome, "requests=\(requests) candidates=\(received) rejected=\(rejected) links=\(delivered)")
+            return (outcome, "requests=\(requests) candidates=\(received) rejected=\(rejected) filtered=\(filtered) links=\(delivered)")
         }
         write("event=finished outcome=\(outcome.rawValue) \(counts)")
         return outcome
     }
 
     private func write(_ message: String) {
-        #if DEBUG
         let span = started.duration(to: .now).components
         let elapsed = span.seconds * 1_000 + span.attoseconds / 1_000_000_000_000_000
         DebugDiagnosticsStore.log("Поиск источников", "id=\(id.uuidString) provider=\(Self.value(provider)) elapsed_ms=\(elapsed) \(message)")
-        #endif
     }
 
     private static func value(_ text: String) -> String {

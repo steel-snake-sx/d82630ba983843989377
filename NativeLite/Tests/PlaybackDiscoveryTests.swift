@@ -2,6 +2,41 @@ import XCTest
 @testable import NativeLite
 
 final class PlaybackDiscoveryTests: XCTestCase {
+    func testProviderDiagnosisDistinguishesTransportHTTPParsingAndFiltering() throws {
+        func log() -> SourceDiscoveryLog {
+            SourceDiscoveryLog(id: UUID(), provider: "Fixture", item: .init(id: "movie", title: "Fixture"),
+                               season: nil, episode: nil)
+        }
+        let errors: [(Error, SourceDiscoveryLog.Outcome)] = [
+            (URLError(.cannotFindHost), .dns),
+            (URLError(.notConnectedToInternet), .network),
+            (URLError(.timedOut), .timeout),
+            (MediaLocationError.http(503), .unavailable),
+            (MediaLocationError.http(403), .http),
+            (MediaLocationError.invalidCatalog, .parsing)
+        ]
+        for (error, expected) in errors {
+            let trace = log()
+            trace.failure(error)
+            XCTAssertEqual(trace.finish(), expected)
+        }
+        let absent = log()
+        absent.results(0)
+        XCTAssertEqual(absent.finish(), .notFound)
+
+        let rejected = log()
+        rejected.results(1)
+        rejected.reject(.title)
+        XCTAssertEqual(rejected.finish(), .rejected)
+
+        let filtered = log()
+        let data = Data(#"{"streams":[{"externalUrl":"https://example.com/unsupported"}]}"#.utf8)
+        let streams = try SourceDiscoveryLog.$current.withValue(filtered) {
+            try StremioSource.decodeStreams(data)
+        }
+        XCTAssertTrue(streams.isEmpty)
+        XCTAssertEqual(filtered.finish(), .filtered)
+    }
     func testEpisodeMappingsUseNumberingOfEachCatalogAndRejectAmbiguity() throws {
         let index = try AnimePlaybackMappings.Index(ids: Data("""
         [
