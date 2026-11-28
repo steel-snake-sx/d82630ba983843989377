@@ -397,7 +397,8 @@ struct StremioSource {
                     let value = (try? track.decode(String.self, forKey: key))?.trimmingCharacters(in: .whitespacesAndNewlines)
                     return value.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
                 }.first ?? "Субтитры"
-                result.append(ExternalSubtitle(label: label, url: url))
+                result.append(ExternalSubtitle(label: label, url: url,
+                                               language: ExternalSubtitleLanguage(providerCode: try? track.decode(String.self, forKey: .lang))))
             }
             return result.isEmpty ? nil : result
         }
@@ -461,9 +462,13 @@ struct StremioSource {
 
     static func decodeMatchingSubtitles(_ data: Data, file: StremioSubtitleFile,
                                        language: ExternalSubtitleLanguage) throws -> [ExternalSubtitle] {
-        try decodeSubtitleResults(data, video: .init(type: "movie", itemID: ""), file: file, language: language)
+        let exact = try decodeSubtitleResults(data, video: .init(type: "movie", itemID: ""), file: file, language: language)
             .filter { $0.match == .fileHash }
-            .map { .init(label: "\($0.language.title) · OpenSubtitles", url: $0.url) }
+        var seen = Set<String>()
+        return exact.compactMap { result in
+            guard seen.insert(result.url).inserted else { return nil }
+            return .init(label: "\(result.language.title) · OpenSubtitles", url: result.url, language: result.language)
+        }
     }
 
     static func decodeSubtitleResults(_ data: Data, video: StremioReference, file: StremioSubtitleFile?,
@@ -472,21 +477,54 @@ struct StremioSource {
                         releaseName: releaseName, language: language, provider: "OpenSubtitles", providerID: "opensubtitles")
     }
 
+    private static let numberedSubtitle = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}\p{N}])S(\d{1,3})[ ._-]*E(\d{1,4})(?!\d)|(?<![\p{L}\p{N}])(\d{1,3})x(\d{1,4})(?![\p{L}\p{N}])"#
+    )
+    private static let animeSubtitle = try! NSRegularExpression(
+        pattern: #"^(\d{1,4})(?:\.(?:srt|ass|ssa|vtt|mkv|mp4))?$|\s[-–—]\s(\d{1,4})(?=$|\s|\.(?:srt|ass|ssa|vtt|mkv|mp4)$)"#,
+        options: .caseInsensitive
+    )
+
+    private static func conflictingSubtitleNumber(_ entry: SubtitleResponse.Entry, episode: Int, season: Int?) -> Bool {
+        let names = [entry.subtitleFileName, entry.movieReleaseName, entry.title].compactMap { $0 }
+        for name in names {
+            let text = String(name.prefix(240))
+            let range = NSRange(text.startIndex..., in: text)
+            if let match = numberedSubtitle.firstMatch(in: text, range: range) {
+                let numbers = (1..<match.numberOfRanges).compactMap { index in
+                    Range(match.range(at: index), in: text).flatMap { Int(text[$0]) }
+                }
+                if numbers.count == 2 {
+                    if let season, numbers[0] != season || numbers[1] != episode { return true }
+                    if season == nil, numbers[0] == 1, numbers[1] != episode { return true }
+                }
+            } else if season == nil || season == 1,
+                      let match = animeSubtitle.firstMatch(in: text, range: range),
+                      let digits = Range(match.range(at: 1), in: text) ?? Range(match.range(at: 2), in: text),
+                      let number = Int(text[digits]), !(1900...2099).contains(number),
+                      number != episode {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func subtitleResults(_ response: SubtitleResponse, video: StremioReference, file: StremioSubtitleFile?,
                                         releaseName: String?, language: ExternalSubtitleLanguage,
                                         provider: String, providerID: String) -> [SubtitleSearchResult] {
         let coordinates = video.itemID.split(separator: ":")
         let imdbSeries = video.type == "series" && coordinates.count == 3 && coordinates[0].hasPrefix("tt")
+        let kitsuSeries = video.type == "series" && coordinates.count == 3 && coordinates[0] == "kitsu"
+        let season = imdbSeries ? Int(coordinates[1]) : nil
+        let episode = imdbSeries || kitsuSeries ? Int(coordinates[2]) : nil
         let releaseKey = releaseName.map { CatalogTitleSearch.tokens(($0 as NSString).deletingPathExtension) }
-        var seen = Set<String>()
         return response.subtitles.prefix(400).compactMap { row in
             guard let entry = row.value, entry.ai_translated != true,
-                  !imdbSeries || (entry.season == nil || entry.season == Int(coordinates[1])),
-                  !imdbSeries || (entry.episode == nil || entry.episode == Int(coordinates[2])),
-                  let lang = ExternalSubtitleLanguage(providerCode: entry.lang_code ?? entry.lang),
-                  language == .any || language == lang,
-                  entry.url.utf8.count <= 8192, let url = httpsURL(entry.url)?.absoluteString,
-                  seen.insert(url).inserted else { return nil }
+                   season == nil || entry.season == nil || entry.season == season,
+                   episode == nil || entry.episode == nil || entry.episode == episode,
+                   let lang = ExternalSubtitleLanguage(providerCode: entry.lang_code) ?? ExternalSubtitleLanguage(providerCode: entry.lang),
+                   language == .any || language == lang,
+                   entry.url.utf8.count <= 8192, let url = httpsURL(entry.url)?.absoluteString else { return nil }
             let release = SubtitleSearchResult.safeLabel(entry.movieReleaseName ?? entry.title ?? entry.subtitleFileName ?? entry.label)
             let matchingName = releaseKey.map { key in
                 !key.isEmpty && [entry.subtitleFileName, entry.movieReleaseName, entry.title].compactMap { $0 }.contains {
@@ -494,6 +532,9 @@ struct StremioSource {
                 }
             } ?? false
             let matchesHash = file.map { entry.moviehash?.lowercased() == $0.hash } ?? false
+            if let episode, !matchesHash, conflictingSubtitleNumber(entry, episode: episode, season: season) {
+                return nil
+            }
             let identifier = entry.sub_id.map(String.init) ?? entry.id ?? url
             return .init(id: "\(providerID):\(lang.rawValue):\(identifier)", url: url, language: lang,
                          provider: provider, release: release, match: matchesHash ? .fileHash : .identifier,

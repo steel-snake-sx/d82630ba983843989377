@@ -57,11 +57,14 @@ struct ExternalSubtitleSearch {
                         await withTaskGroup(of: Void.self) { requests in
                             for video in videos where manifest.provides("subtitles", item: video) {
                                 requests.addTask {
-                                    await search(addon, manifest, video, file: suppliedHash, output: output)
+                                    await search(addon, manifest, video, file: nil, output: output)
                                 }
-                                if let hash {
+                                if suppliedHash != nil || hash != nil {
                                     requests.addTask {
-                                        guard let file = await hash.value else { return }
+                                        let file: StremioSubtitleFile?
+                                        if let suppliedHash { file = suppliedHash }
+                                        else { file = await hash?.value }
+                                        guard let file else { return }
                                         await search(addon, manifest, video, file: file, exactOnly: true, output: output)
                                     }
                                 }

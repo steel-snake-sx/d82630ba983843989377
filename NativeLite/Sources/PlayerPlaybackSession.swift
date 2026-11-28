@@ -968,9 +968,9 @@ final class PlayerPlaybackSession: NSObject, ObservableObject {
         nativeSubtitles = []
         selectedNativeSubtitle = nil
         let external: ExternalSubtitle? = if case .external(let subtitle) = preference { subtitle } else { nil }
-        let replacements = lane.variant.subtitles.filter { $0.label == preference?.externalName }
-        setExternalSubtitle(lane.variant.subtitles.first { $0 == external }
-            ?? (replacements.count == 1 ? replacements.first : nil))
+        // Labels can identify a language or a fansub group, not a file.
+        // Inherit only a track independently advertised for the new rendition.
+        setExternalSubtitle(lane.variant.subtitles.first { $0.url == external?.url })
         subtitleTask = Task { @MainActor [weak self, weak lane] in
             defer {
                 if let self, let lane, !Task.isCancelled, active === lane { subtitleTracksReady = true }

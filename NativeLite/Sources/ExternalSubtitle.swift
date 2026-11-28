@@ -3,9 +3,10 @@ import Foundation
 struct ExternalSubtitle: Codable, Hashable, Sendable {
     let label: String
     let url: String
+    var language: ExternalSubtitleLanguage?
 }
 
-enum ExternalSubtitleLanguage: String, CaseIterable, Sendable {
+enum ExternalSubtitleLanguage: String, CaseIterable, Codable, Sendable {
     static let key = "player-external-subtitle-language-v1"
     static let autoSearchKey = "player-external-subtitle-auto-search-v1"
     case any, russian, english
@@ -19,9 +20,11 @@ enum ExternalSubtitleLanguage: String, CaseIterable, Sendable {
     }
 
     init?(providerCode: String?) {
-        switch providerCode?.lowercased() {
-        case "ru", "rus": self = .russian
-        case "en", "eng": self = .english
+        guard let value = providerCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              let primary = value.split(whereSeparator: { $0 == "-" || $0 == "_" }).first else { return nil }
+        switch primary {
+        case "ru", "rus", "russian", "русский": self = .russian
+        case "en", "eng", "english", "английский": self = .english
         default: return nil
         }
     }
@@ -55,7 +58,7 @@ struct SubtitleSearchResult: Sendable {
         let timing = durationDifference.map { abs($0) <= 1 ? "±1 с по длительности" : "Другая длительность" }
         let details = [match.label, timing].compactMap { $0 }.joined(separator: " · ")
         let title = [language.title, provider, release, details].compactMap { $0 }.joined(separator: " · ")
-        return .init(label: title, url: url)
+        return .init(label: title, url: url, language: language)
     }
 
     static func tracks(from results: [Self], excluding urls: Set<String>) -> [ExternalSubtitle] {
@@ -317,7 +320,7 @@ struct ExternalSubtitleTimeline {
         }
         try Task.checkCancellation()
         let label = subtitle.label.split(separator: "·").first?.trimmingCharacters(in: .whitespaces)
-        let language = label.flatMap { ExternalSubtitleLanguage(providerCode: $0) ?? ($0 == "Русский" ? .russian : nil) }
+        let language = subtitle.language ?? ExternalSubtitleLanguage(providerCode: label)
         return try decodedText(data, language: language)
     }
 

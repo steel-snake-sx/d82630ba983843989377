@@ -116,6 +116,38 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertEqual(withoutFile.map(\.match), [.identifier, .identifier])
     }
 
+    func testRegionalLanguageAndLaterHashForSameSubtitleURL() throws {
+        let data = Data(#"""
+        {"subtitles":[
+          {"id":"same","lang_code":"unknown","lang":"ru-RU","url":"https://subtitles.example/ru"},
+          {"id":"same","lang_code":"RUS","url":"https://subtitles.example/ru","moviehash":"abcdef1234567890"},
+          {"id":"uk","lang":"en_GB","url":"https://subtitles.example/en"}]}
+        """#.utf8)
+        let tracks = try StremioSource.decodeSubtitleResults(
+            data, video: .init(type: "movie", itemID: "tt1234567"),
+            file: .init(hash: "abcdef1234567890", bytes: nil), language: .any)
+        XCTAssertEqual(tracks.map(\.language), [.russian, .russian, .english])
+        let ranked = SubtitleSearchResult.tracks(from: tracks, excluding: [])
+        XCTAssertEqual(ranked.map(\.language), [.russian, .english])
+        XCTAssertTrue(ranked[0].label.contains("Точный хеш"))
+    }
+
+    func testUnhashedEpisodeOneRejectsEpisode101EvenWhenEndpointReturnedIt() throws {
+        let data = Data(#"""
+        {"subtitles":[
+          {"lang":"eng","title":"101","url":"https://example.com/bare"},
+          {"lang":"eng","movieReleaseName":"One Piece - 101 - Showdown","url":"https://example.com/wrong"},
+          {"lang":"eng","movieReleaseName":"One Piece - 01 720p WEB-DL x264","url":"https://example.com/matching"},
+          {"lang":"ru","subtitleFileName":"One.Piece.S01E101.ass","url":"https://example.com/wrong-explicit"},
+          {"lang":"ru","subtitleFileName":"One.Piece.S01E01.ass","url":"https://example.com/matching-explicit"}]}
+        """#.utf8)
+        for id in ["kitsu:12:1", "tt1234567:1:1"] {
+            let tracks = try StremioSource.decodeSubtitleResults(data, video: .init(type: "series", itemID: id),
+                                                                  file: nil, language: .any)
+            XCTAssertEqual(tracks.map(\.url), ["https://example.com/matching", "https://example.com/matching-explicit"])
+        }
+    }
+
     func testMetadataResultsDoNotWaitForTheHashProbeAndCancellingStopsIt() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [SubtitleSearchFixture.self]
@@ -255,6 +287,29 @@ final class ExternalSubtitleTests: XCTestCase {
         XCTAssertEqual(try ExternalSubtitleTimeline(data: wide).text(at: 1.1), "Привет")
         let legacy = try XCTUnwrap(srt.data(using: .windowsCP1251))
         XCTAssertEqual(try ExternalSubtitleTimeline(data: legacy, language: .russian).text(at: 1.1), "Привет")
+    }
+
+    @MainActor
+    func testLegacySSAStyleAndPositionRenderWithLibass() throws {
+        let ssa = #"""
+        [Script Info]
+        ScriptType: v4.00
+        PlayResX: 640
+        PlayResY: 360
+        [V4 Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+        Style: Default,Arial,30,16777215,0,0,0,-1,0,1,2,1,10,10,10,10,0,1
+        [Events]
+        Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\pos(320,40)}Субтитры
+        """#
+        XCTAssertTrue(ASSSubtitleRenderer.recognizes(ssa))
+        let renderer = try ASSSubtitleRenderer(text: ssa)
+        let size = CGSize(width: 640, height: 360)
+        let frame = try XCTUnwrap(renderer.frame(at: 1.5, size: size))
+        XCTAssertLessThan(frame.rect.midY, 0.3)
+        XCTAssertGreaterThan(frame.image.width, 20)
+        XCTAssertNil(renderer.frame(at: 2, size: size))
     }
 
     func testStremioCustomIDsAndContinuityStayScopedToOneEndpoint() throws {
