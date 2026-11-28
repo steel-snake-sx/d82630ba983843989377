@@ -106,13 +106,14 @@ struct MediaDetailScreen: View {
         let loaded: Bool
         let episodeID: Episode.ID?
         let stremioID: String?
+        let mappedAddons: Bool
         let personalID: String?
         let publicMedia: Bool
         let catalog: Bool
         let imdbID: String?
         let onlineConfig: OnlineResolver.Configuration
         var needsResolution: Bool {
-            stremioID != nil || personalID != nil || publicMedia || catalog
+            stremioID != nil || mappedAddons || personalID != nil || publicMedia || catalog
                 || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled
                 || onlineConfig.hdRezkaEnabled || onlineConfig.filmixEnabled
                 || onlineConfig.anixartKodikEnabled || onlineConfig.aniLibriaEnabled
@@ -237,9 +238,12 @@ struct MediaDetailScreen: View {
         let imdbID = resolvedIMDbID ?? item.stremio.flatMap { reference in
             CatalogIdentity.imdbID(reference.itemID) ? reference.itemID : nil
         }
+        let canMapEpisode = !requiresEpisode || episodeID.flatMap(navigation.episode)?.number.flatMap(Int.init) != nil
+        let mappedAddons = !endpoints.isEmpty && canMapEpisode && (PlaybackDiscoveryTarget.isReleaseCard(item) ||
+            imdbID != nil || item.catalogTMDBID != nil || Self.extractTMDBID(from: item.id) != nil)
         let knownMovie = item.kind == .movie && item.kodik == nil && item.aniLibriaIDs?.isEmpty != false
         return Lookup(loaded: detailsLoaded || (knownMovie && initialMovieVariants != nil),
-                      episodeID: episodeID, stremioID: stremioID, personalID: personalID,
+                       episodeID: episodeID, stremioID: stremioID, mappedAddons: mappedAddons, personalID: personalID,
                       publicMedia: !requiresEpisode && PublicMediaSource.handles(item.id),
                       catalog: !requiresEpisode && item.sources.isEmpty && resolveCatalogLinks != nil,
                       imdbID: imdbID,
@@ -1624,11 +1628,8 @@ struct MediaDetailScreen: View {
         let runOnline = (onlySource == nil || onlineSource != nil) && (!requiresEpisode || episodeNum != nil)
         let torrentOnly = !runOnline && onlySource == nil && request.onlineConfig.jacRedEnabled
         let runID = UUID()
-        let canMapAddons = !endpoints.isEmpty &&
-            (onlySource == nil || { if case .addon = onlySource { return true }; return false }()) &&
-            (PlaybackDiscoveryTarget.isReleaseCard(item) || request.imdbID != nil ||
-             item.catalogTMDBID != nil || Self.extractTMDBID(from: item.id) != nil) &&
-            (!requiresEpisode || episodeNum != nil)
+        let canMapAddons = request.mappedAddons &&
+            (onlySource == nil || { if case .addon = onlySource { return true }; return false }())
 
         return AsyncStream { continuation in
             let worker = Task {

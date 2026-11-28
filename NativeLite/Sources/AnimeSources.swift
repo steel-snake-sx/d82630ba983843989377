@@ -53,10 +53,8 @@ struct ShikimoriCatalog {
 
     func filtered(query: String, facets: Set<CatalogFacet.ID>, rating: CatalogClassification.AgeRating?,
                   policy: CatalogAgePolicy) async throws -> [LibraryItem] {
-        try await CatalogTitleSearch.load(query: query, recovery: !query.isEmpty) { term in
-            try await fetch(Self.request(query: term, facets: facets, rating: rating?.shikimoriValue,
-                                         censored: !policy.showAdult))
-        }
+        try await fetch(Self.request(query: query, facets: facets, rating: rating?.shikimoriValue,
+                                     censored: !policy.showAdult))
     }
 
     func fetchTaxonomy() async throws -> CatalogTaxonomy {

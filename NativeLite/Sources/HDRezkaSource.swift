@@ -240,7 +240,9 @@ struct HDRezkaSource {
             } catch {
                 try Task.checkCancellation()
                 SourceDiscoveryLog.current?.failure(error)
-                if Self.stopsSearchOnMirror(error) { throw error }
+                // A slow suggestions request does not establish that the
+                // work or the separate full-search endpoint is unavailable.
+                if Self.stopsSearchOnMirror(error), (error as? URLError)?.code != .timedOut { throw error }
                 lastError = error
                 break // The full-search endpoint can still work on this mirror.
             }

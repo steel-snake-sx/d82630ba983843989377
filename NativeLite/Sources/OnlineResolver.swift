@@ -876,8 +876,11 @@ struct OnlineResolver {
             guard !Task.isCancelled else { break }
             let source = sourceForMirror(mirrorStr)
             if let host = source.mirror.host, await OnlineSessionCache.shared.shouldSkip(host: host) {
+                trace?.attempt("mirror_cooldown", host)
                 continue
             }
+            trace?.attempt("mirror", source.mirror.host ?? "-")
+            var matchedTitle: String?
             do {
                 var seen = Set<URL>()
                 for query in target.queries(limit: 4) {
@@ -896,8 +899,13 @@ struct OnlineResolver {
                     // Alternative search routes are merged by HDRezkaSource.
                     // Multiple remaining pages need stronger identity evidence.
                     if Set(matches.map(\.url)).count > 1 { trace?.reject(.ambiguous); continue }
-                    guard let match = matches.first, seen.count < 3, seen.insert(match.url).inserted,
-                          let initial = try await source.fetchDetails(pageURL: match.url) else { continue }
+                    guard let match = matches.first, seen.count < 3, seen.insert(match.url).inserted else { continue }
+                    matchedTitle = String(match.title.prefix(120))
+                    trace?.attempt("matched_page", HDRezkaSource.extractFilmID(from: match.url) ?? "-")
+                    guard let initial = try await source.fetchDetails(pageURL: match.url) else {
+                        trace?.failure(MediaLocationError.invalidCatalog)
+                        continue
+                    }
                     guard !initial.isBlocked else {
                         trace?.reject(.unavailable, candidate: initial.filmID)
                         lastWarning = "HDRezka: страница недоступна для текущего региона или аккаунта."
@@ -924,8 +932,12 @@ struct OnlineResolver {
                     }
                 }
             } catch let err as HDRezkaSource.AuthError {
-                trace?.reject(.unavailable)
-                lastWarning = lastWarning ?? err.localizedDescription
+                trace?.failure(err)
+                if let matchedTitle {
+                    lastWarning = "HDRezka: найдена карточка «\(matchedTitle)». \(err.localizedDescription)"
+                } else if lastWarning == nil {
+                    lastWarning = err.localizedDescription
+                }
                 DebugDiagnosticsStore.log("HDRezka", "domain=\(source.mirror.host ?? "") AuthError=\(err.localizedDescription)")
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { break }

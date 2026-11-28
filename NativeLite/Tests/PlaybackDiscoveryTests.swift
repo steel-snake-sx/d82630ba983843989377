@@ -37,6 +37,24 @@ final class PlaybackDiscoveryTests: XCTestCase {
         XCTAssertTrue(streams.isEmpty)
         XCTAssertEqual(filtered.finish(), .filtered)
     }
+
+    func testRezkaFallsBackFromSuggestionTimeoutAndClassifiesBlockedEpisodePage() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SourceDiscoveryFixture.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let rezka = HDRezkaSource(session: session, mirrorString: "https://rezka-fixture.example")
+        let rows = try await rezka.search("Ван-Пис", maxVariants: 1)
+        let work = try XCTUnwrap(rows.first)
+        XCTAssertEqual(work.title, "Ван-Пис")
+        XCTAssertEqual(work.year, 1999)
+        do {
+            _ = try await rezka.fetchDetails(pageURL: work.url)
+            XCTFail("A browser challenge must not be parsed as an empty episode catalog.")
+        } catch HDRezkaSource.AuthError.antiBotChallenge {
+            // The work was found; the player page was not accessible.
+        }
+    }
     func testEpisodeMappingsUseNumberingOfEachCatalogAndRejectAmbiguity() throws {
         let index = try AnimePlaybackMappings.Index(ids: Data("""
         [
@@ -249,6 +267,21 @@ private final class SourceDiscoveryFixture: URLProtocol, @unchecked Sendable {
         let body: String
         let delay: TimeInterval
         switch url.host {
+        case "rezka-fixture.example":
+            if url.path == "/engine/ajax/search.php" {
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
+            status = 200
+            delay = 0
+            if url.path.hasPrefix("/search") {
+                body = #"""
+                <div class="b-content__inline_item" data-id="12113" data-url="https://rezka-fixture.example/animation/adventures/12113-van-pis-1999.html">
+                <div class="b-content__inline_item-link"><a>Ван-Пис</a><div>1999, Япония</div></div></div>
+                """#
+            } else {
+                body = #"<html><title>Проверяем, что вы не бот!</title><link href="/.within.website/challenge.css"></html>"#
+            }
         case "api.themoviedb.org":
             status = 200
             delay = 0
