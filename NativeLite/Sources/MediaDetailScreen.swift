@@ -114,10 +114,10 @@ struct MediaDetailScreen: View {
         let onlineConfig: OnlineResolver.Configuration
         var needsResolution: Bool {
             stremioID != nil || mappedAddons || personalID != nil || publicMedia || catalog
-                || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled
+                || onlineConfig.cdnVideoHubEnabled || onlineConfig.collapsEnabled || onlineConfig.veoVeoEnabled
                 || onlineConfig.hdRezkaEnabled || onlineConfig.filmixEnabled
-                || onlineConfig.anixartKodikEnabled || onlineConfig.aniLibriaEnabled
-                || onlineConfig.jacRedEnabled || !onlineConfig.kodikToken.isEmpty || imdbID != nil
+                || onlineConfig.anixartKodikEnabled || onlineConfig.aniLibriaEnabled || onlineConfig.animeLibEnabled
+                || onlineConfig.vidSrcEnabled || onlineConfig.jacRedEnabled || !onlineConfig.kodikToken.isEmpty || imdbID != nil
         }
     }
 

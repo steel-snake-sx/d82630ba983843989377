@@ -121,8 +121,11 @@ actor OnlineSessionCache {
     private var failedHosts: [String: Date] = [:]
     private var cdnPlaylists: [String: CachedEntry<CDNVideoHubPlayerSource.Playlist>] = [:]
     private var collapsResults: [String: CachedEntry<CollapsSource.Result>] = [:]
+    private var veoVeoEpisodes: [String: CachedEntry<[VeoVeoSource.EpisodeItem]>] = [:]
     private var hdRezkaMatches: [String: CachedEntry<HDRezkaCachedMatch>] = [:]
     private var aniLibriaEpisodes: [String: CachedEntry<[AniLibriaSource.Episode]>] = [:]
+    private var animeLibEpisodes: [String: CachedEntry<[AnimeLibSource.EpisodeEntry]>] = [:]
+    private var vidSrcLinks: [String: CachedEntry<[MediaLink]>] = [:]
     private var anixartReleases: [String: CachedEntry<Int>] = [:]
     private var filmixPosts: [String: CachedEntry<FilmixSource.PostResponse>] = [:]
     private var jacRedResults: [String: CachedEntry<[MediaLink]>] = [:]
@@ -194,11 +197,20 @@ actor OnlineSessionCache {
     func getCollaps(imdbID: String) -> CollapsSource.Result? { fresh(&collapsResults, key: imdbID) }
     func setCollaps(_ value: CollapsSource.Result, imdbID: String) { store(&collapsResults, key: imdbID, value: value) }
 
+    func getVeoVeo(key: String) -> [VeoVeoSource.EpisodeItem]? { fresh(&veoVeoEpisodes, key: key) }
+    func setVeoVeo(_ value: [VeoVeoSource.EpisodeItem], key: String) { store(&veoVeoEpisodes, key: key, value: value) }
+
     func getHDRezka(key: String) -> HDRezkaCachedMatch? { fresh(&hdRezkaMatches, key: key) }
     func setHDRezka(_ value: HDRezkaCachedMatch, key: String) { store(&hdRezkaMatches, key: key, value: value) }
 
     func getAniLibria(key: String) -> [AniLibriaSource.Episode]? { fresh(&aniLibriaEpisodes, key: key) }
     func setAniLibria(_ value: [AniLibriaSource.Episode], key: String) { store(&aniLibriaEpisodes, key: key, value: value) }
+
+    func getAnimeLib(key: String) -> [AnimeLibSource.EpisodeEntry]? { fresh(&animeLibEpisodes, key: key) }
+    func setAnimeLib(_ value: [AnimeLibSource.EpisodeEntry], key: String) { store(&animeLibEpisodes, key: key, value: value) }
+
+    func getVidSrc(key: String) -> [MediaLink]? { fresh(&vidSrcLinks, key: key) }
+    func setVidSrc(_ value: [MediaLink], key: String) { store(&vidSrcLinks, key: key, value: value) }
 
     func getAnixart(key: String) -> Int? { fresh(&anixartReleases, key: key) }
     func setAnixart(_ value: Int, key: String) { store(&anixartReleases, key: key, value: value) }
@@ -227,6 +239,7 @@ struct OnlineResolver {
     struct Configuration: Equatable, Sendable {
         var cdnVideoHubEnabled: Bool = true
         var collapsEnabled: Bool = true
+        var veoVeoEnabled: Bool = true
         var hdRezkaEnabled: Bool = true
         var hdRezkaMirror: String = ""
         var hdRezkaCookies: String = ""
@@ -234,6 +247,8 @@ struct OnlineResolver {
         var filmixToken: String = ""
         var anixartKodikEnabled: Bool = true
         var aniLibriaEnabled: Bool = true
+        var animeLibEnabled: Bool = true
+        var vidSrcEnabled: Bool = true
         var kodikToken: String = ""
         var jacRedEnabled: Bool = true
         var tmdbToken: String = ""
@@ -360,6 +375,23 @@ struct OnlineResolver {
                         }
                     }
 
+                    if config.veoVeoEnabled {
+                        add("VeoVeo") { _ in
+                            if let directIMDb {
+                                return await resolveVeoVeo(imdbID: directIMDb, kinopoiskID: nil,
+                                                           season: displayed?.season, episode: episode)
+                            }
+                            let plan = await metadata.value
+                            guard plan.imdbID != nil || item.catalogTMDBID != nil else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("VeoVeo", [], nil)
+                            }
+                            return await resolveVeoVeo(imdbID: plan.imdbID, kinopoiskID: nil,
+                                                       season: plan.target.global?.season,
+                                                       episode: plan.target.global?.number)
+                        }
+                    }
+
                     if config.hdRezkaEnabled {
                         add("HDRezka") { emit in
                             let plan = await metadata.value
@@ -405,6 +437,24 @@ struct OnlineResolver {
                         }
                     }
 
+                    if config.animeLibEnabled, canIdentifyAnime {
+                        add("AnimeLib", strategy: "AnimeLib / API") { emit in
+                            let target: PlaybackDiscoveryTarget
+                            if let release = await work.release.value { target = release }
+                            else {
+                                let plan = await metadata.value
+                                target = plan.release ?? plan.target
+                            }
+                            guard target.releaseScoped || target.item.anime == true else {
+                                SourceDiscoveryLog.current?.notApplicable()
+                                return ("AnimeLib", [], nil)
+                            }
+                            return await resolveAnimeLib(target: target, onLinks: emit,
+                                onRegionDenial: { continuation.yield(.init(sourceName: "AnimeLib", warning: KodikStreamResolver.regionWarning, phase: .result)) }
+                            )
+                        }
+                    }
+
                     let token = config.kodikToken.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !token.isEmpty {
                         add("Kodik", strategy: "Kodik / API") { emit in
@@ -431,6 +481,31 @@ struct OnlineResolver {
                                 }
                             }
                             return ("JacRed (Торренты)", [], nil)
+                        }
+                    }
+
+                    if config.vidSrcEnabled {
+                        add("VidSrc") { _ in
+                            let idParts = item.id.split(separator: ":").map(String.init)
+                            let directTMDB = item.catalogTMDBID ?? (idParts.count == 3 && idParts[0] == "tmdb" ? Int(idParts[2]) : nil)
+                            let plan = await metadata.value
+                            let tmdbID = directTMDB ?? plan.target.item.catalogTMDBID
+                            guard let tmdbID, tmdbID > 0 else {
+                                SourceDiscoveryLog.current?.missingIdentity()
+                                return ("VidSrc", [], nil)
+                            }
+                            let s = plan.target.global?.season ?? displayed?.season
+                            let e = plan.target.global?.number ?? episode
+                            let cacheKey = "\(tmdbID)|\(s ?? -1)|\(e ?? -1)"
+                            if let cached = await OnlineSessionCache.shared.getVidSrc(key: cacheKey) {
+                                return ("VidSrc", cached, nil)
+                            }
+                            SourceDiscoveryLog.current?.attempt("tmdb", String(tmdbID))
+                            let links = await VidSrcSource.resolve(tmdbID: tmdbID, season: s, episode: e)
+                            if !links.isEmpty {
+                                await OnlineSessionCache.shared.setVidSrc(links, key: cacheKey)
+                            }
+                            return ("VidSrc", links, nil)
                         }
                     }
 
@@ -578,6 +653,33 @@ struct OnlineResolver {
             return ("Collaps", [link], nil)
         }
         return ("Collaps", [], nil)
+    }
+
+    private func resolveVeoVeo(imdbID: String?, kinopoiskID: String?, season: Int?, episode: Int?) async -> (String, [MediaLink], String?) {
+        let key = kinopoiskID ?? imdbID ?? ""
+        guard !key.isEmpty else { return ("VeoVeo", [], nil) }
+        let source = VeoVeoSource(session: session)
+        let episodes: [VeoVeoSource.EpisodeItem]
+        if let cached = await OnlineSessionCache.shared.getVeoVeo(key: key) {
+            episodes = cached
+        } else {
+            do {
+                SourceDiscoveryLog.current?.attempt("lookup", key)
+                guard let movieID = try await source.resolveMovieID(imdbID: imdbID, kinopoiskID: kinopoiskID) else {
+                    return ("VeoVeo", [], nil)
+                }
+                let fetched = try await source.fetchEpisodes(movieID: movieID)
+                guard !fetched.isEmpty else { return ("VeoVeo", [], nil) }
+                await OnlineSessionCache.shared.setVeoVeo(fetched, key: key)
+                episodes = fetched
+            } catch {
+                SourceDiscoveryLog.current?.failure(error)
+                return ("VeoVeo", [], nil)
+            }
+        }
+        SourceDiscoveryLog.current?.results(episodes.count)
+        let links = await source.links(from: episodes, season: season, episode: episode)
+        return ("VeoVeo", links, nil)
     }
 
     private func resolveFilmix(target: PlaybackDiscoveryTarget, release: PlaybackDiscoveryTarget?) async -> ProviderResult {
@@ -742,6 +844,83 @@ struct OnlineResolver {
             }
         }
         return ("Kodik", [], nil)
+    }
+
+    private func resolveAnimeLib(target: PlaybackDiscoveryTarget, onLinks: DeliverLinks,
+                                 onRegionDenial: @Sendable () -> Void) async -> (String, [MediaLink], String?) {
+        let source = AnimeLibSource(session: session)
+        let trace = SourceDiscoveryLog.current
+        let selected = target.releaseScoped ? target.local : target.global
+        let targetSeason = selected?.season ?? 1
+        let targetEpisode = selected?.number ?? 1
+        let cacheKey = "\(target.item.id)|\(target.malID ?? 0)|\(target.releaseScoped)"
+
+        let episodes: [AnimeLibSource.EpisodeEntry]
+        if let cached = await OnlineSessionCache.shared.getAnimeLib(key: cacheKey) {
+            episodes = cached
+        } else {
+            var matchedEntry: AnimeLibSource.SearchEntry?
+            for query in target.queries(limit: 4) {
+                guard !Task.isCancelled else { return ("AnimeLib", [], nil) }
+                trace?.attempt("title", query)
+                do {
+                    let entries = try await source.search(query: query)
+                    trace?.results(entries.count)
+                    if let expectedMal = target.malID,
+                       let shikiMatch = entries.first(where: { $0.shikimoriID == expectedMal }) {
+                        matchedEntry = shikiMatch
+                        break
+                    }
+                    let scored = entries.compactMap { entry -> (Double, AnimeLibSource.SearchEntry)? in
+                        let names = entry.allNames
+                        guard target.rejection(names: names, year: entry.year, kind: nil) == nil else { return nil }
+                        let score = names.map { TitleMatching.similarityScore(candidate: $0, queries: target.queries(limit: 4)) }.max() ?? 0
+                        return score > 0.35 ? (score, entry) : nil
+                    }.sorted { $0.0 > $1.0 }
+                    if let best = scored.first?.1 {
+                        matchedEntry = best
+                        break
+                    }
+                } catch {
+                    trace?.failure(error)
+                    continue
+                }
+            }
+            guard let entry = matchedEntry, let slugURL = entry.slug_url, !slugURL.isEmpty else {
+                return ("AnimeLib", [], nil)
+            }
+            do {
+                trace?.attempt("animelib", slugURL)
+                let fetched = try await source.episodes(slugURL: slugURL)
+                guard !fetched.isEmpty else { return ("AnimeLib", [], nil) }
+                await OnlineSessionCache.shared.setAnimeLib(fetched, key: cacheKey)
+                episodes = fetched
+            } catch {
+                trace?.failure(error)
+                return ("AnimeLib", [], nil)
+            }
+        }
+
+        let matchedEpisode: AnimeLibSource.EpisodeEntry?
+        if target.item.kind == .movie, target.local == nil, target.global == nil {
+            matchedEpisode = episodes.first
+        } else {
+            matchedEpisode = episodes.first(where: { $0.seasonNumber == targetSeason && $0.episodeNumber == targetEpisode })
+                ?? (target.releaseScoped ? episodes.first(where: { $0.episodeNumber == targetEpisode }) : nil)
+        }
+        guard let ep = matchedEpisode else {
+            trace?.reject(.episode, candidate: String(targetEpisode))
+            return ("AnimeLib", [], nil)
+        }
+
+        do {
+            let players = try await source.players(episodeID: ep.id)
+            guard !players.isEmpty else { return ("AnimeLib", [], nil) }
+            _ = await source.resolveStreams(for: players, onLinks: onLinks, onRegionDenial: onRegionDenial)
+        } catch {
+            trace?.failure(error)
+        }
+        return ("AnimeLib", [], nil)
     }
 
     private func resolveKodikAPI(token: String, plan: PlaybackDiscoveryPlan, onLinks: DeliverLinks,

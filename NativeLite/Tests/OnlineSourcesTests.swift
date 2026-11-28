@@ -491,4 +491,63 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.cannotFindHost), for: tmdbURL))
         XCTAssertTrue(NetworkManager.isConfirmedDNSTransportError(URLError(.dnsLookupFailed), for: tmdbURL))
     }
+
+    func testAnimeLibDecodingAndVoiceLabels() throws {
+        let searchJSON = Data("""
+        {"data":[{"id":21371,"name":"Sousou no Frieren","rus_name":"Провожающая в последний путь Фрирен","eng_name":"Frieren: Beyond Journey's End","slug_url":"21371--sousou-no-frieren-anime","releaseDateString":"29 сентября 2023 г.","shikimori_href":"https://shiki.one/animes/52991"}]}
+        """.utf8)
+        struct SearchEnvelope: Decodable { let data: [AnimeLibSource.SearchEntry] }
+        let search = try JSONDecoder().decode(SearchEnvelope.self, from: searchJSON)
+        let entry = try XCTUnwrap(search.data.first)
+        XCTAssertEqual(entry.shikimoriID, 52991)
+        XCTAssertEqual(entry.year, 2023)
+        XCTAssertEqual(entry.slug_url, "21371--sousou-no-frieren-anime")
+
+        let playerJSON = Data("""
+        [
+          {"id":1,"player":"Kodik","translation_type":{"id":2,"label":"Озвучка"},"team":{"name":"AniLibria.TV"},"src":"//kodikplayer.com/seria/1211977/hash/720p"},
+          {"id":2,"player":"Kodik","translation_type":{"id":1,"label":"Субтитры"},"team":{"name":"JAM"},"src":"//kodikplayer.com/seria/1211978/hash/720p"}
+        ]
+        """.utf8)
+        let players = try JSONDecoder().decode([AnimeLibSource.PlayerEntry].self, from: playerJSON)
+        XCTAssertEqual(players[0].voiceLabel, "AniLibria.TV")
+        XCTAssertEqual(players[1].voiceLabel, "Субтитры: JAM")
+    }
+
+    func testVeoVeoEpisodeParsingForMovieAndSeries() async throws {
+        let seriesJSON = Data("""
+        [
+          {
+            "id": 1082668,
+            "title": "1 серия",
+            "order": 1,
+            "season": {"id": 207538, "order": 1},
+            "episodeVariants": [
+              {"id": 1, "filepath": "https://api.rstprgapipt.com/content-router/r/1/88774.m3u8", "title": "LostFilm", "streamQuality": "1080p"},
+              {"id": 2, "filepath": "https://api.rstprgapipt.com/content-router/r/2/88775.mp4", "title": "Default", "streamQuality": null}
+            ]
+          }
+        ]
+        """.utf8)
+        let episodes = try JSONDecoder().decode([VeoVeoSource.EpisodeItem].self, from: seriesJSON)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let source = VeoVeoSource(session: session)
+        let links = await source.links(from: episodes, season: 1, episode: 1)
+        XCTAssertEqual(links.count, 2)
+        XCTAssertEqual(links[0].voice, "LostFilm")
+        XCTAssertEqual(links[0].quality, "1080p")
+        XCTAssertEqual(links[1].voice, "VeoVeo")
+        XCTAssertEqual(links[1].quality, "MP4")
+
+        let emptyForOtherEp = await source.links(from: episodes, season: 1, episode: 2)
+        XCTAssertTrue(emptyForOtherEp.isEmpty)
+    }
+
+    func testOnlineResolverConfigDefaultsIncludeNewSources() {
+        let config = OnlineResolver.Configuration()
+        XCTAssertTrue(config.animeLibEnabled)
+        XCTAssertTrue(config.veoVeoEnabled)
+        XCTAssertTrue(config.vidSrcEnabled)
+    }
 }

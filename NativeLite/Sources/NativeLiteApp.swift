@@ -69,10 +69,13 @@ private struct LibraryScreen: View {
     @AppStorage("open-cinema-enabled") private var openCinemaEnabled = false
     @AppStorage("cdnvideohub-enabled") private var cdnVideoHubEnabled = true
     @AppStorage("collaps-enabled") private var collapsEnabled = true
+    @AppStorage("veoveo-enabled") private var veoVeoEnabled = true
     @AppStorage("hdrezka-enabled") private var hdRezkaEnabled = true
     @AppStorage("hdrezka-mirror-v1") private var hdRezkaMirror = "https://hdrzk.org"
     @AppStorage("filmix-enabled") private var filmixEnabled = true
     @AppStorage("anixart-kodik-enabled") private var anixartKodikEnabled = true
+    @AppStorage("animelib-enabled") private var animeLibEnabled = true
+    @AppStorage("vidsrc-enabled") private var vidSrcEnabled = true
     @AppStorage("jacred-enabled") private var jacRedEnabled = true
     @AppStorage("default-addons-seeded-v1") private var defaultAddonsSeeded = false
 
@@ -211,6 +214,7 @@ private struct LibraryScreen: View {
         OnlineResolver.Configuration(
             cdnVideoHubEnabled: cdnVideoHubEnabled,
             collapsEnabled: collapsEnabled,
+            veoVeoEnabled: veoVeoEnabled,
             hdRezkaEnabled: hdRezkaEnabled,
             hdRezkaMirror: hdRezkaMirror,
             hdRezkaCookies: hdRezkaCookieOrigin == selectedHDRezkaOrigin ? hdRezkaCookies : "",
@@ -218,6 +222,8 @@ private struct LibraryScreen: View {
             filmixToken: filmixToken,
             anixartKodikEnabled: anixartKodikEnabled,
             aniLibriaEnabled: aniLibriaEnabled,
+            animeLibEnabled: animeLibEnabled,
+            vidSrcEnabled: vidSrcEnabled,
             kodikToken: kodikToken,
             jacRedEnabled: jacRedEnabled
         )
@@ -570,9 +576,15 @@ private struct LibraryScreen: View {
                 UXRule()
                 sourceSettingsLink("AniLibria", isOn: $aniLibriaEnabled, color: .pink) { EmptyView() }
                 UXRule()
+                sourceSettingsLink("AnimeLib", isOn: $animeLibEnabled, color: .purple) { EmptyView() }
+                UXRule()
                 sourceSettingsLink("Kodik", isOn: $anixartKodikEnabled, color: .green) { kodikSettings }
                 UXRule()
                 sourceSettingsLink("Collaps", isOn: $collapsEnabled, color: .blue) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("VeoVeo", isOn: $veoVeoEnabled, color: .indigo) { EmptyView() }
+                UXRule()
+                sourceSettingsLink("VidSrc (ENG)", isOn: $vidSrcEnabled, color: .teal) { EmptyView() }
                 UXRule()
                 sourceSettingsLink("Filmix", isOn: $filmixEnabled, color: .orange) { filmixSettings }
             }
