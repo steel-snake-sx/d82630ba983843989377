@@ -253,6 +253,102 @@ final class PlaybackDiscoveryTests: XCTestCase {
         XCTAssertNil(parsed.movieHLS)
         XCTAssertNil(CollapsSource.parseHTML(#"makePlayer({seasons:[{hls:"https://media.example/episode.m3u8"}]})"#))
     }
+
+    func testAlicizationMatchesHDRezkaTV3AndAnixartTV1AndParsesMultiDivOtherParts() throws {
+        let alicization = LibraryItem(
+            id: "mal:anime:36474",
+            title: "Мастера Меча Онлайн: Алисизация",
+            kind: .series,
+            anime: true,
+            year: 2018,
+            episodeCount: 24,
+            originalTitle: "Sword Art Online: Alicization"
+        )
+        let releaseTarget = PlaybackDiscoveryTarget(
+            item: alicization,
+            local: .init(season: 1, number: 1),
+            global: .init(season: 3, number: 1)
+        )
+
+        // HDRezka 28555 ([ТВ-3], 2018) and Anixart 2625 (ТВ-1, 2018) must match, while War of Underworld / spin-offs / wrong years must not.
+        XCTAssertNil(releaseTarget.rejection(
+            names: ["Мастера меча онлайн: Алисизация [ТВ-3]", "Sword Art Online: Alicization TV-3"],
+            year: 2018, kind: nil
+        ))
+        XCTAssertNil(releaseTarget.rejection(
+            names: ["Мастера меча онлайн: Алисизация ТВ-1", "Sword Art Online: Alicization TV-1"],
+            year: 2018, kind: .series, expectedEpisodeCount: 24, candidateEpisodeCount: 24
+        ))
+        XCTAssertEqual(releaseTarget.rejection(
+            names: ["Мастера меча онлайн: Алисизация — Война в Подмирье [ТВ-4]"],
+            year: 2019, kind: .series
+        ), .title)
+        XCTAssertEqual(releaseTarget.rejection(
+            names: ["Мастера Меча Онлайн: Альтернативная «Призрачная пуля» [ТВ-1]"],
+            year: 2018, kind: .series
+        ), .title)
+
+        // Explicit sequel titles ("Фрирен 2") must never accept [ТВ-1] even without year mismatch.
+        let frieren2 = LibraryItem(id: "mal:anime:59978", title: "Фрирен 2", kind: .series, year: 2026)
+        let frieren2Target = PlaybackDiscoveryTarget(item: frieren2, local: .init(season: 1, number: 1), global: .init(season: 2, number: 1))
+        XCTAssertEqual(frieren2Target.rejection(names: ["Фрирен [ТВ-1]"], year: 2026, kind: .series), .title)
+
+        // pickRezkaMatch in release scope (season=1, globalSeason=3) must keep [ТВ-3] instead of rejecting it as non-season-1.
+        let alicizationRezka = HDRezkaSource.SearchResult(
+            id: "28555",
+            title: "Мастера меча онлайн: Алисизация [ТВ-3]",
+            originalTitle: "Sword Art Online: Alicization TV-3",
+            year: 2018,
+            url: URL(string: "https://rezka.fi/animation/fantasy/28555-mastera-mecha-onlayn-alisizaciya-tv-3-2018.html")!,
+            posterURL: nil
+        )
+        let wrongTV = HDRezkaSource.SearchResult(
+            id: "2038",
+            title: "Мастера меча онлайн [ТВ-1]",
+            originalTitle: "Sword Art Online",
+            year: 2012,
+            url: URL(string: "https://rezka.fi/animation/drama/2038-mastera-mecha-onlayn-tv-1-2012.html")!,
+            posterURL: nil
+        )
+        XCTAssertEqual(
+            OnlineResolver.pickRezkaMatch(
+                from: [wrongTV, alicizationRezka],
+                titles: releaseTarget.queries(limit: 4),
+                year: 2018,
+                season: 1,
+                globalSeason: 3,
+                isSeries: true
+            )?.id,
+            "28555"
+        )
+
+        // Multi-div HDRezka otherParts HTML must preserve full part title rather than stopping at "<div class=\"td num\">6</div>".
+        let html = #"""
+        <div class="b-post__partcontent">
+          <div class="b-post__partcontent_item" data-url="https://rezka.fi/animation/fantasy/28555-mastera-mecha-onlayn-alisizaciya-tv-3-2018.html">
+            <div class="td num">6</div>
+            <div class="td title"><a href="https://rezka.fi/animation/fantasy/28555-mastera-mecha-onlayn-alisizaciya-tv-3-2018.html">Мастера меча онлайн: Алисизация [ТВ-3]</a></div>
+            <div class="td year">2018 год</div>
+          </div>
+          <div class="b-post__partcontent_item current">
+            <div class="td num">1</div>
+            <div class="td title">Мастера меча онлайн [ТВ-1]</div>
+          </div>
+        </div>
+        <div class="b-simple_season__item" data-tab_id="1">Сезон 1</div>
+        <li class="b-simple_season__item" data-tab_id="1">Сезон 1</li>
+        <a data-translator_id="105" title="StudioBand">StudioBand</a>
+        <script>initCDNSeriesEvents(2038, 105, 1, 1);</script>
+        """#
+        let parsed = try XCTUnwrap(HDRezkaSource.parsePageHTML(
+            html,
+            pageURL: URL(string: "https://rezka.fi/animation/drama/2038-mastera-mecha-onlayn-tv-1-2012.html")!,
+            mirror: URL(string: "https://rezka.fi")!
+        ))
+        XCTAssertEqual(parsed.otherParts.count, 1)
+        XCTAssertEqual(parsed.otherParts.first?.title, "Мастера меча онлайн: Алисизация [ТВ-3]")
+        XCTAssertEqual(parsed.otherParts.first?.url.path, "/animation/fantasy/28555-mastera-mecha-onlayn-alisizaciya-tv-3-2018.html")
+    }
 }
 
 private final class SourceDiscoveryFixture: URLProtocol, @unchecked Sendable {

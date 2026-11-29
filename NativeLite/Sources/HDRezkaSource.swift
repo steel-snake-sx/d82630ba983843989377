@@ -457,7 +457,7 @@ struct HDRezkaSource {
         if existingSeasons.contains(season) { return details }
 
         let candidates = details.otherParts.filter { part in
-            part.title.range(of: #"(?i)\b(?:season|сезон|tv|тв)\b"#, options: .regularExpression) != nil &&
+            part.title.range(of: #"(?i)(?:^|[^\p{L}])(?:season|сезон|tv|тв)(?=[^\p{L}]|\d|$)"#, options: .regularExpression) != nil &&
                 TitleMatching.extractedSeason(from: part.title) == season
         }
         if candidates.count == 1, let part = candidates.first,
@@ -1040,15 +1040,31 @@ struct HDRezkaSource {
     }
 
     private static func parseOtherParts(in html: String, mirror: URL) -> [(title: String, url: URL)] {
-        let pattern = #"<(?:div|a|li)\b([^>]*\bb-post__partcontent_item\b[^>]*)>(.*?)(?=<\s*(?:div|a|li)\b[^>]*\bb-post__partcontent_item\b|</(?:div|li|a)>)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        return regex.matches(in: html, range: NSRange(html.startIndex..., in: html)).compactMap { m in
+        let openerPattern = #"(?i)<(?:div|a|li)\b([^>]*\bb-post__partcontent_item\b[^>]*)>"#
+        guard let openerRegex = try? NSRegularExpression(pattern: openerPattern) else { return [] }
+        let matches = openerRegex.matches(in: html, range: NSRange(html.startIndex..., in: html))
+        return matches.enumerated().compactMap { idx, m in
             guard let attrR = Range(m.range(at: 1), in: html),
-                  let tR = Range(m.range(at: 2), in: html),
-                  let urlStr = attribute("data-url", in: String(html[attrR])) ?? attribute("href", in: String(html[attrR])),
+                  let bodyStart = Range(m.range, in: html)?.upperBound else { return nil }
+            let attrs = String(html[attrR])
+            if attrs.range(of: #"(?i)(?:^|\s)current(?:\s|$)"#, options: .regularExpression) != nil { return nil }
+            let nextStart = idx + 1 < matches.count ? (Range(matches[idx + 1].range, in: html)?.lowerBound ?? html.endIndex) : html.endIndex
+            let limitedEnd = html.index(bodyStart, offsetBy: 1500, limitedBy: nextStart) ?? nextStart
+            var slice = String(html[bodyStart..<limitedEnd])
+            if let stopRange = slice.range(of: #"(?is)(?:</div>\s*</div>\s*(?:<div\b[^>]*\bb-post__|</div|<!--)|<div\b[^>]*\bb-post__(?:rating|infolist|description|title)\b|</section>)"#, options: .regularExpression) {
+                slice = String(slice[..<stopRange.lowerBound])
+            }
+            guard let urlStr = attribute("data-url", in: attrs)
+                ?? attribute("href", in: attrs)
+                ?? firstCapture(#"(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')"#, in: slice),
                   let raw = URL(string: urlStr, relativeTo: mirror)?.absoluteURL,
                   httpsURL(raw.absoluteString) != nil else { return nil }
-            let title = stripTags(String(html[tR])).trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleHTML = firstCapture(#"(?is)<div\b[^>]*\bclass\s*=\s*['"][^'"]*\btitle\b[^'"]*['"][^>]*>(.*?)</div>"#, in: slice)
+                ?? firstCapture(#"(?is)<a\b[^>]*>(.*?)</a>"#, in: slice)
+                ?? firstCapture(#"(?is)^(.*?)</(?:div|li|a)>"#, in: slice)
+                ?? slice
+            let title = stripTags(titleHTML).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return nil }
             return (title, rewriteToMirror(raw, mirror: mirror))
         }
     }

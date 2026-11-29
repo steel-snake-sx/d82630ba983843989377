@@ -55,7 +55,7 @@ struct KodikSource {
 
     private func load(_ url: URL) async throws -> [LibraryItem] {
         // These GET URLs contain an API token; don't serve them from cache or send cookies.
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.5)
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.httpShouldHandleCookies = false
         do {

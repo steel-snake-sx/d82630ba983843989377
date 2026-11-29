@@ -18,7 +18,9 @@ enum TitleMatching {
     static func extractedSeason(from text: String) -> Int? {
         let lower = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let numericPatterns = [
-            #"\[(?:тв|tv)[-\s]*(\d+)\]"#,
+            #"[\[(](?:тв|tv)[-\s]*(\d+)[\])]"#,
+            #"[\[(](\d+)(?:st|nd|rd|th)?\s*(?:сезон|season)[\])]"#,
+            #"[\[(](?:season|сезон)[-\s]*(\d+)[\])]"#,
             #"\b(\d+)(?:st|nd|rd|th)?\s*(?:сезон|season)\b"#,
             #"\b(?:season|сезон)[-\s]*(\d+)\b"#,
             #"(?:^|\s)(?:тв|tv)[-\s]*(\d+)\b"#,
@@ -52,7 +54,7 @@ enum TitleMatching {
 
     static func withoutSeasonSuffix(_ title: String) -> String {
         title.replacingOccurrences(
-            of: #"(?i)\s+(?:\[(?:тв|tv)[-\s]*\d+\]|\d+(?:st|nd|rd|th)?\s+(?:сезон|season)|(?:season|сезон|тв|tv)[-\s]*\d+|\d+|ii|iii|iv|v)$"#,
+            of: #"(?i)\s+(?:[\[(](?:тв|tv)[-\s]*\d+[\])]|[\[(]\d+(?:st|nd|rd|th)?\s*(?:сезон|season)[\])]|[\[(](?:season|сезон)[-\s]*\d+[\])]|\d+(?:st|nd|rd|th)?\s+(?:сезон|season)|(?:season|сезон|тв|tv)[-\s]*\d+|\d+|ii|iii|iv|v)$"#,
             with: "", options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1231,6 +1233,7 @@ struct OnlineResolver {
                             titles: target.queries(limit: 4),
                             year: target.item.year,
                             season: targetSeason,
+                            globalSeason: target.global?.season,
                             isSeries: isLikelySeries
                         )
                         if selectedMatch == nil { trace?.reject(.ambiguous); continue }
@@ -1360,7 +1363,7 @@ struct OnlineResolver {
     }
 
     static func pickRezkaMatch(from results: [HDRezkaSource.SearchResult], titles: [String], year: Int?, season: Int?,
-                               isSeries: Bool? = nil, exactSeasonOnly: Bool = false) -> HDRezkaSource.SearchResult? {
+                               globalSeason: Int? = nil, isSeries: Bool? = nil, exactSeasonOnly: Bool = false) -> HDRezkaSource.SearchResult? {
         let targetSeason = season ?? 1
         var best: (score: Double, result: HDRezkaSource.SearchResult)?
         for r in results {
@@ -1373,23 +1376,24 @@ struct OnlineResolver {
             var score = titleScore * 10
             let detectedSeason = TitleMatching.extractedSeason(from: r.title)
                 ?? r.originalTitle.flatMap(TitleMatching.extractedSeason)
+            let matchesGlobal = globalSeason != nil && detectedSeason == globalSeason
             if isSeries == false || season == nil {
                 if let year, let ry = r.year, abs(year - ry) > 1 { continue }
             } else if exactSeasonOnly {
-                if targetSeason > 1, detectedSeason != targetSeason { continue }
-                if targetSeason == 1, (detectedSeason ?? 1) != 1 { continue }
-                if targetSeason == 1, let year, let ry = r.year, abs(year - ry) > 1 { continue }
-            } else if let detectedSeason, detectedSeason != targetSeason, detectedSeason != 1 {
+                if targetSeason > 1, detectedSeason != targetSeason, !matchesGlobal { continue }
+                if targetSeason == 1, (detectedSeason ?? 1) != 1, !matchesGlobal { continue }
+                if targetSeason == 1, !matchesGlobal, let year, let ry = r.year, abs(year - ry) > 1 { continue }
+            } else if let detectedSeason, detectedSeason != targetSeason, detectedSeason != 1, !matchesGlobal {
                 continue
             }
-            if targetSeason > 1 {
-                if detectedSeason == targetSeason { score += 5 }
+            if targetSeason > 1 || matchesGlobal {
+                if detectedSeason == targetSeason || matchesGlobal { score += 5 }
                 else if detectedSeason == 1 { score -= 1 }
             } else {
                 if detectedSeason == nil || detectedSeason == 1 { score += 2 }
                 else if (detectedSeason ?? 1) > 1 { score -= 2 }
             }
-            if let year, let ry = r.year, abs(year - ry) <= 1, (targetSeason == 1 || detectedSeason == targetSeason) {
+            if let year, let ry = r.year, abs(year - ry) <= 1, (targetSeason == 1 || detectedSeason == targetSeason || matchesGlobal) {
                 score += 2
             }
             if best == nil || score > best!.score {

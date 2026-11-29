@@ -128,6 +128,33 @@ final class NetworkRoutingRegressionTests: XCTestCase {
         XCTAssertEqual(selected, .googleDoH)
         XCTAssertEqual(manager.settings.cachedDoHProvider, .googleDoH)
     }
+
+    func testKodikAPIFallsBackToXrayWhileKodikVideoCDNsStayDirect() async throws {
+        let core = RoutedNetworkCore()
+        core.configureXrayRouting(httpPort: 18080, routingMode: .smart)
+        let proxy = try XCTUnwrap(core.currentProxySession())
+
+        let apiURL = try XCTUnwrap(URL(string: "https://kodik-api.com/search?shikimori_id=36474"))
+        XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: apiURL, sourceHint: "Kodik / API"), .directWithProxyFallback)
+        let apiPlan = core.routePlan(for: apiURL, sourceHint: "Kodik / API")
+        XCTAssertTrue(apiPlan.primary === RoutedNetworkCore.directSession)
+        XCTAssertTrue(apiPlan.fallback === proxy)
+
+        let proxiedResult = try await core.fetchRouted(for: apiURL, sourceHint: "Kodik / API") { session in
+            if session === RoutedNetworkCore.directSession { throw URLError(.timedOut) }
+            XCTAssertTrue(session === proxy)
+            return "ok"
+        }
+        XCTAssertEqual(proxiedResult, "ok")
+
+        for cdn in ["https://kodikplayer.com/video/123", "https://solodcdn.com/hls/master.m3u8"] {
+            let url = try XCTUnwrap(URL(string: cdn))
+            XCTAssertEqual(RoutedNetworkCore.classifyRoute(for: url, sourceHint: "Kodik"), .alwaysDirect)
+            let plan = core.routePlan(for: url, sourceHint: "Kodik")
+            XCTAssertTrue(plan.primary === RoutedNetworkCore.directSession)
+            XCTAssertNil(plan.fallback)
+        }
+    }
 }
 
 private actor DoHProbeGate {

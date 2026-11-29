@@ -125,7 +125,8 @@ struct ManualServiceRoute: Identifiable, Hashable, Sendable {
         .init(id: "tmdb-api", title: "TMDB (Каталог и описания)", subtitle: "api.themoviedb.org", suffixes: ["api.themoviedb.org", "themoviedb.org", "tmdb.org"]),
         .init(id: "tmdb-images", title: "TMDB Постеры и фоны", subtitle: "image.tmdb.org", suffixes: ["image.tmdb.org"]),
         .init(id: "cinemeta", title: "Cinemeta и Metahub", subtitle: "v3-cinemeta.strem.io, images.metahub.space", suffixes: ["v3-cinemeta.strem.io", "images.metahub.space", "strem.io", "stremio.com"]),
-        .init(id: "kodik", title: "Kodik и видеопотоки", subtitle: "kodikplayer.com, solodcdn.com, aniqit.com", suffixes: ["kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc", "kodik.biz", "kodik.online", "solodcdn.com", "kodik-api.com"]),
+        .init(id: "kodik", title: "Kodik и видеопотоки", subtitle: "kodikplayer.com, solodcdn.com, aniqit.com", suffixes: ["kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc", "kodik.biz", "kodik.online", "solodcdn.com"]),
+        .init(id: "kodik-api", title: "Kodik API (поиск по токену)", subtitle: "kodik-api.com", suffixes: ["kodik-api.com"]),
         .init(id: "anixsekai", title: "Anixart (RU-зеркала Anixsekai)", subtitle: "api-s.anixsekai.com", suffixes: ["anixsekai.com"]),
         .init(id: "anixart", title: "Anixart (.tv)", subtitle: "api.anixart.tv", suffixes: ["api.anixart.tv"]),
         .init(id: "cdnvideohub", title: "CDN VideoHub", subtitle: "plapi.cdnvideohub.com", suffixes: ["cdnvideohub.com"]),
@@ -268,7 +269,7 @@ final class RoutedNetworkCore: @unchecked Sendable {
 
     static let alwaysDirectSuffixes = [
         "kodikplayer.com", "aniqit.com", "kodik.info", "kodik.cc", "kodik.biz", "kodik.online",
-        "solodcdn.com", "kodik-api.com", "anixsekai.com", "cdnvideohub.com"
+        "solodcdn.com", "anixsekai.com", "cdnvideohub.com"
     ]
 
     private static let proxyPreferredSuffixes = [
@@ -418,7 +419,8 @@ final class RoutedNetworkCore: @unchecked Sendable {
         if host.isEmpty || isLocalHost(host) {
             return .alwaysDirect
         }
-        if let hint = sourceHint?.lowercased(),
+        if host != "kodik-api.com",
+           let hint = sourceHint?.lowercased(),
            hint.contains("kodik") || hint.contains("cdn videohub") {
             return .alwaysDirect
         }

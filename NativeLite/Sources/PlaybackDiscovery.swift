@@ -100,18 +100,29 @@ struct PlaybackDiscoveryTarget: Sendable {
         if identified { return nil }
         let keys = Set(titles.map(CatalogTitleSearch.tokens))
         let exact = names.contains { keys.contains(CatalogTitleSearch.tokens($0)) }
-        let sameNumberedRelease = releaseScoped && item.year != nil && item.year == year &&
-            titles.contains { title in
-                guard let season = TitleMatching.extractedSeason(from: title) else { return false }
-                let base = CatalogTitleSearch.tokens(TitleMatching.withoutSeasonSuffix(title))
-                return !base.isEmpty && names.contains { name in
-                    TitleMatching.extractedSeason(from: name) == season &&
-                        CatalogTitleSearch.tokens(TitleMatching.withoutSeasonSuffix(name)) == base
-                }
-            }
-        guard exact || sameNumberedRelease else { return .title }
+        let allowedReleaseSeasons = Set([local?.season, global?.season].compactMap { $0 })
+        let explicitTitleSeasons = Set(titles.compactMap(TitleMatching.extractedSeason))
         let yearMatches = item.year != nil && item.year == year
         let countMatches = expectedEpisodeCount.map { $0 > 0 && $0 == candidateEpisodeCount } ?? false
+        let strippedReleaseMatch = !exact && (yearMatches || countMatches) && titles.contains { title in
+            let base = CatalogTitleSearch.tokens(TitleMatching.withoutSeasonSuffix(title))
+            guard !base.isEmpty else { return false }
+            let titleSeason = TitleMatching.extractedSeason(from: title)
+            return names.contains { name in
+                let nameBase = CatalogTitleSearch.tokens(TitleMatching.withoutSeasonSuffix(name))
+                guard nameBase == base else { return false }
+                let nameSeason = TitleMatching.extractedSeason(from: name)
+                if let titleSeason, let nameSeason {
+                    return titleSeason == nameSeason
+                }
+                guard titleSeason == nil, let nameSeason else { return false }
+                if !explicitTitleSeasons.isEmpty, !explicitTitleSeasons.contains(nameSeason) {
+                    return false
+                }
+                return allowedReleaseSeasons.contains(nameSeason)
+            }
+        }
+        guard exact || strippedReleaseMatch else { return .title }
         let durationMatches: Bool
         if let durationMinutes, let candidateDuration, (1...600).contains(durationMinutes), (1...600).contains(candidateDuration) {
             durationMatches = abs(durationMinutes - candidateDuration) <= max(5, durationMinutes / 5)
