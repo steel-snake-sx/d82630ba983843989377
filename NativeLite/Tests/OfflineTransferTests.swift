@@ -125,6 +125,64 @@ final class OfflineTransferTests: XCTestCase {
     }
 
     @MainActor
+    func testSeparateAudioHLSAndTextHTMLMasterAndNoValidatorMP4CompleteCleanly() async throws {
+        XCTAssertTrue(OfflineDownloadFailure.isBackgroundDaemonError(URLError(.unknown)))
+        XCTAssertTrue(OfflineDownloadFailure.isBackgroundDaemonError(URLError(.cannotCreateFile)))
+        XCTAssertFalse(OfflineDownloadFailure.isBackgroundDaemonError(URLError(.timedOut)))
+
+        let server = try OfflineFixtureServer()
+        let root = try await server.start()
+        server.restoreConnection()
+        let key = UUID().uuidString
+        let index = FileManager.default.temporaryDirectory.appendingPathComponent("offline-\(key).json")
+        let manager = DownloadManager(
+            indexFileURL: index,
+            permitLoopback: true,
+            verifyMedia: { url, expected in
+                if url.pathExtension.lowercased() == "m3u8" {
+                    return try OfflineMediaIntegrity.hlsDuration(String(contentsOf: url, encoding: .utf8), baseURL: url)
+                }
+                return try await OfflineMediaIntegrity.validate(url, expected: expected)
+            }
+        )
+        let mediaID = key
+        defer { cleanup(manager, index); server.stop() }
+
+        let hlsReq = DownloadRequest(
+            mediaID: mediaID, title: "Local test", originalTitle: nil, posterURL: nil, kind: .series,
+            season: 1, episode: 1, episodeTitle: nil, sourceName: "HDVB / VeoVeo", voice: "Дубляж",
+            quality: "32p", remoteURL: root.appendingPathComponent("sep-master.m3u8").absoluteString, subtitles: []
+        )
+        let mp4Req = DownloadRequest(
+            mediaID: mediaID, title: "Local test", originalTitle: nil, posterURL: nil, kind: .series,
+            season: 1, episode: 2, episodeTitle: nil, sourceName: "CDN VideoHub", voice: "Fixture voice",
+            quality: "32p", remoteURL: root.appendingPathComponent("novalidator.mp4").absoluteString, subtitles: []
+        )
+
+        manager.enqueue([hlsReq, mp4Req])
+        try await until { manager.activeCount == 0 }
+
+        let hlsItem = try XCTUnwrap(manager.items.first { $0.episode == 1 })
+        XCTAssertEqual(hlsItem.status, .completed, hlsItem.errorMessage ?? "")
+        let masterURL = try XCTUnwrap(hlsItem.localPlaybackURL)
+        let folder = masterURL.deletingLastPathComponent()
+        let masterText = try String(contentsOf: masterURL, encoding: .utf8)
+        XCTAssertTrue(masterText.contains("#EXT-X-MEDIA:TYPE=AUDIO"))
+        XCTAssertTrue(masterText.contains("video.m3u8"))
+        XCTAssertTrue(masterText.contains("audio.m3u8"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("video.m3u8").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("audio.m3u8").path))
+        let hlsDuration = try OfflineMediaIntegrity.hlsDuration(masterText, baseURL: masterURL)
+        XCTAssertEqual(hlsDuration, 2.0, accuracy: 0.01)
+
+        let mp4Item = try XCTUnwrap(manager.items.first { $0.episode == 2 })
+        XCTAssertEqual(mp4Item.status, .completed, mp4Item.errorMessage ?? "")
+        XCTAssertEqual(mp4Item.fullTransfer, true)
+        let mp4URL = try XCTUnwrap(mp4Item.localPlaybackURL)
+        XCTAssertEqual(try Data(contentsOf: mp4URL), OfflineFixtureServer.video)
+    }
+
+    @MainActor
     func testPartialMP4RestoresCommittedOffsetAfterRelaunch() async throws {
         let server = try OfflineFixtureServer()
         let root = try await server.start()
@@ -310,10 +368,35 @@ private final class OfflineFixtureServer: @unchecked Sendable {
         case "/index.m3u8":
             headers = "Content-Type: application/vnd.apple.mpegurl\r\n"
             data = Data("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nfirst.ts\n#EXTINF:1,\nsecond.ts\n#EXT-X-ENDLIST\n".utf8)
-        case "/first.ts", "/second.ts":
+        case "/first.ts", "/second.ts", "/vseg.ts", "/aseg.aac":
             headers = "Content-Type: video/mp2t\r\n"
             data = Data(repeating: 0x47, count: 188)
             if path == "/second.ts", connectionBroken { length = data.count; data = Data(data.prefix(6)) }
+        case "/sep-master.m3u8":
+            // HDVB returns #EXTM3U with text/html Content-Type; VeoVeo includes EXT-X-MEDIA TYPE=AUDIO.
+            headers = "Content-Type: text/html; charset=UTF-8\r\n"
+            data = Data("""
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Дубляж",LANGUAGE="ru",DEFAULT=YES,AUTOSELECT=YES,URI="sep-audio.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Оригинал",LANGUAGE="ja",URI="sep-audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="aud"
+            sep-video.m3u8
+            """.utf8)
+        case "/sep-video.m3u8":
+            headers = "Content-Type: text/html; charset=UTF-8\r\n"
+            data = Data("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nvseg.ts\n#EXTINF:1,\nvseg.ts\n#EXT-X-ENDLIST\n".utf8)
+        case "/sep-audio.m3u8":
+            headers = "Content-Type: application/vnd.apple.mpegurl\r\n"
+            data = Data("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\naseg.aac\n#EXTINF:1,\naseg.aac\n#EXT-X-ENDLIST\n".utf8)
+        case "/novalidator.mp4":
+            // CDN VideoHub (okcdn.ru) returns 206 without ETag or Last-Modified, falling back to fullTransfer.
+            let total = data.count
+            if range.hasPrefix("bytes=0-") {
+                let end = min(511, total - 1)
+                status = "206 Partial Content"
+                headers += "Content-Range: bytes 0-\(end)/\(total)\r\n"
+                data = data.subdata(in: 0..<(end + 1))
+            }
         default: break
         }
         let response = Data("HTTP/1.1 \(status)\r\n\(headers)Content-Length: \(length ?? data.count)\r\nConnection: close\r\n\r\n".utf8) + data

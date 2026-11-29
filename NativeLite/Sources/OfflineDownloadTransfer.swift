@@ -85,6 +85,12 @@ enum OfflineDownloadFailure: LocalizedError {
                 .cannotMoveFile, .noPermissionsToReadFile].contains(code)
     }
 
+    static func isBackgroundDaemonError(_ error: Error) -> Bool {
+        if isSystemFileError(error) { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorUnknown
+    }
+
     static func storageMessage(_ error: Error) -> String? {
         let ns = error as NSError
         if ns.domain == NSPOSIXErrorDomain, ns.code == Int(POSIXErrorCode.ENOSPC.rawValue) {
@@ -143,7 +149,9 @@ enum OfflineStagedTransfer {
                 try Task.checkCancellation()
                 try handle.write(contentsOf: buffer)
                 buffer.removeAll(keepingCapacity: true)
-                if received.isMultiple(of: 4 * Int64(bufferSize)) { await progress(offset + received, total) }
+                if received == Int64(bufferSize) || received.isMultiple(of: 4 * Int64(bufferSize)) {
+                    await progress(offset + received, total)
+                }
             }
         }
         try Task.checkCancellation()

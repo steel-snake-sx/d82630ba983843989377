@@ -376,6 +376,13 @@ final class RoutedNetworkCore: @unchecked Sendable {
         routingSnapshot().proxySession
     }
 
+    func stagingProxyPort(for url: URL, sourceHint: String? = nil) -> UInt16? {
+        let snap = routingSnapshot()
+        let plan = routePlan(for: url, sourceHint: sourceHint, snapshot: snap)
+        guard let httpPort = snap.httpPort, plan.primary === snap.proxySession else { return nil }
+        return httpPort
+    }
+
     static func routingHost(for url: URL) -> String {
         (url.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".[]"))
     }

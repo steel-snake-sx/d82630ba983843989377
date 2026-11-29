@@ -1097,25 +1097,39 @@ struct OnlineResolver {
             }
             return found
         }
+        var transportFailed = false
         func query(_ key: String, _ value: String, target: PlaybackDiscoveryTarget,
                    imdb: String? = nil, mal: Int? = nil, fetch: () async throws -> [LibraryItem]) async -> Bool {
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled, !transportFailed else { return false }
             trace?.attempt(key, value)
             do { return await check(try await fetch(), target: target, imdb: imdb, mal: mal) }
-            catch { trace?.failure(error); return false }
+            catch {
+                trace?.failure(error)
+                switch NetworkFailureKind.classify(error) {
+                case .timeout, .tlsTimeout, .dnsBlocked, .connectionReset:
+                    transportFailed = true
+                    await OnlineSessionCache.shared.recordFailure(host: "kodik-api.com", error: error)
+                default:
+                    break
+                }
+                return false
+            }
+        }
+        guard await !OnlineSessionCache.shared.shouldSkip(host: "kodik-api.com") else {
+            return ("Kodik", [], nil)
         }
         if let release = plan.release, let mal = release.shikimoriID,
            await query("shikimori", String(mal), target: release, mal: mal, fetch: { try await source.search(shikimoriID: mal) }) {
             return ("Kodik", [], nil)
         }
-        if let imdb = plan.imdbID,
+        if !transportFailed, let imdb = plan.imdbID,
            await query("imdb", imdb, target: plan.target, imdb: imdb, fetch: { try await source.search(imdbID: imdb) }) {
             return ("Kodik", [], nil)
         }
         for scope in Self.scopes(plan.target, plan.release) {
             for name in scope.queries(limit: 4) {
                 if await query("title", name, target: scope, fetch: { try await source.search(name) }) { return ("Kodik", [], nil) }
-                if Task.isCancelled { return ("Kodik", [], nil) }
+                if Task.isCancelled || transportFailed { return ("Kodik", [], nil) }
             }
         }
         return ("Kodik", [], nil)

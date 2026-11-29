@@ -693,4 +693,42 @@ final class LiveIntegrationTests: XCTestCase {
             throw XCTSkip("HDRezka unreachable from US CI runner: \(err.code)")
         }
     }
+
+    @MainActor
+    func testLiveOfflineStagedMP4AndHDVBTextHTMLPlaylist() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+
+        // 1. Live CDN VideoHub 1080p MP4 via OfflineStagedTransfer (okcdn.ru without ETag -> 206 -> full 200)
+        if let playlist = try? await CDNVideoHubPlayerSource(session: session).playlist(imdbID: "tt4508902"),
+           let voice = playlist.items.first {
+            let links = await CDNVideoHubPlayerSource(session: session).resolveStreams(for: [voice])
+            if let mp4 = links.first(where: { $0.playbackContainer == .mp4 }), let url = httpsURL(mp4.url) {
+                var req = NetworkManager.mediaRequest(for: url, sourceHint: "CDN VideoHub", timeout: 20)
+                req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                req.setValue("bytes=0-131071", forHTTPHeaderField: "Range")
+                let tempFile = FileManager.default.temporaryDirectory.appendingPathComponent("cvh-\(UUID().uuidString).mp4")
+                defer { try? FileManager.default.removeItem(at: tempFile) }
+                let http = try await OfflineStagedTransfer.write(req, session: session, to: tempFile) { _, _ in }
+                XCTAssertTrue([200, 206].contains(http.statusCode))
+                let head = try Data(contentsOf: tempFile).prefix(12)
+                try OfflineByteCheckpoint.validateMedia(head, mimeType: http.mimeType)
+                let box = String(decoding: head.dropFirst(4).prefix(4), as: UTF8.self)
+                XCTAssertTrue(["ftyp", "moov", "free", "mdat"].contains(box), "Expected valid MP4 box header, got \(box)")
+                print("LIVE-DOWNLOAD CDNVideoHub okcdn.ru OK: status=\(http.statusCode) bytes=\((try? Data(contentsOf: tempFile).count) ?? 0)")
+            }
+        }
+
+        // 2. Live HDVB master playlist returned as Content-Type: text/html must validate as #EXTM3U
+        let hdvbLinks = await HDVBSource(session: session).resolve(imdbID: "tt2085059", kinopoiskID: "655800", season: 1, episode: 1)
+        if let first = hdvbLinks.first, let masterURL = httpsURL(first.url) {
+            let req = NetworkManager.mediaRequest(for: masterURL, sourceHint: "HDVB", timeout: 20)
+            let (data, resp) = try await session.data(for: req)
+            let http = try XCTUnwrap(resp as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, 200)
+            let trimmed = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTAssertTrue(trimmed.hasPrefix("#EXTM3U"), "Expected HDVB master #EXTM3U even with text/html MIME")
+            print("LIVE-DOWNLOAD HDVB master OK: CT=\(http.value(forHTTPHeaderField: "Content-Type") ?? "-") len=\(trimmed.count)")
+        }
+    }
 }

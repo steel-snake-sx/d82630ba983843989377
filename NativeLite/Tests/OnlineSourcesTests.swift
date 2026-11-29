@@ -728,6 +728,63 @@ final class OnlineSourcesTests: XCTestCase {
         }
         XCTAssertEqual(ruRows.first?.id, "12113")
     }
+
+    func testKodikAPIStopsAfterTransportTimeoutWithoutLoopingRemainingTitles() async throws {
+        await OnlineSessionCache.shared.clearRouteFailures()
+        KodikTimeoutCountingProtocol.reset()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [KodikTimeoutCountingProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        var options = OnlineResolver.Configuration()
+        options.cdnVideoHubEnabled = false
+        options.collapsEnabled = false
+        options.veoVeoEnabled = false
+        options.hdvbEnabled = false
+        options.vibixEnabled = false
+        options.zetflixDBEnabled = false
+        options.hdRezkaEnabled = false
+        options.filmixEnabled = false
+        options.anixartKodikEnabled = false
+        options.aniLibriaEnabled = false
+        options.animeLibEnabled = false
+        options.vidSrcEnabled = false
+        options.vidLinkEnabled = false
+        options.videasyEnabled = false
+        options.jacRedEnabled = false
+        options.kodikToken = "test-token"
+        let item = LibraryItem(
+            id: "shiki:30276", title: "Ванпанчмен", kind: .series, anime: true, year: 2015,
+            originalTitle: "One Punch Man", alternateTitles: ["One-Punch Man", "Wanpanman"]
+        )
+        _ = await OnlineResolver(session: session, config: options).resolveStreams(for: item, imdbID: "tt4508902", season: 1, episode: 1)
+        XCTAssertEqual(KodikTimeoutCountingProtocol.kodikRequestCount(), 1, "Kodik / API must stop after first transport timeout instead of trying 10 aliases")
+        await OnlineSessionCache.shared.clearRouteFailures()
+    }
+}
+
+private final class KodikTimeoutCountingProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var count = 0
+    static func reset() { lock.withLock { count = 0 } }
+    static func kodikRequestCount() -> Int { lock.withLock { count } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        if url.host == "kodik-api.com" {
+            Self.lock.withLock { Self.count += 1 }
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        }
+        let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class RezkaAjaxOnlyMockProtocol: URLProtocol, @unchecked Sendable {

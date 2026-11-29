@@ -8,10 +8,43 @@ enum OfflineMediaIntegrity {
         return abs(actual - expected) <= max(2, expected * 0.08)
     }
 
-    static func hlsDuration(_ playlist: String, baseURL: URL) throws -> Double {
+    static func hlsDuration(_ playlist: String, baseURL: URL, allowMaster: Bool = true) throws -> Double {
+        let folder = baseURL.deletingLastPathComponent().standardizedFileURL
+        if allowMaster, playlist.contains("#EXT-X-STREAM-INF:") {
+            let variants = HLSOfflinePlaylist.parseMasterVariants(playlist, baseURL: baseURL)
+            let audioTracks = HLSOfflinePlaylist.parseMasterAudioTracks(playlist, baseURL: baseURL)
+            guard !variants.isEmpty else { throw OfflineDownloadFailure.invalidResponse("Локальный HLS") }
+            var videoDuration: Double?
+            for variant in variants {
+                let target = variant.url
+                guard target.isFileURL, target.deletingLastPathComponent().standardizedFileURL.path == folder.path,
+                      ((try? target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])).map {
+                          $0.isRegularFile == true && ($0.fileSize ?? 0) > 0
+                      } ?? false) else {
+                    throw OfflineDownloadFailure.invalidResponse("Локальный HLS")
+                }
+                let childText = try String(contentsOf: target, encoding: .utf8)
+                let dur = try hlsDuration(childText, baseURL: target, allowMaster: false)
+                if videoDuration == nil { videoDuration = dur }
+                if let audioGroup = variant.audioGroupID {
+                    for track in audioTracks where track.groupID == audioGroup {
+                        let audioURL = track.url
+                        guard audioURL.isFileURL, audioURL.deletingLastPathComponent().standardizedFileURL.path == folder.path,
+                              ((try? audioURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])).map {
+                                  $0.isRegularFile == true && ($0.fileSize ?? 0) > 0
+                              } ?? false) else {
+                            throw OfflineDownloadFailure.invalidResponse("Локальный HLS")
+                        }
+                        let audioText = try String(contentsOf: audioURL, encoding: .utf8)
+                        _ = try hlsDuration(audioText, baseURL: audioURL, allowMaster: false)
+                    }
+                }
+            }
+            guard let videoDuration else { throw OfflineDownloadFailure.invalidResponse("Локальный HLS") }
+            return videoDuration
+        }
         let parsed = HLSOfflinePlaylist.parseMediaPlaylist(playlist, baseURL: baseURL)
         let total = try advertisedHLSDuration(playlist, baseURL: baseURL)
-        let folder = baseURL.deletingLastPathComponent().standardizedFileURL
         guard (parsed.segmentURLs + parsed.keyURLs + parsed.mapURLs).allSatisfy({
             $0.isFileURL && $0.deletingLastPathComponent().standardizedFileURL.path == folder.path
                 && ((try? $0.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])).map {
@@ -52,10 +85,14 @@ enum OfflineMediaIntegrity {
             localExpected = expected
         }
 
+        struct DurationMismatchError: Error {}
         if ["mp4", "m4v", "mov"].contains(ext) {
             do {
                 let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
                 let duration = try await asset.load(.duration).seconds
+                if duration.isFinite, duration > 0, !durationMatches(duration, expected: expected) {
+                    throw DurationMismatchError()
+                }
                 guard durationMatches(duration, expected: expected) else { throw failure }
                 let generator = AVAssetImageGenerator(asset: asset)
                 generator.maximumSize = CGSize(width: 160, height: 160)
@@ -67,6 +104,8 @@ enum OfflineMediaIntegrity {
                     guard actual.seconds.isFinite, abs(actual.seconds - time) <= 0.6 else { throw failure }
                 }
                 return duration
+            } catch is DurationMismatchError {
+                throw failure
             } catch {
                 try Task.checkCancellation()
                 // These containers can also carry codecs only FFmpeg supports.

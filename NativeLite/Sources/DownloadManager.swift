@@ -178,6 +178,24 @@ enum HLSOfflinePlaylist {
         let url: URL
         let requiresSeparateAudio: Bool
         let name: String?
+        let audioGroupID: String?
+
+        init(bandwidth: Int, height: Int?, url: URL, requiresSeparateAudio: Bool, name: String?, audioGroupID: String? = nil) {
+            self.bandwidth = bandwidth
+            self.height = height
+            self.url = url
+            self.requiresSeparateAudio = requiresSeparateAudio
+            self.name = name
+            self.audioGroupID = audioGroupID
+        }
+    }
+
+    struct AudioTrack: Equatable, Sendable {
+        let groupID: String
+        let name: String?
+        let language: String?
+        let isDefault: Bool
+        let url: URL
     }
 
     struct MediaPlaylist: Sendable {
@@ -194,10 +212,7 @@ enum HLSOfflinePlaylist {
         var pendingHeight: Int?
         var pendingAudio: String?
         var pendingName: String?
-        let externalAudio = Set(lines.compactMap { line -> String? in
-            guard line.hasPrefix("#EXT-X-MEDIA:"), line.contains("TYPE=AUDIO"), line.contains("URI=") else { return nil }
-            return firstStringCapture(#"GROUP-ID="([^"]+)""#, in: line)
-        })
+        let externalAudio = Set(parseMasterAudioTracks(content, baseURL: baseURL).map(\.groupID))
 
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
@@ -209,13 +224,49 @@ enum HLSOfflinePlaylist {
                 if let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
                     variants.append(Variant(bandwidth: bw, height: pendingHeight, url: resolved,
                                             requiresSeparateAudio: pendingAudio.map(externalAudio.contains) ?? false,
-                                            name: pendingName))
+                                            name: pendingName, audioGroupID: pendingAudio))
                 }
                 pendingBandwidth = nil
                 pendingHeight = nil
+                pendingAudio = nil
+                pendingName = nil
             }
         }
         return variants
+    }
+
+    static func parseMasterAudioTracks(_ content: String, baseURL: URL) -> [AudioTrack] {
+        let lines = content.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return lines.compactMap { line -> AudioTrack? in
+            guard line.hasPrefix("#EXT-X-MEDIA:"), line.contains("TYPE=AUDIO"),
+                  let groupID = firstStringCapture(#"GROUP-ID="([^"]+)""#, in: line),
+                  let uri = firstStringCapture(#"URI="([^"]+)""#, in: line),
+                  let resolved = URL(string: uri, relativeTo: baseURL)?.absoluteURL else { return nil }
+            let name = firstStringCapture(#"NAME="([^"]+)""#, in: line)
+            let language = firstStringCapture(#"LANGUAGE="([^"]+)""#, in: line)
+            let isDefault = line.range(of: #"(?:[:,])DEFAULT=YES\b"#, options: .regularExpression) != nil
+            return AudioTrack(groupID: groupID, name: name, language: language, isDefault: isDefault, url: resolved)
+        }
+    }
+
+    static func pickAudioTrack(for variant: Variant, tracks: [AudioTrack], preferredVoice: String) -> AudioTrack? {
+        let matching = variant.audioGroupID.map { id in tracks.filter { $0.groupID == id } } ?? tracks
+        guard !matching.isEmpty else { return nil }
+        let generic = Set(["", "hls", "авто", "озвучка", "оригинал", "veoveo", "collaps"])
+        let cleanVoice = preferredVoice.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !generic.contains(cleanVoice),
+           let voiceMatch = matching.first(where: { ($0.name ?? "").localizedCaseInsensitiveContains(cleanVoice) }) {
+            return voiceMatch
+        }
+        if let def = matching.first(where: \.isDefault) { return def }
+        if let ru = matching.first(where: {
+            let lang = ($0.language ?? "").lowercased()
+            return lang == "ru" || lang == "rus" || lang.hasPrefix("ru-")
+                || ($0.name?.unicodeScalars.contains { (0x0400...0x052F).contains($0.value) } == true)
+        }) {
+            return ru
+        }
+        return matching.first
     }
 
     static func pickMasterVariant(_ variants: [Variant], preferredQuality: String) -> Variant? {
@@ -320,6 +371,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private var deliveredBackgroundEvents = false
     private var finishedDuringRecovery = Set<Int>()
     private var resumedTaskIDs = Set<Int>()
+    private var backgroundDaemonUnavailable = false
+    private var proxyStagingSessions: [UInt16: URLSession] = [:]
     static let backgroundIdentifier = "com.steelsnake.ilampa.lite.offline.downloads"
 
     private lazy var directSession: URLSession = {
@@ -342,6 +395,29 @@ final class DownloadManager: NSObject, ObservableObject {
         config.timeoutIntervalForResource = 6 * 60 * 60
         return URLSession(configuration: config)
     }()
+
+    private func stagingSession(for url: URL, sourceHint: String?) -> URLSession {
+        guard let httpPort = RoutedNetworkCore.shared.stagingProxyPort(for: url, sourceHint: sourceHint) else {
+            return stagingSession
+        }
+        if let existing = proxyStagingSessions[httpPort] { return existing }
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.allowsCellularAccess = true
+        config.timeoutIntervalForResource = 6 * 60 * 60
+        config.connectionProxyDictionary = [
+            "HTTPEnable": 1,
+            "HTTPProxy": "127.0.0.1",
+            "HTTPPort": Int(httpPort),
+            "HTTPSEnable": 1,
+            "HTTPSProxy": "127.0.0.1",
+            "HTTPSPort": Int(httpPort),
+            "ProxyAutoConfigEnable": 0
+        ]
+        let session = URLSession(configuration: config)
+        proxyStagingSessions[httpPort] = session
+        return session
+    }
 
     private let hlsSession: URLSession
 
@@ -680,11 +756,18 @@ final class DownloadManager: NSObject, ObservableObject {
                 try finalizeDirect(item, from: partialDirectURL(item), size: checkpoint.total)
                 return
             }
-            if item.usesLocalStaging == true {
-                let request = directRequest(url, item: item, checkpoint: checkpoint)
+            if item.usesLocalStaging == true || (useBackgroundSession && backgroundDaemonUnavailable) {
+                if item.usesLocalStaging != true,
+                   let idx = items.firstIndex(where: { $0.id == item.id }) {
+                    items[idx].usesLocalStaging = true
+                    persistIndex(force: true)
+                }
+                let updatedItem = items.first(where: { $0.id == item.id }) ?? item
+                let request = directRequest(url, item: updatedItem, checkpoint: checkpoint)
+                let session = stagingSession(for: url, sourceHint: updatedItem.sourceName)
                 activeTasks[item.id] = Task { [weak self] in
                     guard let self else { return }
-                    await self.runStagedDownload(item, request: request)
+                    await self.runStagedDownload(updatedItem, request: request, session: session)
                     self.activeTasks.removeValue(forKey: item.id)
                     self.scheduleNext()
                 }
@@ -719,11 +802,12 @@ final class DownloadManager: NSObject, ObservableObject {
         return request
     }
 
-    private func runStagedDownload(_ item: DownloadItem, request: URLRequest) async {
+    private func runStagedDownload(_ item: DownloadItem, request: URLRequest, session: URLSession? = nil) async {
         let id = item.id
         let background = beginLocalDownload(id: id)
         let directory = workDirectory(item)
         let incoming = directory.appendingPathComponent("direct-incoming.part")
+        let transferSession = session ?? stagingSession
         defer {
             try? FileManager.default.removeItem(at: incoming)
             if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
@@ -731,7 +815,7 @@ final class DownloadManager: NSObject, ObservableObject {
         do {
             try Task.checkCancellation()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let response = try await OfflineStagedTransfer.write(request, session: stagingSession, to: incoming) { [weak self] count, total in
+            let response = try await OfflineStagedTransfer.write(request, session: transferSession, to: incoming) { [weak self] count, total in
                 await self?.stagedProgress(id: id, count: count, total: total)
             }
             try Task.checkCancellation()
@@ -801,95 +885,157 @@ final class DownloadManager: NSObject, ObservableObject {
             let itemID = item.id
             let (masterText, resolvedMasterURL) = try await fetchTextWithFallback(url: masterURL, item: item, stage: "плейлист")
             let variants = HLSOfflinePlaylist.parseMasterVariants(masterText, baseURL: resolvedMasterURL)
-            let mediaURL: URL
-            let mediaText: String
+            let audioTracks = HLSOfflinePlaylist.parseMasterAudioTracks(masterText, baseURL: resolvedMasterURL)
+
+            let localPlaylistRel = "\(folderRel)/index.m3u8"
+            let localPlaylistURL = StoragePaths.downloadsDirectory.appendingPathComponent(localPlaylistRel)
+
             if masterText.contains("#EXT-X-STREAM-INF:") {
                 guard let chosen = HLSOfflinePlaylist.pickMasterVariant(variants, preferredQuality: item.quality) else {
                     throw OfflineDownloadFailure.qualityUnavailable(item.quality)
                 }
-                // This bundle stores standalone media playlists, not a multi-rendition master.
+                let videoFetched = try await fetchTextWithFallback(url: chosen.url, item: item, stage: "плейлист качества")
                 if chosen.requiresSeparateAudio {
-                    throw OfflineDownloadFailure.invalidResponse("HLS: отдельная аудиодорожка")
-                }
-                let fetched = try await fetchTextWithFallback(url: chosen.url, item: item, stage: "плейлист качества")
-                mediaText = fetched.0
-                mediaURL = fetched.1
-            } else {
-                mediaURL = resolvedMasterURL
-                mediaText = masterText
-            }
+                    guard let audioTrack = HLSOfflinePlaylist.pickAudioTrack(for: chosen, tracks: audioTracks, preferredVoice: item.voice) else {
+                        throw OfflineDownloadFailure.invalidResponse("HLS: отдельная аудиодорожка")
+                    }
+                    let audioFetched = try await fetchTextWithFallback(url: audioTrack.url, item: item, stage: "плейлист аудио")
+                    let videoResult = try await downloadMediaPlaylistAssets(
+                        mediaText: videoFetched.0, baseURL: videoFetched.1, filePrefix: "v_",
+                        folderURL: folderURL, item: item,
+                        progressOffset: 0, progressWeight: 0.85, baseBytes: 0
+                    )
+                    let audioResult = try await downloadMediaPlaylistAssets(
+                        mediaText: audioFetched.0, baseURL: audioFetched.1, filePrefix: "a_",
+                        folderURL: folderURL, item: item,
+                        progressOffset: 0.85, progressWeight: 0.15, baseBytes: videoResult.bytes
+                    )
+                    let totalDownloadedBytes = videoResult.bytes + audioResult.bytes
+                    guard totalDownloadedBytes > 0 else { throw URLError(.zeroByteResource) }
 
-            let parsed = HLSOfflinePlaylist.parseMediaPlaylist(mediaText, baseURL: mediaURL)
-            guard !parsed.segmentURLs.isEmpty, mediaText.contains("#EXT-X-ENDLIST") else {
-                throw URLError(.cannotParseResponse)
-            }
-            guard !mediaText.contains("#EXT-X-GAP"), !mediaText.contains("#EXT-X-DEFINE:"),
-                  !mediaText.contains("#EXT-X-PART:"),
-                  !mediaText.components(separatedBy: .newlines).contains(where: {
-                      $0.hasPrefix("#EXT-X-KEY:") && !$0.contains("METHOD=NONE") &&
-                          (!$0.contains("METHOD=AES-128,") || $0.contains("KEYFORMAT=") && !$0.contains(#"KEYFORMAT="identity""#))
-                  }) else { throw OfflineDownloadFailure.invalidResponse("Формат HLS для офлайн-загрузки") }
+                    let videoLocalURL = folderURL.appendingPathComponent("video.m3u8")
+                    let audioLocalURL = folderURL.appendingPathComponent("audio.m3u8")
+                    try Task.checkCancellation()
+                    try Data(videoResult.localPlaylist.utf8).write(to: videoLocalURL, options: .atomic)
+                    try Data(audioResult.localPlaylist.utf8).write(to: audioLocalURL, options: .atomic)
 
-            var replacements: [URL: String] = [:]
-            var totalDownloadedBytes: Int64 = 0
-
-            for (i, keyURL) in parsed.keyURLs.enumerated() {
-                try Task.checkCancellation()
-                let name = "key_\(i).bin"
-                let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, item: item, stage: "ключ")
-                replacements[keyURL] = name
-            }
-
-            for (i, mapURL) in parsed.mapURLs.enumerated() {
-                try Task.checkCancellation()
-                let name = "init_\(i).mp4"
-                let dest = folderURL.appendingPathComponent(name)
-                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, item: item, stage: "инициализация")
-                replacements[mapURL] = name
-            }
-
-            let totalCount = parsed.segmentURLs.count
-            for (index, segURL) in parsed.segmentURLs.enumerated() {
-                try Task.checkCancellation()
-                guard let current = items.first(where: { $0.id == itemID }), current.status == .downloading else {
+                    let rawAudioName = (audioTrack.name ?? "Audio")
+                        .replacingOccurrences(of: "\"", with: "")
+                        .replacingOccurrences(of: "\n", with: " ")
+                        .replacingOccurrences(of: "\r", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let audioName = rawAudioName.isEmpty ? "Audio" : rawAudioName
+                    let resolutionAttr = chosen.height.map { ",RESOLUTION=\(max(1, Int($0 * 16 / 9)))x\($0)" } ?? ""
+                    let masterLocal = """
+                    #EXTM3U
+                    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="\(audioName)",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"
+                    #EXT-X-STREAM-INF:BANDWIDTH=\(max(chosen.bandwidth, 128_000))\(resolutionAttr),AUDIO="audio"
+                    video.m3u8
+                    """
+                    try Data(masterLocal.utf8).write(to: localPlaylistURL, options: .atomic)
+                    _ = try OfflineMediaIntegrity.hlsDuration(masterLocal, baseURL: localPlaylistURL)
+                    let duration = try await verifyMedia(localPlaylistURL, item.expectedDuration)
+                    try Task.checkCancellation()
+                    await markCompleted(id: itemID, relativePath: localPlaylistRel,
+                                        finalBytes: StorageManager.directorySize(at: folderURL), verifiedDuration: duration)
                     return
                 }
-                if replacements[segURL] == nil {
-                    let ext = segURL.pathExtension.range(of: #"^[A-Za-z0-9]{1,8}$"#, options: .regularExpression) == nil ? "ts" : segURL.pathExtension
-                    let segName = String(format: "seg_%05d.%@", index, ext)
-                    let segDest = folderURL.appendingPathComponent(segName)
-                    totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, item: item, stage: "сегмент \(index + 1)")
-                    replacements[segURL] = segName
-                }
-
-                let progress = Double(index + 1) / Double(totalCount)
-                updateProgress(id: itemID, progress: progress, bytesDownloaded: totalDownloadedBytes, totalBytes: nil)
+                let result = try await downloadMediaPlaylistAssets(
+                    mediaText: videoFetched.0, baseURL: videoFetched.1, filePrefix: "",
+                    folderURL: folderURL, item: item,
+                    progressOffset: 0, progressWeight: 1.0, baseBytes: 0
+                )
+                guard result.bytes > 0 else { throw URLError(.zeroByteResource) }
+                try Task.checkCancellation()
+                try Data(result.localPlaylist.utf8).write(to: localPlaylistURL, options: .atomic)
+            } else {
+                let result = try await downloadMediaPlaylistAssets(
+                    mediaText: masterText, baseURL: resolvedMasterURL, filePrefix: "",
+                    folderURL: folderURL, item: item,
+                    progressOffset: 0, progressWeight: 1.0, baseBytes: 0
+                )
+                guard result.bytes > 0 else { throw URLError(.zeroByteResource) }
+                try Task.checkCancellation()
+                try Data(result.localPlaylist.utf8).write(to: localPlaylistURL, options: .atomic)
             }
-
-            guard totalDownloadedBytes > 0 else {
-                throw URLError(.zeroByteResource)
-            }
-
-            let localPlaylist = HLSOfflinePlaylist.rewriteLocalPlaylist(
-                parsed.rawContent,
-                baseURL: mediaURL,
-                replacements: replacements
-            )
-            let localPlaylistRel = "\(folderRel)/index.m3u8"
-            let localPlaylistURL = StoragePaths.downloadsDirectory.appendingPathComponent(localPlaylistRel)
-            let rewritten = HLSOfflinePlaylist.parseMediaPlaylist(localPlaylist, baseURL: localPlaylistURL)
-            guard (rewritten.segmentURLs + rewritten.keyURLs + rewritten.mapURLs).allSatisfy({
-                $0.isFileURL && $0.deletingLastPathComponent().standardizedFileURL.path == localPlaylistURL.deletingLastPathComponent().standardizedFileURL.path
-            }) else { throw OfflineDownloadFailure.invalidResponse("Локальный HLS") }
-            try Task.checkCancellation()
-            try Data(localPlaylist.utf8).write(to: localPlaylistURL, options: .atomic)
 
             try Task.checkCancellation()
             let duration = try await verifyMedia(localPlaylistURL, item.expectedDuration)
             try Task.checkCancellation()
             await markCompleted(id: itemID, relativePath: localPlaylistRel,
                                 finalBytes: StorageManager.directorySize(at: folderURL), verifiedDuration: duration)
+    }
+
+    private func downloadMediaPlaylistAssets(
+        mediaText: String,
+        baseURL: URL,
+        filePrefix: String,
+        folderURL: URL,
+        item: DownloadItem,
+        progressOffset: Double,
+        progressWeight: Double,
+        baseBytes: Int64
+    ) async throws -> (localPlaylist: String, bytes: Int64) {
+        let itemID = item.id
+        let parsed = HLSOfflinePlaylist.parseMediaPlaylist(mediaText, baseURL: baseURL)
+        guard !parsed.segmentURLs.isEmpty, mediaText.contains("#EXT-X-ENDLIST") else {
+            throw URLError(.cannotParseResponse)
+        }
+        guard !mediaText.contains("#EXT-X-GAP"), !mediaText.contains("#EXT-X-DEFINE:"),
+              !mediaText.contains("#EXT-X-PART:"),
+              !mediaText.components(separatedBy: .newlines).contains(where: {
+                  $0.hasPrefix("#EXT-X-KEY:") && !$0.contains("METHOD=NONE") &&
+                      (!$0.contains("METHOD=AES-128,") || $0.contains("KEYFORMAT=") && !$0.contains(#"KEYFORMAT="identity""#))
+              }) else { throw OfflineDownloadFailure.invalidResponse("Формат HLS для офлайн-загрузки") }
+
+        var replacements: [URL: String] = [:]
+        var totalDownloadedBytes: Int64 = 0
+
+        for (i, keyURL) in parsed.keyURLs.enumerated() {
+            try Task.checkCancellation()
+            let name = "\(filePrefix)key_\(i).bin"
+            let dest = folderURL.appendingPathComponent(name)
+            totalDownloadedBytes += try await downloadSegmentIfNeeded(from: keyURL, to: dest, item: item, stage: "ключ")
+            replacements[keyURL] = name
+        }
+
+        for (i, mapURL) in parsed.mapURLs.enumerated() {
+            try Task.checkCancellation()
+            let name = "\(filePrefix)init_\(i).mp4"
+            let dest = folderURL.appendingPathComponent(name)
+            totalDownloadedBytes += try await downloadSegmentIfNeeded(from: mapURL, to: dest, item: item, stage: "инициализация")
+            replacements[mapURL] = name
+        }
+
+        let totalCount = parsed.segmentURLs.count
+        for (index, segURL) in parsed.segmentURLs.enumerated() {
+            try Task.checkCancellation()
+            guard let current = items.first(where: { $0.id == itemID }), current.status == .downloading else {
+                throw CancellationError()
+            }
+            if replacements[segURL] == nil {
+                let ext = segURL.pathExtension.range(of: #"^[A-Za-z0-9]{1,8}$"#, options: .regularExpression) == nil ? "ts" : segURL.pathExtension
+                let segName = String(format: "%@seg_%05d.%@", filePrefix, index, ext)
+                let segDest = folderURL.appendingPathComponent(segName)
+                totalDownloadedBytes += try await downloadSegmentIfNeeded(from: segURL, to: segDest, item: item, stage: "сегмент \(index + 1)")
+                replacements[segURL] = segName
+            }
+
+            let progress = progressOffset + progressWeight * (Double(index + 1) / Double(totalCount))
+            updateProgress(id: itemID, progress: progress, bytesDownloaded: baseBytes + totalDownloadedBytes, totalBytes: nil)
+        }
+
+        let localPlaylist = HLSOfflinePlaylist.rewriteLocalPlaylist(
+            parsed.rawContent,
+            baseURL: baseURL,
+            replacements: replacements
+        )
+        let localCheckURL = folderURL.appendingPathComponent("\(filePrefix)index.m3u8")
+        let rewritten = HLSOfflinePlaylist.parseMediaPlaylist(localPlaylist, baseURL: localCheckURL)
+        guard (rewritten.segmentURLs + rewritten.keyURLs + rewritten.mapURLs).allSatisfy({
+            $0.isFileURL && $0.deletingLastPathComponent().standardizedFileURL.path == folderURL.standardizedFileURL.path
+        }) else { throw OfflineDownloadFailure.invalidResponse("Локальный HLS") }
+        return (localPlaylist, totalDownloadedBytes)
     }
 
     private func fetchTextWithFallback(url: URL, item: DownloadItem, stage: String) async throws -> (String, URL) {
@@ -945,9 +1091,14 @@ final class DownloadManager: NSObject, ObservableObject {
                 guard http.statusCode == 200, !data.isEmpty else { throw OfflineDownloadFailure.invalidResponse(stage) }
                 if http.expectedContentLength > 0, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
                    http.expectedContentLength != Int64(data.count) { throw URLError(.networkConnectionLost) }
+                let bodyPrefix = String(decoding: data.prefix(64), as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+                let isPlaylistBody = bodyPrefix.hasPrefix("#EXTM3U")
                 let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-                guard !contentType.contains("text/html"), !contentType.contains("application/json") else {
-                    throw URLError(.cannotParseResponse)
+                if !isPlaylistBody {
+                    guard !contentType.contains("text/html"), !contentType.contains("application/json") else {
+                        throw URLError(.cannotParseResponse)
+                    }
                 }
                 return (data, final)
             } catch where NetworkManager.canRetryMediaTransport(error) {
@@ -1491,7 +1642,12 @@ extension DownloadManager: URLSessionDownloadDelegate {
         MainActor.assumeIsolated {
             guard let item = detach(task), let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
             let usedResumeData = resumedTaskIDs.remove(task.taskIdentifier) != nil
-            if OfflineDownloadFailure.isSystemFileError(error), item.usesLocalStaging != true {
+            let shouldFallbackToStaging = OfflineDownloadFailure.isSystemFileError(error)
+                || (useBackgroundSession && OfflineDownloadFailure.isBackgroundDaemonError(error))
+            if shouldFallbackToStaging, item.usesLocalStaging != true {
+                if useBackgroundSession && OfflineDownloadFailure.isBackgroundDaemonError(error) {
+                    backgroundDaemonUnavailable = true
+                }
                 let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError
                 DebugDiagnosticsStore.log("Загрузки", "id=\(item.id.uuidString.prefix(8)) stage=system download-file \(nsErr.domain):\(nsErr.code) underlying=\(underlying?.domain ?? "-"):\(underlying?.code ?? 0); app staging")
                 items[idx].usesLocalStaging = true
