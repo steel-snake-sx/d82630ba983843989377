@@ -246,6 +246,7 @@ final class RoutedNetworkCore: @unchecked Sendable {
     static let shared = RoutedNetworkCore()
 
     static let directSession: URLSession = {
+        NetworkManager.bootstrapSystemPrivacyContext()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 12
         configuration.timeoutIntervalForResource = 25
@@ -276,7 +277,8 @@ final class RoutedNetworkCore: @unchecked Sendable {
         "torrentio.strem.fun", "comet.feels.legal", "opensubtitles.strem.homes", "anilibria-stremio.online",
         "anilibria.top", "aniliberty.top", "api.anixart.tv",
         "rezka.ag", "hdrezka.ag", "hdrezka.me", "hdrezka.co", "hdrezka.cm", "rezka.fi", "hdrezka-home.tv",
-        "filmixapp.cyou", "jac.red"
+        "filmixapp.cyou", "jac.red",
+        "rstprgapipt.com", "obrut.show", "vidsrc.pm", "vidsrc.xyz", "vidsrc.in", "vidlink.pro", "videasy.to"
     ]
 
     init() {}
@@ -503,39 +505,106 @@ final class RoutedNetworkCore: @unchecked Sendable {
             throw MediaLocationError.invalidURL
         }
         return try await fetchRouted(for: url, sourceHint: sourceHint) { session in
-            try await Self.httpsData(
-                session: session,
-                request: request,
-                limit: limit,
-                delegate: delegate,
-                mapHTTPError: mapHTTPError
-            )
+            if session === Self.directSession, let host = url.host,
+               DoHDirectTransport.shared.isKnownPoisoned(host: host) {
+                return try await Self.dohHTTPSData(
+                    request: request,
+                    limit: limit,
+                    allowsRedirects: delegate == nil,
+                    mapHTTPError: mapHTTPError
+                )
+            }
+            do {
+                return try await Self.httpsData(
+                    session: session,
+                    request: request,
+                    limit: limit,
+                    delegate: delegate,
+                    mapHTTPError: mapHTTPError
+                )
+            } catch {
+                guard session === Self.directSession,
+                      DoHDirectTransport.canFallback(for: error, url: url) else {
+                    throw error
+                }
+                return try await Self.dohHTTPSData(
+                    request: request,
+                    limit: limit,
+                    allowsRedirects: delegate == nil,
+                    mapHTTPError: mapHTTPError
+                )
+            }
         }
+    }
+
+    static func dohHTTPSData(
+        request: URLRequest,
+        limit: Int,
+        allowsRedirects: Bool,
+        mapHTTPError: ((Int, Data) -> Error)? = nil
+    ) async throws -> Data {
+        let (data, http) = try await DoHDirectTransport.shared.fetch(
+            request: request, maximumBytes: limit, allowsRedirects: allowsRedirects
+        )
+        guard let final = http.url, httpsURL(final.absoluteString) != nil else {
+            throw MediaLocationError.invalidURL
+        }
+        guard (200...299).contains(http.statusCode) else {
+            if let mapHTTPError {
+                throw mapHTTPError(http.statusCode, Data(data.prefix(4096)))
+            }
+            throw MediaLocationError.http(http.statusCode)
+        }
+        return data
     }
 
     func routedResponse(for request: URLRequest, sourceHint: String? = nil,
                         requireHTTPSuccess: Bool = false, maximumBytes: Int? = nil) async throws -> (Data, URLResponse) {
         guard let url = request.url else { throw MediaLocationError.invalidURL }
         return try await fetchRouted(for: url, sourceHint: sourceHint) { session in
-            if let maximumBytes {
-                let (bytes, response) = try await session.bytes(for: request)
-                defer { bytes.task.cancel() }
-                guard let http = response as? HTTPURLResponse else { throw MediaLocationError.invalidURL }
-                if requireHTTPSuccess && !(200...299).contains(http.statusCode) { throw MediaLocationError.http(http.statusCode) }
-                guard http.expectedContentLength <= Int64(maximumBytes) else { throw MediaLocationError.invalidCatalog }
-                var data = Data()
-                if http.expectedContentLength > 0 { data.reserveCapacity(Int(http.expectedContentLength)) }
-                for try await byte in bytes {
-                    guard data.count < maximumBytes else { throw MediaLocationError.invalidCatalog }
-                    data.append(byte)
+            if session === Self.directSession, let host = url.host,
+               DoHDirectTransport.shared.isKnownPoisoned(host: host) {
+                let (data, http) = try await DoHDirectTransport.shared.fetch(
+                    request: request, maximumBytes: maximumBytes ?? 8 * 1024 * 1024
+                )
+                if requireHTTPSuccess, !(200...299).contains(http.statusCode) {
+                    throw MediaLocationError.http(http.statusCode)
                 }
-                return (data, response)
+                return (data, http)
             }
-            let result = try await session.data(for: request)
-            if requireHTTPSuccess, let http = result.1 as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw MediaLocationError.http(http.statusCode)
+            do {
+                if let maximumBytes {
+                    let (bytes, response) = try await session.bytes(for: request)
+                    defer { bytes.task.cancel() }
+                    guard let http = response as? HTTPURLResponse else { throw MediaLocationError.invalidURL }
+                    if requireHTTPSuccess && !(200...299).contains(http.statusCode) { throw MediaLocationError.http(http.statusCode) }
+                    guard http.expectedContentLength <= Int64(maximumBytes) else { throw MediaLocationError.invalidCatalog }
+                    var data = Data()
+                    if http.expectedContentLength > 0 { data.reserveCapacity(Int(http.expectedContentLength)) }
+                    for try await byte in bytes {
+                        guard data.count < maximumBytes else { throw MediaLocationError.invalidCatalog }
+                        data.append(byte)
+                    }
+                    return (data, response)
+                }
+                let result = try await session.data(for: request)
+                if requireHTTPSuccess, let http = result.1 as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw MediaLocationError.http(http.statusCode)
+                }
+                return result
+            } catch {
+                guard session === Self.directSession,
+                      DoHDirectTransport.canFallback(for: error, url: url) else {
+                    throw error
+                }
+                let (data, http) = try await DoHDirectTransport.shared.fetch(
+                    request: request, maximumBytes: maximumBytes ?? 8 * 1024 * 1024
+                )
+                if requireHTTPSuccess, !(200...299).contains(http.statusCode) {
+                    throw MediaLocationError.http(http.statusCode)
+                }
+                return (data, http)
             }
-            return result
         }
     }
 
@@ -622,6 +691,7 @@ final class NetworkManager: ObservableObject {
             let modeChanged = oldValue.dnsMode != settings.dnsMode
             if modeChanged { cancelAutoDoH() }
             if modeChanged || oldValue.activeDoHProvider != settings.activeDoHProvider {
+                dohReachable = true
                 routingCore.resetLearnedProxyHosts()
                 Task { await OnlineSessionCache.shared.clearRouteFailures() }
                 applyPrivacyContext()
@@ -660,12 +730,26 @@ final class NetworkManager: ObservableObject {
     private var lastDNSFailoverDate: Date?
     private var autoProbe: (id: UUID, failingHost: String?, task: Task<NetworkDNSMode?, Never>)?
     private var autoLifecycleStarted = false
+    private var dohReachable = true
+
+    nonisolated static func applySystemPrivacyContext(url: URL?) {
+        // Keep OS resolver non-strict so DoH JSON probes (cloudflare-dns.com / dns.google)
+        // never deadlock on encrypted DNS lookups; poisoned 127.0.0.1 responses are handled
+        // deterministically via DoHDirectTransport in RoutedNetworkCore.
+        NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
+            false, fallbackResolver: url.map { .https($0, serverAddresses: []) }
+        )
+    }
+
+    nonisolated static func bootstrapSystemPrivacyContext(defaults: UserDefaults = .standard) {
+        let settings = NetworkSettings.load(from: defaults)
+        let endpoint = settings.activeDoHProvider?.dohEndpoint.flatMap(URL.init(string:))
+        applySystemPrivacyContext(url: endpoint)
+    }
 
     private convenience init() {
         self.init(defaults: .standard, routingCore: .shared, configureResolver: { url in
-            NWParameters.PrivacyContext.default.requireEncryptedNameResolution(
-                false, fallbackResolver: url.map { .https($0, serverAddresses: []) }
-            )
+            Self.applySystemPrivacyContext(url: url)
         }, selectDoHProvider: { hosts, excluded in
             let best = await Self.selectHealthyDoHProvider(probeHosts: hosts, excluding: excluded) { request in
                 try await Self.dohSession.data(for: request)
@@ -710,14 +794,15 @@ final class NetworkManager: ObservableObject {
         monitor.start(queue: DispatchQueue(label: "ilampa.network.pathmonitor", qos: .utility))
         pathMonitor = monitor
 
-        if settings.dnsMode == .automatic, settings.cachedDoHProvider?.dohEndpoint == nil {
-            beginAutoDoH(reason: "first-launch")
+        if settings.dnsMode == .automatic {
+            beginAutoDoH(reason: settings.cachedDoHProvider?.dohEndpoint == nil ? "first-launch" : "startup-verify")
         }
     }
 
     func applyPrivacyContext() {
         let mode = settings.dnsMode
-        if let endpoint = settings.activeDoHProvider?.dohEndpoint, let url = URL(string: endpoint) {
+        let provider = (mode == .automatic && !dohReachable) ? nil : settings.activeDoHProvider
+        if let endpoint = provider?.dohEndpoint, let url = URL(string: endpoint) {
             configureResolver(url)
             if mode == .automatic && autoProbe != nil {
                 activeDoHStatus = "Авто (проверка…)"
@@ -743,6 +828,7 @@ final class NetworkManager: ObservableObject {
 
     func resetRouteMemory() {
         cancelAutoDoH()
+        DoHDirectTransport.shared.resetCache()
         var reset = settings
         reset.sourcePreferredHosts.removeAll()
         reset.cachedDoHProvider = nil
@@ -881,9 +967,15 @@ final class NetworkManager: ObservableObject {
             guard !Task.isCancelled, let self, self.autoProbe?.id == id else { return nil }
             self.autoProbe = nil
             if failingHost != nil { self.lastDNSFailoverDate = Date() }
-            if let picked, self.settings.cachedDoHProvider != picked {
-                self.settings.cachedDoHProvider = picked
-                DebugDiagnosticsStore.log("Сеть", "DoH автовыбор (\(reason)): \(picked.title)")
+            if let picked {
+                self.dohReachable = true
+                if self.settings.cachedDoHProvider != picked {
+                    self.settings.cachedDoHProvider = picked
+                    DebugDiagnosticsStore.log("Сеть", "DoH автовыбор (\(reason)): \(picked.title)")
+                }
+            } else if self.settings.dnsMode == .automatic {
+                self.dohReachable = false
+                DebugDiagnosticsStore.log("Сеть", "DoH недоступен (\(reason)), откат на системный DNS.")
             }
             self.applyPrivacyContext()
             return picked

@@ -317,6 +317,7 @@ struct PlaybackDiscoveryPlan: Sendable {
         let anime = catalog.map(\.isJapaneseAnimation) ?? (item.anime == true)
         let requiresMapping = tmdbOrder && anime && item.kind == .series
         if !raw.releaseScoped {
+            updated.catalogTMDBID = updated.catalogTMDBID ?? cardTMDB
             updated.year = (catalog?.first_air_date ?? catalog?.release_date).flatMap { Int($0.prefix(4)) } ?? item.year
             updated.anime = anime
             var target = PlaybackDiscoveryTarget(item: updated, titles: names, local: local,

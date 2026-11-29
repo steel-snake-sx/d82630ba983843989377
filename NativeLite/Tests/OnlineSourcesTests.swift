@@ -574,4 +574,203 @@ final class OnlineSourcesTests: XCTestCase {
         XCTAssertEqual(ZetflixDBSource.encodeKinopoiskID("301"), "xAzM")
         XCTAssertNil(ZetflixDBSource.encodeKinopoiskID("abc"))
     }
+
+    func testRussianTitleAndSummaryAreNeverOverwrittenByEnglishMetadata() throws {
+        // 1. CatalogCredits.decodeTMDB extracts Russian title & overview alongside cast.
+        let tmdbJSON = Data("""
+        {
+          "id": 1726,
+          "title": "Железный человек",
+          "overview": "Миллиардер-изобретатель Тони Старк попадает в плен.",
+          "backdrop_path": "/bg.jpg",
+          "credits": { "cast": [{ "id": 3223, "name": "Роберт Дауни мл.", "character": "Tony Stark" }] }
+        }
+        """.utf8)
+        let title = try XCTUnwrap(CatalogCredits.TMDBTitle(item: LibraryItem(id: "tmdb:movie:1726", title: "Iron Man", kind: .movie)))
+        let details = try CatalogCredits.decodeTMDB(tmdbJSON, for: title)
+        XCTAssertEqual(details.title, "Железный человек")
+        XCTAssertEqual(details.overview, "Миллиардер-изобретатель Тони Старк попадает в плен.")
+
+        // 2. MediaDetailScreen helpers preserve Cyrillic synopsis & upgrade English WatchHistory/Cinemeta cards.
+        XCTAssertEqual(
+            MediaDetailScreen.preferredRussianTitle(itemTitle: "Iron Man", tmdbTitle: details.title),
+            "Железный человек"
+        )
+        XCTAssertEqual(
+            MediaDetailScreen.preferredRussianTitle(itemTitle: "Железный человек", tmdbTitle: "Iron Man"),
+            "Железный человек"
+        )
+        XCTAssertEqual(
+            MediaDetailScreen.preferredRussianText([nil, "Русское описание из карточки.", nil, "After being held captive in an Afghan cave..."]),
+            "Русское описание из карточки."
+        )
+        XCTAssertEqual(
+            MediaDetailScreen.preferredRussianText([details.overview, "After being held captive in an Afghan cave..."]),
+            "Миллиардер-изобретатель Тони Старк попадает в плен."
+        )
+
+        // 3. CatalogIdentity.enriched upgrades an English WatchHistory card when Russian TMDB card exists in pool.
+        let englishHistory = LibraryItem(
+            id: "stremio:movie:tt0371746",
+            title: "Iron Man",
+            overview: "After being held captive in an Afghan cave...",
+            stremio: .init(type: "movie", itemID: "tt0371746"),
+            kind: .movie,
+            year: 2008,
+            catalogTMDBID: 1726
+        )
+        let russianCatalog = LibraryItem(
+            id: "stremio:movie:tt0371746",
+            title: "Железный человек",
+            overview: "Миллиардер-изобретатель Тони Старк попадает в плен.",
+            stremio: .init(type: "movie", itemID: "tt0371746"),
+            kind: .movie,
+            year: 2008,
+            genres: ["боевик", "фантастика", "приключения"],
+            catalogTMDBID: 1726
+        )
+        let enriched = CatalogIdentity.enriched(englishHistory, from: [russianCatalog])
+        XCTAssertEqual(enriched.title, "Железный человек")
+        XCTAssertEqual(enriched.overview, "Миллиардер-изобретатель Тони Старк попадает в плен.")
+        XCTAssertEqual(enriched.genres, ["боевик", "фантастика", "приключения"])
+    }
+
+    @MainActor
+    func testAutoDoHFallsBackToSystemDNSWhenAllDoHProbesFail() async throws {
+        let suite = "NetworkDoHFallback.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var appliedURLs: [URL?] = []
+        let manager = NetworkManager(
+            defaults: defaults,
+            routingCore: RoutedNetworkCore(),
+            configureResolver: { appliedURLs.append($0) },
+            selectDoHProvider: { _, _ in nil }
+        )
+        XCTAssertNotNil(appliedURLs.last ?? nil)
+        let picked = await manager.beginAutoDoH(reason: "all-blocked")?.value
+        XCTAssertNil(picked)
+        XCTAssertEqual(manager.activeDoHStatus, "Системный DNS")
+        XCTAssertNil(appliedURLs.last ?? URL(string: "https://unexpected.invalid"))
+    }
+
+    func testDoHDirectTransportHTTPParsingAndEligibilityChecks() throws {
+        let url = URL(string: "https://api.themoviedb.org/3/configuration")!
+        XCTAssertTrue(DoHDirectTransport.canFallback(for: URLError(.cannotConnectToHost), url: url))
+        XCTAssertTrue(DoHDirectTransport.canFallback(for: URLError(.cannotFindHost), url: url))
+        XCTAssertFalse(DoHDirectTransport.canFallback(for: URLError(.timedOut), url: url))
+        XCTAssertFalse(DoHDirectTransport.canFallback(for: URLError(.cannotConnectToHost), url: URL(string: "http://127.0.0.1:8080/a")!))
+        XCTAssertFalse(DoHDirectTransport.canFallback(for: URLError(.cannotConnectToHost), url: URL(string: "https://localhost/a")!))
+
+        let chunkedPayload = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n".utf8)
+        let parsedChunked = try XCTUnwrap(DoHDirectTransport.tryParseHTTPResponse(chunkedPayload, url: url, eof: false, maximumBytes: 1024))
+        let (chunkData, chunkHTTP) = try parsedChunked.get()
+        XCTAssertEqual(chunkHTTP.statusCode, 200)
+        XCTAssertEqual(String(data: chunkData, encoding: .utf8), "{\"a\":1}")
+
+        let fixedPayload = Data("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest".utf8)
+        let parsedFixed = try XCTUnwrap(DoHDirectTransport.tryParseHTTPResponse(fixedPayload, url: url, eof: false, maximumBytes: 1024))
+        let (fixedData, _) = try parsedFixed.get()
+        XCTAssertEqual(String(data: fixedData, encoding: .utf8), "test")
+    }
+
+    func testHDRezkaOnePieceSlashAliasesAndHtmlSearch403Fallback() async throws {
+        let mirror = URL(string: "https://hdrzk.org")!
+        let ajaxHTML = """
+        <div class="b-search__live_section">
+        <ul class="b-search__section_list">
+          <li><a href="https://hdrzk.org/animation/adventures/12113-van-pis-1999.html"><span class="enty">Ван-Пис / Большой куш</span> (One Piece: Wan pîsu / One Piece, аниме, 1999 - ...)</a></li>
+          <li><a href="https://hdrzk.org/series/fantasy/59895-one-piece-bolshoy-kush-2023-latest.html"><span class="enty">One Piece. Большой куш</span> (One Piece, сериал, 2023 - ...)</a></li>
+          <li><a href="https://hdrzk.org/animation/comedy/8847-van-pis-film-pervyy-2000.html"><span class="enty">Ван-Пис: Фильм первый / Ван-Пис: Великий Золотой Пират</span> (One Piece: The Movie / One Piece: The Great Gold Pirate, аниме, 2000)</a></li>
+        </ul>
+        </div>
+        """
+        let parsed = HDRezkaSource.parseAjaxSearchHTML(ajaxHTML, mirror: mirror)
+        XCTAssertEqual(parsed.count, 3)
+        XCTAssertEqual(parsed[0].id, "12113")
+        XCTAssertEqual(parsed[0].originalTitle, "One Piece: Wan pîsu / One Piece")
+        let aliases = OnlineResolver.rezkaAliasNames(for: parsed[0])
+        XCTAssertTrue(aliases.contains("Ван-Пис"))
+        XCTAssertTrue(aliases.contains("Большой куш"))
+        XCTAssertTrue(aliases.contains("One Piece"))
+
+        // Target from TMDB (Russian "Ван-Пис") or English/Shikimori ("One Piece", year 1999)
+        let tmdbItem = LibraryItem(id: "tmdb:tv:37854", title: "Ван-Пис", kind: .series, anime: true, year: 1999,
+                                   originalTitle: "One Piece", catalogTMDBID: 37854)
+        let target = PlaybackDiscoveryTarget(item: tmdbItem, local: .init(season: 1, number: 1), global: .init(season: 1, number: 1))
+        let accepted = parsed.filter { r in
+            target.rejection(names: OnlineResolver.rezkaAliasNames(for: r), year: r.year, kind: nil) == nil
+        }
+        XCTAssertEqual(accepted.map(\.id), ["12113"])
+
+        let picked = OnlineResolver.pickRezkaMatch(
+            from: [parsed[1], parsed[0], parsed[2]],
+            titles: ["Ван-Пис", "One Piece"],
+            year: 1999,
+            season: 1,
+            isSeries: true
+        )
+        XCTAssertEqual(picked?.id, "12113")
+
+        // If AJAX succeeded for "One Piece" (returning only non-1999 results) and /search/ returns 403,
+        // search() must return without throwing 403 so the next query ("Ван-Пис") can run.
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RezkaAjaxOnlyMockProtocol.self]
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        let rezka = HDRezkaSource(session: session, mirrorString: "https://hdrzk.org")
+        let enRows = try await rezka.search("One Piece", maxVariants: 1) { rows in
+            rows.contains { target.rejection(names: OnlineResolver.rezkaAliasNames(for: $0), year: $0.year, kind: nil) == nil }
+        }
+        XCTAssertEqual(enRows.map(\.id), ["59895"])
+        let ruRows = try await rezka.search("Ван-Пис", maxVariants: 1) { rows in
+            rows.contains { target.rejection(names: OnlineResolver.rezkaAliasNames(for: $0), year: $0.year, kind: nil) == nil }
+        }
+        XCTAssertEqual(ruRows.first?.id, "12113")
+    }
+}
+
+private final class RezkaAjaxOnlyMockProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private static func bodyString(for request: URLRequest) -> String {
+        if let body = request.httpBody, !body.isEmpty {
+            return String(decoding: body, as: UTF8.self)
+        }
+        guard let stream = request.httpBodyStream else { return "" }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: buffer.count)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        if url.path == "/engine/ajax/search.php" {
+            let bodyStr = Self.bodyString(for: request)
+            let html: String
+            if bodyStr.contains("One") {
+                html = #"<ul class="b-search__section_list"><li><a href="https://hdrzk.org/series/fantasy/59895-one-piece-bolshoy-kush-2023-latest.html"><span class="enty">One Piece. Большой куш</span> (One Piece, сериал, 2023 - ...)</a></li></ul>"#
+            } else {
+                html = #"<ul class="b-search__section_list"><li><a href="https://hdrzk.org/animation/adventures/12113-van-pis-1999.html"><span class="enty">Ван-Пис / Большой куш</span> (One Piece: Wan pîsu / One Piece, аниме, 1999 - ...)</a></li></ul>"#
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(html.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        } else {
+            let resp = HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
 }

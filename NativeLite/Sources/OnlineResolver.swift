@@ -334,7 +334,8 @@ struct OnlineResolver {
         runID: UUID = UUID()
     ) -> AsyncStream<SourceUpdate> {
         let isAnime = Self.isAnimeLike(item)
-        let canIdentifyAnime = isAnime || imdbID != nil || item.catalogTMDBID != nil || item.id.hasPrefix("tmdb:")
+        let hasLiveActionOnlyGenres = item.kind == .movie && !isAnime && item.genres?.isEmpty == false
+        let canIdentifyAnime = !hasLiveActionOnlyGenres && (isAnime || imdbID != nil || item.catalogTMDBID != nil || item.id.hasPrefix("tmdb:"))
         let effectiveSeason = displayedSeason ?? TitleMatching.effectiveSeason(for: item, selectedSeason: season)
         let local = episode.map { PlaybackDiscoveryTarget.Episode(season: season ?? 1, number: $0) }
         let displayed = episode.map { PlaybackDiscoveryTarget.Episode(season: effectiveSeason ?? 1, number: $0) }
@@ -1279,11 +1280,35 @@ struct OnlineResolver {
         return (false, lastWarning)
     }
 
+    static func rezkaAliasNames(for match: HDRezkaSource.SearchResult) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String?) {
+            guard let raw else { return }
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            if seen.insert(clean.lowercased()).inserted {
+                out.append(clean)
+            }
+            if clean.contains(" / ") {
+                for part in clean.components(separatedBy: " / ") {
+                    let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted {
+                        out.append(trimmed)
+                    }
+                }
+            }
+        }
+        add(match.title)
+        add(match.originalTitle)
+        return out
+    }
+
     private static func rezkaRejection(_ match: HDRezkaSource.SearchResult, target: PlaybackDiscoveryTarget,
                                        isSeries: Bool) -> PlaybackDiscoveryTarget.Rejection? {
         let category = match.url.pathComponents.dropFirst().first
         if (isSeries && category == "films") || (!isSeries && category == "series") { return .kind }
-        return target.rejection(names: [match.title, match.originalTitle].compactMap { $0 }, year: match.year, kind: nil)
+        return target.rejection(names: Self.rezkaAliasNames(for: match), year: match.year, kind: nil)
     }
 
     private func resolveHDRezkaEpisodeOrMovie(
@@ -1327,9 +1352,8 @@ struct OnlineResolver {
         for r in results {
             let category = r.url.pathComponents.dropFirst().first
             if (isSeries == true && category == "films") || (isSeries == false && category == "series") { continue }
-            let primaryScore = TitleMatching.similarityScore(candidate: r.title, queries: titles)
-            let origScore = r.originalTitle.map { TitleMatching.similarityScore(candidate: $0, queries: titles) } ?? 0
-            let titleScore = max(primaryScore, origScore)
+            let aliases = Self.rezkaAliasNames(for: r)
+            let titleScore = aliases.map { TitleMatching.similarityScore(candidate: $0, queries: titles) }.max() ?? 0
             guard titleScore >= 0.65 else { continue }
 
             var score = titleScore * 10

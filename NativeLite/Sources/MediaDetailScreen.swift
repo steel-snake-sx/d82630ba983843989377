@@ -562,6 +562,25 @@ struct MediaDetailScreen: View {
         }
     }
 
+    nonisolated static func preferredRussianTitle(itemTitle: String, tmdbTitle: String?) -> String {
+        if CatalogIdentity.containsCyrillic(itemTitle) { return itemTitle }
+        if let tmdbTitle, CatalogIdentity.containsCyrillic(tmdbTitle) { return tmdbTitle }
+        return itemTitle
+    }
+
+    nonisolated static func preferredRussianText(_ candidates: [String?]) -> String? {
+        let cleaned = candidates.compactMap { raw -> String? in
+            guard let raw else { return nil }
+            let clean = MetadataTextCleaner.clean(raw)
+            return clean.isEmpty ? nil : clean
+        }
+        return cleaned.first(where: { CatalogIdentity.containsCyrillic($0) }) ?? cleaned.first
+    }
+
+    private var localizedTitle: String {
+        Self.preferredRussianTitle(itemTitle: item.title, tmdbTitle: tmdbDetails?.title)
+    }
+
     private var header: some View {
         let personalArtwork = matchingPersonalConnection.flatMap { connection in
             item.personal.map { reference in
@@ -571,11 +590,12 @@ struct MediaDetailScreen: View {
         let poster = item.poster ?? metadata?.poster
         let backdrop = DetailHeroArtwork.backdrop(catalog: item.backdrop, tmdb: tmdbDetails?.backdrop,
                                                  poster: poster, hasPersonalArtwork: personalArtwork != nil)
+        let displayedTitle = localizedTitle
         let original = PlaybackVariantPreference.nonempty(item.originalTitle).flatMap {
-            $0.compare(item.title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ? nil : $0
+            $0.compare(displayedTitle, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame ? nil : $0
         }
         let identity = [original, item.year.map(String.init) ?? metadata?.releaseInfo?.value].compactMap { $0 }.joined(separator: " · ")
-        return DetailHero(title: item.title, identity: identity, rating: item.rating ?? metadata?.imdbRating?.value.flatMap(Double.init),
+        return DetailHero(title: displayedTitle, identity: identity, rating: item.rating ?? metadata?.imdbRating?.value.flatMap(Double.init),
                           episodeCount: selectedSeason?.episodes.count ?? item.episodeCount,
                           genres: unique((item.genres ?? []).compactMap(PlaybackVariantPreference.nonempty)),
                           poster: poster, backdrop: backdrop, personal: personalArtwork)
@@ -740,7 +760,7 @@ struct MediaDetailScreen: View {
                            symbol: isSaved ? "bookmark.fill" : "bookmark", active: isSaved) {
             var copy = item
             copy.poster = (metadata?.poster ?? item.poster).flatMap { httpsURL($0)?.absoluteString }
-            copy.overview = MetadataTextCleaner.clean(metadata?.description ?? item.overview)
+            copy.overview = Self.preferredRussianText([tmdbDetails?.overview, loadedSummary, item.overview, metadata?.description]) ?? ""
             copy.trailer = metadata?.trailerURL ?? item.trailer
             toggleSaved(copy)
         }
@@ -769,7 +789,7 @@ struct MediaDetailScreen: View {
     }
 
     @ViewBuilder private var synopsis: some View {
-        let summary = loadedSummary ?? MetadataTextCleaner.clean(item.overview)
+        let summary = Self.preferredRussianText([tmdbDetails?.overview, loadedSummary, item.overview]) ?? ""
         let trailer = (metadata?.trailerURL ?? item.trailer).flatMap(httpsURL)
         if !summary.isEmpty || trailer != nil {
             VStack(alignment: .leading, spacing: 7) {
@@ -1333,7 +1353,7 @@ struct MediaDetailScreen: View {
             }
         }
         if let description = metadata?.description, !description.isEmpty {
-            loadedSummary = MetadataTextCleaner.clean(description)
+            loadedSummary = Self.preferredRussianText([tmdbDetails?.overview, loadedSummary, item.overview, description])
         }
         let stremioVideos = item.stremio?.type == "series" ? metadata?.videos ?? [] : []
         var episodes = stremioVideos.prefix(1500).map { video in

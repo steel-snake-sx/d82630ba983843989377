@@ -168,12 +168,27 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse,
+           http.statusCode >= 400 {
+            print("[Sniffer] HTTP \(http.statusCode) on main frame, aborting early")
+            decisionHandler(.cancel)
+            finish(with: nil)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         print("[Sniffer] didFail: \(error.localizedDescription)")
+        finish(with: nil)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalLoadWithError error: Error) {
         print("[Sniffer] didFailProvisional: \(error.localizedDescription)")
+        finish(with: nil)
     }
 
     private func finish(with result: CapturedStream?) {
@@ -313,7 +328,7 @@ final class HeadlessStreamSniffer: NSObject, WKNavigationDelegate, WKScriptMessa
             if (didClick >= 2) break;
           }
         } catch (e) {}
-        if (clicks >= 14) clearInterval(timer);
+        if (clicks >= 32) clearInterval(timer);
       }, 900);
     })();
     """

@@ -75,6 +75,8 @@ struct CatalogCredits {
     struct TMDBDetails: Equatable, Sendable {
         let backdrop: String?
         let cast: [CatalogCredit]
+        var title: String? = nil
+        var overview: String? = nil
     }
 
     let session: URLSession
@@ -160,14 +162,20 @@ struct CatalogCredits {
         }
         struct Details: Decodable {
             let id: Int
+            let title: String?
+            let name: String?
+            let overview: String?
             let backdrop: String?
             let movie: Credits?
             let tv: Credits?
 
             init(from decoder: Decoder) throws {
-                enum Key: CodingKey { case id, backdrop_path, credits, aggregate_credits }
+                enum Key: CodingKey { case id, title, name, overview, backdrop_path, credits, aggregate_credits }
                 let row = try decoder.container(keyedBy: Key.self)
                 id = try row.decode(Int.self, forKey: .id)
+                title = try? row.decode(String.self, forKey: .title)
+                name = try? row.decode(String.self, forKey: .name)
+                overview = try? row.decode(String.self, forKey: .overview)
                 backdrop = try? row.decode(String.self, forKey: .backdrop_path)
                 movie = try? row.decode(Credits.self, forKey: .credits)
                 tv = try? row.decode(Credits.self, forKey: .aggregate_credits)
@@ -176,8 +184,12 @@ struct CatalogCredits {
         let details = try JSONDecoder().decode(Details.self, from: data)
         guard details.id == title.id else { throw MediaLocationError.invalidCatalog }
         let credits = title.kind == .movie ? details.movie : details.tv
+        let localizedTitle = CatalogIdentity.nonblank(details.title) ?? CatalogIdentity.nonblank(details.name)
+        let localizedOverview = MetadataTextCleaner.clean(details.overview ?? "")
         return TMDBDetails(backdrop: tmdbArtwork(details.backdrop, width: 780),
-                           cast: uniqueCredits((credits?.cast ?? []).compactMap(\.credit)))
+                           cast: uniqueCredits((credits?.cast ?? []).compactMap(\.credit)),
+                           title: localizedTitle,
+                           overview: localizedOverview.isEmpty ? nil : localizedOverview)
     }
 
     static func decodeShikimori(_ data: Data, for title: ShikimoriTitle) throws -> [CatalogCredit] {

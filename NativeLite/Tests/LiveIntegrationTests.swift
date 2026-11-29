@@ -562,4 +562,135 @@ final class LiveIntegrationTests: XCTestCase {
         print("LIVE-CHECK Vibix tt0371746 (kp=\(vibixKP ?? "-")): links=\(vibixLinks.count) sample=\(vibixLinks.first?.url ?? "-")")
         XCTAssertFalse(vibixLinks.isEmpty, "Vibix must resolve Iron Man stream")
     }
+
+    func testLiveTMDBSearchRussianTitlesAndPostersViaDoH() async throws {
+        let session = NetworkManager.sourceSession
+        let tmdb = TMDBCatalog(session: session)
+        let ironManRows = try await tmdb.load(query: "Железный человек")
+        let ironMan = try XCTUnwrap(ironManRows.first(where: { $0.catalogTMDBID == 1726 || $0.id == "tmdb:movie:1726" }))
+        XCTAssertTrue(CatalogIdentity.containsCyrillic(ironMan.title), "Expected Russian title, got \(ironMan.title)")
+        XCTAssertTrue(CatalogIdentity.containsCyrillic(ironMan.overview), "Expected Russian overview, got \(ironMan.overview)")
+
+        let frierenRows = try await tmdb.load(query: "Фрирен")
+        let frieren = try XCTUnwrap(frierenRows.first(where: { CatalogIdentity.containsCyrillic($0.title) }))
+        XCTAssertTrue(CatalogIdentity.containsCyrillic(frieren.overview), "Expected Russian overview for Frieren")
+
+        let creditsTitle = try XCTUnwrap(CatalogCredits.TMDBTitle(item: ironMan))
+        let details = try await CatalogCredits(session: session).tmdbDetails(for: creditsTitle, token: "")
+        XCTAssertEqual(details.title, "Железный человек")
+        XCTAssertTrue(CatalogIdentity.containsCyrillic(details.overview))
+
+        let posterURL = try XCTUnwrap(URL(string: "https://image.tmdb.org/t/p/w342/1E5baAaEse26fej7uHcjOgEE2t2.jpg"))
+        var posterReq = URLRequest(url: posterURL, timeoutInterval: 10)
+        posterReq.setValue("image/jpeg,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        let (posterData, posterResp) = try await RoutedNetworkCore.shared.routedResponse(
+            for: posterReq, sourceHint: "Постер", requireHTTPSuccess: true, maximumBytes: 2 * 1024 * 1024
+        )
+        XCTAssertEqual((posterResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertGreaterThan(posterData.count, 5_000)
+
+        let jac = JacRedSource(session: makeLiveSession())
+        let target = PlaybackDiscoveryTarget(item: ironMan, local: nil, global: nil)
+        let torrents = await jac.search(target: target)
+        XCTAssertFalse(torrents.isEmpty, "JacRed should find torrents for Iron Man using Russian TMDB card")
+    }
+
+    @MainActor
+    func testLiveResolvedSourcesStartPlaybackInSimulator() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+
+        var streamsToVerify: [(name: String, link: MediaLink)] = []
+
+        if let collaps = await CollapsSource(session: session).fetch(imdbID: "tt0371746"),
+           let hls = collaps.movieHLS {
+            streamsToVerify.append(("Collaps", MediaLink(title: "Collaps", url: hls, voice: "Дубляж", quality: "HLS", playbackContainer: .hls)))
+        }
+        let hdvb = await HDVBSource(session: session).resolve(imdbID: "tt0371746", kinopoiskID: "61237", season: nil, episode: nil)
+        if let first = hdvb.first { streamsToVerify.append(("HDVB", first)) }
+
+        let vibix = await VibixSource.resolve(imdbID: "tt0371746", kinopoiskID: "61237")
+        if let first = vibix.first { streamsToVerify.append(("Vibix", first)) }
+
+        if let cvh = try? await CDNVideoHubPlayerSource(session: session).playlist(imdbID: "tt0371746"),
+           let item = cvh.items.first {
+            let links = await CDNVideoHubPlayerSource(session: session).resolveStreams(for: [item])
+            if let first = links.first { streamsToVerify.append(("CDNVideoHub", first)) }
+        }
+
+        if !isCI {
+            XCTAssertGreaterThanOrEqual(streamsToVerify.count, 3, "Expected at least 3 live sources resolved for Iron Man")
+        }
+
+        for (name, link) in streamsToVerify {
+            let remoteURL = try XCTUnwrap(httpsURL(link.url))
+            let proxy = try await StreamProxyServer.start(
+                streamURL: remoteURL, sourceHint: name, session: session, container: link.playbackContainer
+            )
+            defer { proxy.stop() }
+            let (playlistData, playlistResp) = try await session.data(from: proxy.localMasterURL)
+            XCTAssertEqual((playlistResp as? HTTPURLResponse)?.statusCode, 200, "\(name) master status != 200")
+            let playlistText = try XCTUnwrap(String(data: playlistData, encoding: .utf8))
+            XCTAssertTrue(playlistText.contains("#EXTM3U"), "\(name) playlist missing #EXTM3U")
+
+            // Follow child playlist & verify actual media segment bytes flow through redirects cleanly.
+            var currentBase = proxy.localMasterURL
+            var currentText = playlistText
+            for _ in 0..<2 {
+                let lines = currentText.components(separatedBy: CharacterSet.newlines)
+                    .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) }
+                if let entry = lines.first(where: { !$0.isEmpty && !$0.hasPrefix("#") }),
+                   let nextURL = URL(string: entry, relativeTo: currentBase)?.absoluteURL {
+                    let (nextData, nextResp) = try await session.data(from: nextURL)
+                    XCTAssertEqual((nextResp as? HTTPURLResponse)?.statusCode, 200, "\(name) media fetch failed")
+                    if let asText = String(data: nextData.prefix(64), encoding: .utf8), asText.contains("#EXTM3U"),
+                       let fullText = String(data: nextData, encoding: .utf8) {
+                        currentBase = nextURL
+                        currentText = fullText
+                    } else {
+                        XCTAssertGreaterThan(nextData.count, 8_192, "\(name) segment too small: \(nextData.count)")
+                        break
+                    }
+                }
+            }
+            print("STREAM-DELIVERY-VERIFIED \(name): masterLen=\(playlistData.count)")
+        }
+    }
+
+    func testLiveHDRezkaMatchesOnePiece1999And2023() async throws {
+        let session = makeLiveSession()
+        defer { session.invalidateAndCancel() }
+        let rezka = HDRezkaSource(session: session)
+        let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+        let item1999 = LibraryItem(id: "tmdb:tv:37854", title: "Ван-Пис", kind: .series, anime: true, year: 1999,
+                                   originalTitle: "One Piece", catalogTMDBID: 37854)
+        let target1999 = PlaybackDiscoveryTarget(item: item1999, local: .init(season: 1, number: 1), global: .init(season: 1, number: 1))
+        do {
+            let rows1999 = try await rezka.search("Ван-Пис", maxVariants: 1) { rows in
+                rows.contains { target1999.rejection(names: OnlineResolver.rezkaAliasNames(for: $0), year: $0.year, kind: nil) == nil }
+            }
+            let matched1999 = rows1999.filter { target1999.rejection(names: OnlineResolver.rezkaAliasNames(for: $0), year: $0.year, kind: nil) == nil }
+            XCTAssertEqual(matched1999.first?.id, "12113", "Live HDRezka must match One Piece 1999 without title/ambiguity rejection")
+
+            let picked1999 = OnlineResolver.pickRezkaMatch(from: matched1999, titles: target1999.queries(limit: 4),
+                                                           year: 1999, season: 1, isSeries: true)
+            XCTAssertEqual(picked1999?.id, "12113")
+
+            let item2023 = LibraryItem(id: "tmdb:tv:111110", title: "One Piece. Большой куш", kind: .series, anime: false, year: 2023,
+                                       originalTitle: "ONE PIECE", catalogTMDBID: 111110)
+            let target2023 = PlaybackDiscoveryTarget(item: item2023, local: .init(season: 1, number: 1), global: .init(season: 1, number: 1))
+            let rows2023 = try await rezka.search("One Piece", maxVariants: 1) { rows in
+                rows.contains { target2023.rejection(names: OnlineResolver.rezkaAliasNames(for: $0), year: $0.year, kind: nil) == nil }
+            }
+            let matched2023 = rows2023.filter { target2023.rejection(names: OnlineResolver.rezkaAliasNames(for: $0), year: $0.year, kind: nil) == nil }
+            XCTAssertEqual(matched2023.first?.id, "59895", "Live HDRezka must match One Piece 2023 series")
+        } catch MediaLocationError.http(let status) where isCI && [403, 451].contains(status) {
+            throw XCTSkip("HDRezka blocked US CI runner with HTTP \(status)")
+        } catch HDRezkaSource.AuthError.antiBotChallenge where isCI {
+            throw XCTSkip("HDRezka returned anti-bot challenge on US CI runner")
+        } catch let err as URLError where isCI && [.timedOut, .cannotConnectToHost, .networkConnectionLost].contains(err.code) {
+            throw XCTSkip("HDRezka unreachable from US CI runner: \(err.code)")
+        }
+    }
 }

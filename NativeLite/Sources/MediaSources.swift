@@ -207,6 +207,10 @@ func boundedHTTPSData(session: URLSession, url: URL, limit: Int = 2 * 1024 * 102
     try await boundedHTTPSData(session: session, request: URLRequest(url: url), limit: limit, delegate: delegate)
 }
 
+private let builtInURLProtocolIDs: Set<ObjectIdentifier> = Set(
+    (URLSessionConfiguration.ephemeral.protocolClasses ?? []).map(ObjectIdentifier.init)
+)
+
 func boundedHTTPSData(session: URLSession, request: URLRequest, limit: Int = 2 * 1024 * 1024,
                        delegate: URLSessionTaskDelegate? = nil,
                        mapHTTPError: ((Int, Data) -> Error)? = nil) async throws -> Data {
@@ -219,7 +223,33 @@ func boundedHTTPSData(session: URLSession, request: URLRequest, limit: Int = 2 *
         )
     }
     guard let url = request.url, httpsURL(url.absoluteString) != nil else { throw MediaLocationError.invalidURL }
-    let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+    let hasCustomProtocols = (session.configuration.protocolClasses ?? []).contains {
+        !builtInURLProtocolIDs.contains(ObjectIdentifier($0))
+    }
+    let canUseDoHFallback = !hasCustomProtocols
+        && (session.configuration.connectionProxyDictionary?.isEmpty ?? true)
+    if canUseDoHFallback, let host = url.host, DoHDirectTransport.shared.isKnownPoisoned(host: host) {
+        return try await RoutedNetworkCore.dohHTTPSData(
+            request: request,
+            limit: limit,
+            allowsRedirects: delegate == nil,
+            mapHTTPError: mapHTTPError
+        )
+    }
+    let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+    do {
+        (bytes, response) = try await session.bytes(for: request, delegate: delegate)
+    } catch {
+        guard canUseDoHFallback, DoHDirectTransport.canFallback(for: error, url: url) else {
+            throw error
+        }
+        return try await RoutedNetworkCore.dohHTTPSData(
+            request: request,
+            limit: limit,
+            allowsRedirects: delegate == nil,
+            mapHTTPError: mapHTTPError
+        )
+    }
     guard let http = response as? HTTPURLResponse, let final = http.url,
           httpsURL(final.absoluteString) != nil else { throw MediaLocationError.invalidURL }
     guard (200...299).contains(http.statusCode) else {

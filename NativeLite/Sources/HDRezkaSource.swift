@@ -227,11 +227,13 @@ struct HDRezkaSource {
 
         // 1. Live AJAX search first across clean query variants (fast ~150ms JSON/HTML snippet).
         var lastError: Error?
+        var ajaxSucceeded = false
         for q in variants {
             try Task.checkCancellation()
             do {
                 SourceDiscoveryLog.current?.attempt("suggestion", q)
                 let ajaxResults = try await ajaxSearch(q)
+                ajaxSucceeded = true
                 DebugDiagnosticsStore.log("HDRezka", "stage=ajaxSearch domain=\(mirror.host ?? "") query='\(q)' -> \(ajaxResults.count) items")
                 for r in ajaxResults where seenURLs.insert(r.url).inserted {
                     combined.append(r)
@@ -270,14 +272,16 @@ struct HDRezkaSource {
                     if accepting(combined) { return combined }
                 } catch {
                     try Task.checkCancellation()
-                    SourceDiscoveryLog.current?.failure(error)
-                    if Self.stopsSearchOnMirror(error) { throw error }
+                    if !(ajaxSucceeded && Self.stopsSearchOnMirror(error)) {
+                        SourceDiscoveryLog.current?.failure(error)
+                        if Self.stopsSearchOnMirror(error) { throw error }
+                    }
                     lastError = error
                     DebugDiagnosticsStore.log("HDRezka", "stage=htmlSearch domain=\(mirror.host ?? "") query='\(q)' error=\(NetworkFailureKind.classify(error).shortLabel)")
                 }
             }
         }
-        if combined.isEmpty, let lastError { throw lastError }
+        if combined.isEmpty, let lastError, !ajaxSucceeded { throw lastError }
         return combined
     }
 
@@ -891,9 +895,13 @@ struct HDRezkaSource {
             guard !title.isEmpty else { return nil }
             let stripped = stripTags(body)
             let paren = firstCapture(#"\(([^)]+)\)"#, in: stripped)
-            let original = paren?.components(separatedBy: ",").first?
-                .components(separatedBy: "/").first?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let original = paren?.replacingOccurrences(
+                of: #",\s*(?:аниме|сериал|фильм|мультфильм|документальный|телешоу|короткометражка|передача|(?:19|20)\d{2})\b.*$"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+            .components(separatedBy: ",").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             let year = firstCapture(#"\b(19\d{2}|20\d{2})\b"#, in: stripped).flatMap { Int($0) }
             let resolvedURL = rewriteToMirror(rawURL, mirror: mirror)
             let filmID = extractFilmID(from: resolvedURL) ?? "ajax-\(idx)"

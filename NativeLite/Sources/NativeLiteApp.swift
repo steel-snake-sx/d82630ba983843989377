@@ -13,6 +13,7 @@ struct NativeLiteApp: App {
 @MainActor
 private final class OfflineDownloadAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        NetworkManager.shared.startAutoDNSLifecycle()
         _ = DownloadManager.shared
         return true
     }
@@ -355,6 +356,15 @@ private struct LibraryScreen: View {
             guard port != nil else { return }
             homeReload = UUID()
             if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchReload = UUID()
+            }
+        }
+        .onReceive(NetworkManager.shared.$settings) { newSettings in
+            guard newSettings.cachedDoHProvider != nil else { return }
+            if !homeMessages.isEmpty || (homeItems.isEmpty && !homeLoading) {
+                homeReload = UUID()
+            }
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && searchResults.isEmpty && !searchLoading {
                 searchReload = UUID()
             }
         }

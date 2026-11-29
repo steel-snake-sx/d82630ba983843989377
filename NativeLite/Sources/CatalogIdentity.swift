@@ -204,7 +204,19 @@ enum CatalogIdentity {
         let exact = catalog.filter { $0.id == item.id && matches(item, $0) }
         let candidates = exact.isEmpty ? catalog.filter { matches(item, $0) } : exact
         guard candidates.count == 1, let current = candidates.first else { return item }
-        return LibraryItem.merged([item, copy(current, id: item.id)]).first ?? item
+        if !containsCyrillic(item.title) && containsCyrillic(current.title) {
+            return LibraryItem.merged([copy(current, id: item.id), item]).first ?? item
+        }
+        var merged = LibraryItem.merged([item, copy(current, id: item.id)]).first ?? item
+        if !containsCyrillic(merged.overview) && containsCyrillic(current.overview) {
+            merged.overview = current.overview
+        }
+        return merged
+    }
+
+    static func containsCyrillic(_ text: String?) -> Bool {
+        guard let text else { return false }
+        return text.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
     }
 
     private static func sameLegacyAniLibriaRelease(_ legacy: LibraryItem, _ current: LibraryItem) -> Bool {
