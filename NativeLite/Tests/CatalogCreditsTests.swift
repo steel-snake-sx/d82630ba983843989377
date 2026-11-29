@@ -23,6 +23,20 @@ final class CatalogCreditsTests: XCTestCase {
         XCTAssertTrue(seriesRequest.url?.query?.contains("append_to_response=aggregate_credits") == true)
         XCTAssertTrue(seriesRequest.url?.query?.contains("api_key=") == true)
         XCTAssertNil(seriesRequest.value(forHTTPHeaderField: "Authorization"))
+
+        let v3Key = "b6d61c6d58c9a6bf329589dbaea607f6"
+        let v3CreditReq = CatalogCredits.tmdbRequest(for: movie, token: "  \(v3Key) ")
+        XCTAssertTrue(v3CreditReq.url?.query?.contains("api_key=\(v3Key)") == true)
+        XCTAssertNil(v3CreditReq.value(forHTTPHeaderField: "Authorization"))
+
+        let catalogParts = URLComponents(string: "https://api.themoviedb.org/3/movie/popular?language=ru-RU")!
+        let v3CatalogReq = TMDBCatalog.authorizedRequest(for: catalogParts, token: v3Key)
+        XCTAssertTrue(v3CatalogReq.url?.query?.contains("api_key=\(v3Key)") == true)
+        XCTAssertNil(v3CatalogReq.value(forHTTPHeaderField: "Authorization"))
+
+        let jwtReq = TMDBCatalog.authorizedRequest(for: catalogParts, token: "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIxIn0.sig")
+        XCTAssertFalse(jwtReq.url?.query?.contains("api_key=") == true)
+        XCTAssertEqual(jwtReq.value(forHTTPHeaderField: "Authorization"), "Bearer eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIxIn0.sig")
     }
 
     func testTMDBDecodesRealCastAndIndependentBackdrop() throws {

@@ -41,6 +41,9 @@ struct DownloadRequest: Sendable {
     var resolveFromSeason: Int? = nil
     var historyEpisodeID: String? = nil
     var expectedDuration: Double? = nil
+    var torrentFileIndex: Int? = nil
+    var torrentFileName: String? = nil
+    var torrentFileBytes: Int64? = nil
 }
 
 struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
@@ -78,10 +81,19 @@ struct DownloadItem: Identifiable, Codable, Hashable, Sendable {
     var referencePlaylist: String? = nil
     var verifiedDuration: Double? = nil
     var savedSubtitleTracks: [OfflineSubtitles.Track]? = nil
+    var torrentFileIndex: Int? = nil
+    var torrentFileName: String? = nil
+    var torrentFileBytes: Int64? = nil
 
     var isHLS: Bool {
-        guard let url = URL(string: remoteURL) else { return false }
+        guard !isTorrent, let url = URL(string: remoteURL) else { return false }
         return url.pathExtension.lowercased() == "m3u8" || remoteURL.lowercased().contains(".m3u8")
+    }
+
+    var isTorrent: Bool {
+        if torrentFileIndex != nil || torrentFileName != nil { return true }
+        if case .torrent? = try? PlaybackLocation(remoteURL) { return true }
+        return false
     }
 
     var localPlaybackURL: URL? {
@@ -419,21 +431,40 @@ final class DownloadManager: NSObject, ObservableObject {
         return session
     }
 
+    struct TorrentTransferProgress: Sendable {
+        let bytesDownloaded: Int64
+        let totalBytes: Int64?
+        let speedBytesPerSec: Double
+    }
+
+    typealias TorrentTransfer = @Sendable (
+        _ item: DownloadItem,
+        _ scratchDirectory: URL,
+        _ destinationFile: URL,
+        _ onProgress: @MainActor @Sendable (TorrentTransferProgress) -> Void
+    ) async throws -> (bytes: Int64, fileExtension: String)
+
     private let hlsSession: URLSession
 
     private let useBackgroundSession: Bool
     private let permitLoopback: Bool
     private let directProtocols: [AnyClass]?
     private let verifyMedia: @MainActor (URL, Double?) async throws -> Double
+    private let torrentTransfer: TorrentTransfer
 
     init(indexFileURL: URL? = nil, useBackgroundSession: Bool = false, hlsSession: URLSession? = nil,
          permitLoopback: Bool = false, directProtocols: [AnyClass]? = nil,
-         verifyMedia: (@MainActor (URL, Double?) async throws -> Double)? = nil) {
+         verifyMedia: (@MainActor (URL, Double?) async throws -> Double)? = nil,
+         torrentTransfer: TorrentTransfer? = nil) {
         self.useBackgroundSession = useBackgroundSession
         self.hlsSession = hlsSession ?? NetworkManager.sourceSession
         self.permitLoopback = permitLoopback && !useBackgroundSession
         self.directProtocols = directProtocols
         self.verifyMedia = verifyMedia ?? { try await OfflineMediaIntegrity.validate($0, expected: $1) }
+        self.torrentTransfer = torrentTransfer ?? { item, scratch, dest, onProgress in
+            try await Self.defaultTorrentTransfer(item: item, scratchDirectory: scratch, destinationFile: dest,
+                                                  session: hlsSession ?? NetworkManager.sourceSession, onProgress: onProgress)
+        }
         let support = StoragePaths.appSupportDirectory
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         self.indexFileURL = indexFileURL ?? support.appendingPathComponent("downloads-index-v1.json")
@@ -502,6 +533,8 @@ final class DownloadManager: NSObject, ObservableObject {
                     && existing.sourceName == req.sourceName
                     && existing.voice == req.voice
                     && existing.quality == req.quality
+                    && existing.torrentFileIndex == req.torrentFileIndex
+                    && existing.torrentFileName == req.torrentFileName
                     && existing.status != .failed
             }
             if duplicateExists { continue }
@@ -524,7 +557,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 status: .queued,
                 progress: 0,
                 bytesDownloaded: 0,
-                totalBytes: nil,
+                totalBytes: req.torrentFileBytes,
                 speedBytesPerSec: 0,
                 errorMessage: nil,
                 createdAt: Date(),
@@ -534,7 +567,10 @@ final class DownloadManager: NSObject, ObservableObject {
                 historyEpisodeID: req.historyEpisodeID,
                 expectedDuration: req.expectedDuration,
                 referencePlaylist: req.resolveFromSeason == nil && req.hdRezkaDownload?.mp4.isEmpty == false
-                    ? req.remoteURL : nil
+                    ? req.remoteURL : nil,
+                torrentFileIndex: req.torrentFileIndex,
+                torrentFileName: req.torrentFileName,
+                torrentFileBytes: req.torrentFileBytes
             )
             items.insert(newItem, at: 0)
             added += 1
@@ -670,7 +706,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let eligible = items.reversed().filter {
             [.queued, .waitingForNetwork].contains($0.status) && activeTasks[$0.id] == nil && validationTasks[$0.id] == nil
                 && directSessionTasks[$0.id] == nil && !pausing.contains($0.id)
-                && (!useBackgroundSession || (!$0.isHLS && $0.resolveFromSeason == nil && $0.usesLocalStaging != true)
+                && (!useBackgroundSession || (!$0.isHLS && !$0.isTorrent && $0.resolveFromSeason == nil && $0.usesLocalStaging != true)
                     || UIApplication.shared.applicationState != .background)
         }
         for item in eligible.filter({ ($0.retryAfter ?? .distantPast) <= now }).prefix(slots) {
@@ -723,6 +759,14 @@ final class DownloadManager: NSObject, ObservableObject {
                     await handleFailure(id: item.id, error: error)
                 }
             }
+        } else if item.isTorrent {
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.runTorrentDownload(itemID: item.id)
+                self.activeTasks.removeValue(forKey: item.id)
+                self.scheduleNext()
+            }
+            activeTasks[item.id] = task
         } else if item.isHLS {
             let task = Task { [weak self] in
                 guard let self else { return }
@@ -842,6 +886,104 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.activeTasks[id]?.cancel()
             }
         }
+    }
+
+    private func runTorrentDownload(itemID: UUID) async {
+        guard let item = items.first(where: { $0.id == itemID }), item.isTorrent else {
+            markFailed(id: itemID, message: "Некорректная торрент-раздача.")
+            return
+        }
+        let bgTaskID = beginLocalDownload(id: itemID)
+        defer {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+            }
+        }
+
+        let directory = workDirectory(item)
+        let scratch = directory.appendingPathComponent("torrent-scratch", isDirectory: true)
+        let incoming = directory.appendingPathComponent("torrent-incoming.part")
+        do {
+            try Task.checkCancellation()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let result = try await torrentTransfer(item, scratch, incoming) { [weak self] progress in
+                guard let self, let idx = self.items.firstIndex(where: { $0.id == itemID && $0.status == .downloading }) else { return }
+                let total = progress.totalBytes ?? self.items[idx].totalBytes
+                let ratio = total.map { $0 > 0 ? Double(progress.bytesDownloaded) / Double($0) : 0 } ?? 0
+                self.updateProgress(id: itemID, progress: min(0.999, ratio), bytesDownloaded: progress.bytesDownloaded, totalBytes: total)
+                if progress.speedBytesPerSec > 0, let refreshedIdx = self.items.firstIndex(where: { $0.id == itemID }) {
+                    self.items[refreshedIdx].speedBytesPerSec = progress.speedBytesPerSec
+                }
+            }
+            try Task.checkCancellation()
+            guard let idx = items.firstIndex(where: { $0.id == itemID && $0.status == .downloading }) else { return }
+            if items[idx].torrentFileName == nil || ((items[idx].torrentFileName as NSString?)?.pathExtension.lowercased() != result.fileExtension.lowercased()) {
+                let stem = ((items[idx].torrentFileName ?? "video") as NSString).deletingPathExtension
+                items[idx].torrentFileName = "\(stem.isEmpty ? "video" : stem).\(result.fileExtension)"
+                persistIndex(force: true)
+            }
+            let updatedItem = items[idx]
+            try finalizeDirect(updatedItem, from: incoming, size: result.bytes)
+        } catch {
+            guard !Task.isCancelled else { return }
+            try? FileManager.default.removeItem(at: incoming)
+            await handleFailure(id: itemID, error: error)
+        }
+    }
+
+    private static func defaultTorrentTransfer(
+        item: DownloadItem,
+        scratchDirectory: URL,
+        destinationFile: URL,
+        session: URLSession,
+        onProgress: @MainActor @Sendable (TorrentTransferProgress) -> Void
+    ) async throws -> (bytes: Int64, fileExtension: String) {
+        #if NATIVE_TORRENT
+        let torrentURL: URL
+        if case .torrent(let url)? = try? PlaybackLocation(item.remoteURL) {
+            torrentURL = url
+        } else {
+            throw OfflineDownloadFailure.invalidResponse("Торрент")
+        }
+        let configuredWait = UserDefaults.standard.integer(forKey: TorrentPeerWait.key)
+        let peerWait = TorrentPeerWait.customRange.contains(configuredWait) ? configuredWait : TorrentPeerWait.defaultSeconds
+        let trace = PlaybackStartupTrace()
+        let loader = try await TorrentResourceLoader.open(torrentURL, session: session, trace: trace, scratchDirectory: scratchDirectory)
+        defer { loader.close() }
+        let rawFiles = try await loader.files(peerWaitSeconds: peerWait) { status in
+            onProgress(TorrentTransferProgress(
+                bytesDownloaded: 0,
+                totalBytes: item.torrentFileBytes ?? item.totalBytes,
+                speedBytesPerSec: 0
+            ))
+            _ = status
+        }
+        try Task.checkCancellation()
+        let choices = rawFiles.map(\.choice)
+        let matchedChoice: TorrentFileChoice?
+        if let targetIndex = item.torrentFileIndex {
+            matchedChoice = choices.first { Int($0.id) == targetIndex }
+        } else if let targetName = item.torrentFileName {
+            matchedChoice = choices.first { $0.path == targetName || $0.name == targetName }
+                ?? TorrentEpisodeMatcher.preferredMovieFile(in: choices, preferredIndex: nil)
+        } else {
+            matchedChoice = TorrentEpisodeMatcher.preferredMovieFile(in: choices, preferredIndex: nil)
+        }
+        guard let target = matchedChoice, let file = rawFiles.first(where: { $0.id == target.id }) else {
+            throw TorrentResourceLoader.Failure.unsupported
+        }
+        let selected = try await loader.selectFile(file)
+        try await loader.downloadSelectedFile(peerWaitSeconds: max(90, peerWait), to: destinationFile) { prog in
+            onProgress(TorrentTransferProgress(
+                bytesDownloaded: prog.doneBytes,
+                totalBytes: prog.totalBytes > 0 ? prog.totalBytes : selected.file.bytes,
+                speedBytesPerSec: Double(max(0, prog.downloadRate))
+            ))
+        }
+        return (selected.file.bytes, selected.ext)
+        #else
+        throw MediaLocationError.torrentNeedsEngine
+        #endif
     }
 
     private func runHLSDownload(itemID: UUID) async {
@@ -1334,8 +1476,9 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func finalDirectURL(_ item: DownloadItem) -> (URL, String) {
-        let declared = URL(string: item.remoteURL)?.pathExtension.lowercased() ?? ""
-        let ext = ["mp4", "m4v", "mov", "mkv", "webm", "avi"].contains(declared) ? declared : "mp4"
+        let torrentExt = (item.torrentFileName as NSString?)?.pathExtension.lowercased() ?? ""
+        let declared = !torrentExt.isEmpty ? torrentExt : (URL(string: item.remoteURL)?.pathExtension.lowercased() ?? "")
+        let ext = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "3gp"].contains(declared) ? declared : "mp4"
         let relative = "\(item.storageMediaDirectoryName)/\(item.id.uuidString).\(ext)"
         return (StoragePaths.downloadsDirectory.appendingPathComponent(relative), relative)
     }

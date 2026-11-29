@@ -7,10 +7,14 @@ struct DownloadVariantSelection: Identifiable {
     let seasonEpisodes: [EpisodeNavigation.Episode]
     let seasonLabel: String?
 
-    func availableVariants(_ variants: [DetailVariant], settings: DisplayQualitySettings) -> [DetailVariant] {
-        let streams = DetailVariant.uniqueDisplayedStreams(([initial] + variants).filter(\.isDirect))
-        return DisplayQualityFilter.filterBySettings(streams, settings: settings, source: { $0.source.label },
-                                                     voice: \.voice, quality: \.quality, sourceIdentity: { $0.group.key })
+    func availableVariants(_ variants: [DetailVariant], settings: DisplayQualitySettings,
+                           includeTorrents: Bool = TorrentRuntime.isSupported) -> [DetailVariant] {
+        let uniqueAll = DetailVariant.uniqueDisplayedStreams([initial] + variants)
+        let streams = uniqueAll.filter(\.isDirect)
+        let filtered = DisplayQualityFilter.filterBySettings(streams, settings: settings, source: { $0.source.label },
+                                                             voice: \.voice, quality: \.quality, sourceIdentity: { $0.group.key })
+        guard includeTorrents else { return filtered }
+        return filtered + uniqueAll.filter(\.isTorrent)
     }
 
     func selectedVariant(in available: [DetailVariant], choice: DetailVariant? = nil) -> DetailVariant? {
@@ -25,6 +29,7 @@ struct DownloadVariantSelection: Identifiable {
 /// and explicit episode IDs before attempting any download resolution.
 struct BatchDownloadSheet: View {
     private typealias Episode = EpisodeNavigation.Episode
+    typealias TorrentInspector = @Sendable (URL, @MainActor @Sendable (Int32, Int32) -> Void) async throws -> [TorrentFileChoice]
     @Environment(\.dismiss) private var dismiss
     @AppStorage(DisplayQualitySettings.storageKey) private var qualityFilterData = Data()
 
@@ -55,6 +60,8 @@ struct BatchDownloadSheet: View {
     let variants: [DetailVariant]
     var watchRecords: [WatchRecord] = []
     let session: URLSession
+    var torrentSupported: Bool = TorrentRuntime.isSupported
+    var inspectTorrent: TorrentInspector = BatchDownloadSheet.defaultInspectTorrent
     let resolveEpisode: (EpisodeNavigation.Episode, PlaybackVariantPreference.Source) async -> [DetailVariant]
     let onCompleteNotice: (String) -> Void
 
@@ -68,12 +75,19 @@ struct BatchDownloadSheet: View {
     @State private var progressText = ""
     @State private var knownBytes: Int64?
     @State private var measuring = false
+    @State private var torrentFiles: [TorrentFileChoice] = []
+    @State private var torrentInspecting = false
+    @State private var torrentError: String?
+    @State private var torrentPeers: (connected: Int32, known: Int32) = (0, 0)
+    @State private var manualTorrentFileIDs: Set<Int32> = []
+    @State private var manualTorrentMode = false
+    @State private var torrentRetryToken = 0
 
     private var episodes: [Episode] { selection.seasonEpisodes }
 
     var body: some View {
         let settings = DisplayQualitySettings.decode(qualityFilterData)
-        let available = selection.availableVariants(variants, settings: settings)
+        let available = selection.availableVariants(variants, settings: settings, includeTorrents: torrentSupported)
         let selected = selection.selectedVariant(in: available, choice: choice)
         DetailSheet(title: "Скачать", canClose: prepareTask == nil) {
             Text([item.title, selection.seasonLabel, selection.currentEpisode?.label].compactMap { $0 }.joined(separator: " · "))
@@ -90,7 +104,11 @@ struct BatchDownloadSheet: View {
                 }
             }
             .disabled(prepareTask != nil)
-            if !episodes.isEmpty {
+            if let selected, selected.isTorrent {
+                torrentInspectionSection(for: selected)
+                    .disabled(prepareTask != nil)
+            }
+            if !episodes.isEmpty && !(selected?.isTorrent == true && manualTorrentMode) {
                 VStack(alignment: .leading, spacing: 8) {
                     UXSectionTitle("Что скачать")
                     modes
@@ -123,6 +141,9 @@ struct BatchDownloadSheet: View {
         }
         .onDisappear { prepareTask?.cancel() }
         .task(id: selected) { await estimateSize(for: selected) }
+        .task(id: "\(selected?.id.hashValue ?? 0)-\(torrentRetryToken)") {
+            await loadTorrentFilesIfNeeded(for: selected)
+        }
     }
 
     private func variantControls(selected: DetailVariant, available: [DetailVariant]) -> some View {
@@ -136,41 +157,57 @@ struct BatchDownloadSheet: View {
                     menuChoice(source.label, selected: source == selected.group) {
                         let options = available.filter { $0.group == source }
                         guard source != selected.group else { return }
-                        let matchingVoice = options.filter { $0.voiceKey == selected.voiceKey }
-                        let eligible = matchingVoice.isEmpty ? options : matchingVoice
-                        choice = eligible.first { $0.qualityKey == selected.qualityKey } ?? eligible.first
-                    }
-                }
-            }
-            UXRule()
-            control("Озвучка", value: selected.voiceLabel) {
-                ForEach(unique(sourceVariants.map(\.voiceKey)), id: \.self) { voice in
-                    if let first = sourceVariants.first(where: { $0.voiceKey == voice }) {
-                        menuChoice(first.voiceLabel, selected: voice == selected.voiceKey) {
-                            guard voice != selected.voiceKey else { return }
-                            let options = sourceVariants.filter { $0.voiceKey == voice }
-                            choice = options.first { $0.qualityKey == selected.qualityKey } ?? options.first
+                        if options.first?.isTorrent == true {
+                            choice = options.first
+                        } else {
+                            let matchingVoice = options.filter { $0.voiceKey == selected.voiceKey }
+                            let eligible = matchingVoice.isEmpty ? options : matchingVoice
+                            choice = eligible.first { $0.qualityKey == selected.qualityKey } ?? eligible.first
                         }
                     }
                 }
             }
-            UXRule()
-            control("Качество", value: selected.qualityLabel) {
-                ForEach(unique(voiceVariants.map(\.qualityKey)), id: \.self) { quality in
-                    if let first = voiceVariants.first(where: { $0.qualityKey == quality }) {
-                        menuChoice(first.qualityLabel, selected: quality == selected.qualityKey) {
-                            guard quality != selected.qualityKey else { return }
-                            let options = voiceVariants.filter { $0.qualityKey == quality }
-                            choice = options.first { $0.source == selected.source } ?? options.first
-                        }
-                    }
-                }
-            }
-            if exactRenditions.count > 1 {
+            if selected.isTorrent {
                 UXRule()
-                control("Версия потока", value: selected.link.title) {
-                    ForEach(Array(exactRenditions.enumerated()), id: \.element.id) { index, variant in
-                        menuChoice("\(index + 1) · \(variant.link.title)", selected: variant == selected) { choice = variant }
+                control("Раздача", value: selected.link.title) {
+                    ForEach(sourceVariants) { candidate in
+                        let suffix = candidate.voice.map { " (\($0))" } ?? ""
+                        menuChoice("\(candidate.link.title)\(suffix)", selected: candidate == selected) {
+                            choice = candidate
+                        }
+                    }
+                }
+            } else {
+                UXRule()
+                control("Озвучка", value: selected.voiceLabel) {
+                    ForEach(unique(sourceVariants.map(\.voiceKey)), id: \.self) { voice in
+                        if let first = sourceVariants.first(where: { $0.voiceKey == voice }) {
+                            menuChoice(first.voiceLabel, selected: voice == selected.voiceKey) {
+                                guard voice != selected.voiceKey else { return }
+                                let options = sourceVariants.filter { $0.voiceKey == voice }
+                                choice = options.first { $0.qualityKey == selected.qualityKey } ?? options.first
+                            }
+                        }
+                    }
+                }
+                UXRule()
+                control("Качество", value: selected.qualityLabel) {
+                    ForEach(unique(voiceVariants.map(\.qualityKey)), id: \.self) { quality in
+                        if let first = voiceVariants.first(where: { $0.qualityKey == quality }) {
+                            menuChoice(first.qualityLabel, selected: quality == selected.qualityKey) {
+                                guard quality != selected.qualityKey else { return }
+                                let options = voiceVariants.filter { $0.qualityKey == quality }
+                                choice = options.first { $0.source == selected.source } ?? options.first
+                            }
+                        }
+                    }
+                }
+                if exactRenditions.count > 1 {
+                    UXRule()
+                    control("Версия потока", value: selected.link.title) {
+                        ForEach(Array(exactRenditions.enumerated()), id: \.element.id) { index, variant in
+                            menuChoice("\(index + 1) · \(variant.link.title)", selected: variant == selected) { choice = variant }
+                        }
                     }
                 }
             }
@@ -279,17 +316,155 @@ struct BatchDownloadSheet: View {
     }
 
     private var isSingleMedia: Bool { selection.currentEpisode == nil }
-    private var count: Int { isSingleMedia ? 1 : targets.count }
-    private var estimate: String {
-        if count == 0 { return "—" }
+
+    private func selectedTorrentFiles(in files: [TorrentFileChoice], for episodesList: [Episode]) -> [TorrentFileChoice] {
+        guard !files.isEmpty else { return [] }
+        if manualTorrentMode || isSingleMedia {
+            let picked = files.filter { manualTorrentFileIDs.contains($0.id) }
+            if !picked.isEmpty { return picked }
+            if isSingleMedia, let main = TorrentEpisodeMatcher.preferredMovieFile(in: files, preferredIndex: nil) {
+                return [main]
+            }
+            return []
+        }
+        return TorrentEpisodeMatcher.match(episodes: episodesList, in: files).map(\.file)
+    }
+
+    private func count(for selected: DetailVariant?) -> Int {
+        guard let selected else { return 0 }
+        if selected.isTorrent {
+            if manualTorrentMode || (isSingleMedia && torrentFiles.count > 1) {
+                return selectedTorrentFiles(in: torrentFiles, for: targets).count
+            }
+            if !isSingleMedia && !torrentFiles.isEmpty && targets.count == 1 && selected.link.torrentFileIndex != nil {
+                return 1
+            }
+            if !isSingleMedia && !torrentFiles.isEmpty {
+                return TorrentEpisodeMatcher.match(episodes: targets, in: torrentFiles).count
+            }
+        }
+        return isSingleMedia ? 1 : targets.count
+    }
+
+    private func estimateText(for selected: DetailVariant?, itemCount: Int) -> String {
+        if itemCount == 0 { return "—" }
+        if selected?.isTorrent == true {
+            if !torrentFiles.isEmpty {
+                let chosen = selectedTorrentFiles(in: torrentFiles, for: targets)
+                let total = chosen.reduce(Int64(0)) { $0 + $1.bytes }
+                return total > 0 ? total.formatted(.byteCount(style: .file)) : "Размер неизвестен"
+            }
+            return torrentInspecting ? "Уточняем размер…" : "Размер уточнится при загрузке"
+        }
         if measuring { return "Уточняем размер…" }
         guard let knownBytes else { return "Размер неизвестен" }
-        let (total, overflow) = knownBytes.multipliedReportingOverflow(by: Int64(count))
+        let (total, overflow) = knownBytes.multipliedReportingOverflow(by: Int64(itemCount))
         return overflow ? "Размер неизвестен" : "≈ \(total.formatted(.byteCount(style: .file)))"
     }
 
+    @ViewBuilder private func torrentInspectionSection(for selected: DetailVariant) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            UXSectionTitle("Раздача и файлы")
+            if torrentInspecting {
+                UXGroup {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ProgressView("Получение списка файлов раздачи…")
+                        Text("Найдено пиров: \(torrentPeers.known) · Подключено: \(torrentPeers.connected)")
+                            .font(.caption).foregroundStyle(UXColor.muted).monospacedDigit()
+                    }
+                    .padding(12)
+                }
+            } else if let torrentError {
+                UXGroup {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(torrentError).font(.footnote).foregroundStyle(UXColor.muted)
+                        Button("Повторить поиск файлов") { torrentRetryToken += 1 }
+                            .font(.subheadline.weight(.medium))
+                            .frame(minHeight: 44)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                }
+            } else if !torrentFiles.isEmpty {
+                let showChecklist = manualTorrentMode || (isSingleMedia && torrentFiles.count > 1)
+                UXGroup {
+                    if !isSingleMedia {
+                        let matched = TorrentEpisodeMatcher.match(episodes: targets, in: torrentFiles)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Видеофайлов в раздаче: \(torrentFiles.count)")
+                                    .font(.subheadline.weight(.medium))
+                                if !manualTorrentMode {
+                                    Text(matched.isEmpty
+                                         ? "Серии не определены автоматически — выберите файлы вручную."
+                                         : "Сопоставлено с сериями: \(matched.count) из \(targets.count)")
+                                        .font(.caption).foregroundStyle(UXColor.muted)
+                                }
+                            }
+                            Spacer()
+                            Button(manualTorrentMode ? "Авто по сериям" : "Выбрать файлы") {
+                                if !manualTorrentMode && manualTorrentFileIDs.isEmpty {
+                                    manualTorrentFileIDs = Set(matched.map(\.file.id))
+                                    if manualTorrentFileIDs.isEmpty {
+                                        manualTorrentFileIDs = Set(torrentFiles.filter { !TorrentEpisodeMatcher.isExtraOrSample($0) }.map(\.id))
+                                    }
+                                }
+                                manualTorrentMode.toggle()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                    } else {
+                        Text("Видеофайлов в раздаче: \(torrentFiles.count)")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                    }
+                    if showChecklist {
+                        UXRule()
+                        HStack {
+                            Button("Выбрать все") { manualTorrentFileIDs = Set(torrentFiles.map(\.id)) }
+                            Spacer()
+                            Button("Очистить") { manualTorrentFileIDs.removeAll() }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 4)
+                        ForEach(torrentFiles) { file in
+                            UXRule()
+                            let checked = manualTorrentFileIDs.contains(file.id)
+                            Button {
+                                if checked { manualTorrentFileIDs.remove(file.id) }
+                                else { manualTorrentFileIDs.insert(file.id) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(checked ? UXColor.accent : UXColor.muted)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(file.name).font(.subheadline).foregroundStyle(UXColor.text)
+                                        let folder = (file.path as NSString).deletingLastPathComponent
+                                        let meta = [folder.isEmpty ? nil : folder, file.bytes.formatted(.byteCount(style: .file))]
+                                            .compactMap { $0 }.joined(separator: " · ")
+                                        Text(meta).font(.caption).foregroundStyle(UXColor.muted)
+                                    }
+                                    Spacer(minLength: 4)
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func footer(selected: DetailVariant?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let itemCount = count(for: selected)
+        let summaryLabel = (selected?.isTorrent == true && (manualTorrentMode || isSingleMedia))
+            ? "Файлов: \(itemCount)"
+            : (isSingleMedia ? "1 файл" : "Серий: \(itemCount)")
+        return VStack(alignment: .leading, spacing: 6) {
             if prepareTask != nil {
                 HStack {
                     ProgressView().controlSize(.small)
@@ -299,12 +474,12 @@ struct BatchDownloadSheet: View {
                 }
             } else {
                 HStack(alignment: .top) {
-                    Text(isSingleMedia ? "1 файл" : "Серий: \(count)")
+                    Text(summaryLabel)
                     Spacer()
-                    Text(selected == nil ? "—" : estimate).multilineTextAlignment(.trailing)
+                    Text(selected == nil ? "—" : estimateText(for: selected, itemCount: itemCount)).multilineTextAlignment(.trailing)
                 }
                 .font(.subheadline.weight(.semibold))
-                if selected != nil && count > 1 && knownBytes != nil {
+                if selected?.isTorrent != true && selected != nil && itemCount > 1 && knownBytes != nil {
                     Text("Оценка по размеру текущей серии. Фактический объём может отличаться.")
                         .font(.caption).foregroundStyle(UXColor.muted)
                 }
@@ -316,17 +491,52 @@ struct BatchDownloadSheet: View {
                 prepareTask = Task { await startBatch(frozen, episodes: frozenEpisodes) }
             }
             .accessibilityIdentifier("ux-batch-confirm")
-            .disabled(prepareTask != nil || selected == nil || count == 0)
+            .disabled(prepareTask != nil || selected == nil || (itemCount == 0 && !(selected?.isTorrent == true && torrentInspecting && isSingleMedia)))
         }
         .padding(.horizontal, 20).padding(.vertical, 9)
         .background(UXColor.background)
+    }
+
+    @MainActor private func loadTorrentFilesIfNeeded(for variant: DetailVariant?) async {
+        torrentFiles = []
+        torrentInspecting = false
+        torrentError = nil
+        torrentPeers = (0, 0)
+        manualTorrentFileIDs = []
+        manualTorrentMode = false
+        guard let variant, variant.isTorrent, let url = URL(string: variant.link.url) else { return }
+        torrentInspecting = true
+        defer { if !Task.isCancelled { torrentInspecting = false } }
+        do {
+            let loaded = try await inspectTorrent(url) { connected, known in
+                torrentPeers = (connected, known)
+            }
+            guard !Task.isCancelled else { return }
+            torrentFiles = loaded
+            if isSingleMedia {
+                if let main = TorrentEpisodeMatcher.preferredMovieFile(in: loaded, preferredIndex: variant.link.torrentFileIndex) {
+                    manualTorrentFileIDs = [main.id]
+                }
+            } else {
+                let matched = TorrentEpisodeMatcher.match(episodes: targets, in: loaded)
+                manualTorrentFileIDs = Set(matched.map(\.file.id))
+                if matched.isEmpty && !loaded.isEmpty {
+                    manualTorrentFileIDs = Set(loaded.filter { !TorrentEpisodeMatcher.isExtraOrSample($0) }.map(\.id))
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            torrentError = error.localizedDescription
+        }
     }
 
     @MainActor private func estimateSize(for variant: DetailVariant?) async {
         guard !Task.isCancelled else { return }
         knownBytes = nil
         measuring = false
-        guard let variant else { return }
+        guard let variant, !variant.isTorrent else { return }
         let raw = variant.link.hdRezkaDownload?.mp4.first ?? variant.link.url
         guard let url = httpsURL(raw), !raw.lowercased().contains(".m3u8"),
               DisplayQualityFilter.renditionKey(variant.quality ?? "") != "hls" else { return }
@@ -351,46 +561,178 @@ struct BatchDownloadSheet: View {
         defer { prepareTask = nil }
         var requests: [DownloadRequest] = []
         var missing: [String] = []
-        if isSingleMedia {
-            requests.append(makeRequest(frozen, resolved: frozen, ep: nil))
-        }
-        for (index, episode) in episodes.enumerated() {
-            guard !Task.isCancelled else { return }
-            progressText = "Подготовка серии \(index + 1) из \(episodes.count)…"
-            if episode.id == selection.currentEpisode?.id {
-                requests.append(makeRequest(frozen, resolved: frozen, ep: episode))
-            } else if frozen.link.hdRezkaDownload != nil,
-                      let season = selection.currentEpisode?.season.flatMap(Int.init),
-                      episode.season.flatMap(Int.init) != nil, episode.number.flatMap(Int.init) != nil {
-                // HDRezka's existing downloader resolves the exact translator
-                // and quality by ID, including refreshed signed MP4 routes.
-                var pending = makeRequest(frozen, resolved: frozen, ep: episode)
-                pending.resolveFromSeason = season
-                requests.append(pending)
+        if frozen.isTorrent {
+            let files: [TorrentFileChoice]
+            if !torrentFiles.isEmpty {
+                files = torrentFiles
+            } else if isSingleMedia && frozen.link.torrentFileIndex != nil {
+                files = []
+            } else if let url = URL(string: frozen.link.url),
+                      !(isSingleMedia && torrentError == nil) {
+                progressText = "Получение файлов раздачи…"
+                do {
+                    files = try await inspectTorrent(url) { connected, known in
+                        progressText = "Поиск файлов раздачи (\(connected)/\(known))…"
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if isSingleMedia {
+                        files = []
+                    } else {
+                        onCompleteNotice(error.localizedDescription)
+                        return
+                    }
+                }
             } else {
-                let variants = await resolveEpisode(episode, frozen.source.identity)
-                if let exact = frozen.exactDownloadMatch(in: variants) {
-                    requests.append(makeRequest(frozen, resolved: exact, ep: episode))
+                files = []
+            }
+            guard !Task.isCancelled else { return }
+            let planned = Self.planTorrentRequests(
+                item: item, posterURL: posterURL, frozen: frozen, isSingleMedia: isSingleMedia,
+                episodes: episodes, files: files, selectedFileIDs: manualTorrentFileIDs,
+                manualSelection: manualTorrentMode || (isSingleMedia && files.count > 1),
+                watchRecords: watchRecords
+            )
+            requests = planned.requests
+            missing = planned.missing
+        } else {
+            if isSingleMedia {
+                requests.append(makeRequest(frozen, resolved: frozen, ep: nil))
+            }
+            for (index, episode) in episodes.enumerated() {
+                guard !Task.isCancelled else { return }
+                progressText = "Подготовка серии \(index + 1) из \(episodes.count)…"
+                if episode.id == selection.currentEpisode?.id {
+                    requests.append(makeRequest(frozen, resolved: frozen, ep: episode))
+                } else if frozen.link.hdRezkaDownload != nil,
+                          let season = selection.currentEpisode?.season.flatMap(Int.init),
+                          episode.season.flatMap(Int.init) != nil, episode.number.flatMap(Int.init) != nil {
+                    var pending = makeRequest(frozen, resolved: frozen, ep: episode)
+                    pending.resolveFromSeason = season
+                    requests.append(pending)
                 } else {
-                    missing.append(episode.number ?? episode.label)
+                    let variants = await resolveEpisode(episode, frozen.source.identity)
+                    if let exact = frozen.exactDownloadMatch(in: variants) {
+                        requests.append(makeRequest(frozen, resolved: exact, ep: episode))
+                    } else {
+                        missing.append(episode.number ?? episode.label)
+                    }
                 }
             }
         }
         guard !Task.isCancelled else { return }
         let result = requests.isEmpty ? (added: 0, warning: nil as String?) : DownloadManager.shared.enqueue(requests)
-        var summary = if isSingleMedia || mode == .current {
-            result.added > 0 ? "Загрузка добавлена в очередь." : "Этот вариант уже есть в загрузках."
+        var summary = if isSingleMedia || (mode == .current && !manualTorrentMode) {
+            result.added > 0 ? "Загрузка добавлена в очередь." : (requests.isEmpty ? "Не удалось сопоставить файлы раздачи." : "Этот вариант уже есть в загрузках.")
         } else {
-            "В очередь добавлено серий: \(result.added)."
+            "В очередь добавлено файлов: \(result.added)."
         }
         if !missing.isEmpty {
             let preview = missing.prefix(12).joined(separator: ", ")
             let rest = missing.count > 12 ? " и ещё \(missing.count - 12)" : ""
-            summary += "\n\nНет точного совпадения источника, озвучки и качества: \(preview)\(rest)."
+            let reason = frozen.isTorrent ? "Не найдены файлы в раздаче" : "Нет точного совпадения источника, озвучки и качества"
+            summary += "\n\n\(reason): \(preview)\(rest)."
         }
         if let warning = result.warning { summary += "\n\n\(warning)" }
         onCompleteNotice(summary)
         dismiss()
+    }
+
+    static func planTorrentRequests(
+        item: LibraryItem,
+        posterURL: String?,
+        frozen: DetailVariant,
+        isSingleMedia: Bool,
+        episodes: [EpisodeNavigation.Episode],
+        files: [TorrentFileChoice],
+        selectedFileIDs: Set<Int32>,
+        manualSelection: Bool,
+        watchRecords: [WatchRecord] = []
+    ) -> (requests: [DownloadRequest], missing: [String]) {
+        func expectedDuration(for ep: Episode?) -> Double? {
+            watchRecords.first { $0.episodeID == ep?.id.historyID && CatalogIdentity.matches($0.item, item) }?.duration
+        }
+        func baseRequest(ep: Episode?, season: Int?, episodeNumber: Int?, episodeTitle: String?, file: TorrentFileChoice?) -> DownloadRequest {
+            let voice = frozen.voice ?? frozen.link.title
+            let quality = frozen.quality ?? "Торрент"
+            return DownloadRequest(
+                mediaID: item.id, title: item.title, originalTitle: item.originalTitle, posterURL: posterURL,
+                kind: item.kind ?? (isSingleMedia ? .movie : .series),
+                season: season, episode: episodeNumber, episodeTitle: episodeTitle,
+                sourceName: frozen.group.label, voice: voice, quality: quality,
+                remoteURL: frozen.link.url, subtitles: frozen.link.nativeSubtitles,
+                historyEpisodeID: ep?.id.historyID, expectedDuration: expectedDuration(for: ep),
+                torrentFileIndex: file.map { Int($0.id) } ?? frozen.link.torrentFileIndex,
+                torrentFileName: file?.name, torrentFileBytes: file?.bytes
+            )
+        }
+        if files.isEmpty {
+            if isSingleMedia {
+                return ([baseRequest(ep: nil, season: nil, episodeNumber: nil, episodeTitle: nil, file: nil)], [])
+            }
+            if frozen.link.torrentFileIndex != nil, let ep = episodes.first, episodes.count == 1 {
+                return ([baseRequest(ep: ep, season: ep.season.flatMap(Int.init), episodeNumber: ep.number.flatMap(Int.init),
+                                     episodeTitle: ep.title, file: nil)], [])
+            }
+            return ([], episodes.map { $0.number ?? $0.label })
+        }
+        if manualSelection {
+            let chosen = files.filter { selectedFileIDs.contains($0.id) }
+            let picked = chosen.isEmpty ? (isSingleMedia ? [TorrentEpisodeMatcher.preferredMovieFile(in: files, preferredIndex: frozen.link.torrentFileIndex)].compactMap { $0 } : []) : chosen
+            let requests = picked.map { file in
+                let inferred = isSingleMedia ? nil : TorrentEpisodeMatcher.episodeIdentity(for: file)
+                let matchingEpisode = inferred.flatMap { info in
+                    episodes.first { ep in
+                        ep.number.flatMap(Int.init) == info.episode
+                            && (info.season == nil || [ep.providerSeason, ep.season].compactMap { $0.flatMap(Int.init) }.contains(info.season))
+                    }
+                }
+                let s = matchingEpisode?.season.flatMap(Int.init) ?? inferred?.season
+                let e = matchingEpisode?.number.flatMap(Int.init) ?? inferred?.episode
+                return baseRequest(ep: matchingEpisode, season: s, episodeNumber: e, episodeTitle: matchingEpisode?.title ?? file.name, file: file)
+            }
+            return (requests, [])
+        }
+        if isSingleMedia {
+            let main = TorrentEpisodeMatcher.preferredMovieFile(in: files, preferredIndex: frozen.link.torrentFileIndex) ?? files.first
+            return ([baseRequest(ep: nil, season: nil, episodeNumber: nil, episodeTitle: nil, file: main)], [])
+        }
+        if episodes.count == 1, let onlyEp = episodes.first,
+           let preferredIdx = frozen.link.torrentFileIndex,
+           let exact = files.first(where: { Int($0.id) == preferredIdx }) {
+            return ([baseRequest(ep: onlyEp, season: onlyEp.season.flatMap(Int.init),
+                                 episodeNumber: onlyEp.number.flatMap(Int.init), episodeTitle: onlyEp.title, file: exact)], [])
+        }
+        let matches = TorrentEpisodeMatcher.match(episodes: episodes, in: files)
+        let byEpisode = Dictionary(uniqueKeysWithValues: matches.map { ($0.episode.id, $0.file) })
+        var requests: [DownloadRequest] = []
+        var missing: [String] = []
+        for ep in episodes {
+            if let file = byEpisode[ep.id] {
+                requests.append(baseRequest(ep: ep, season: ep.season.flatMap(Int.init),
+                                            episodeNumber: ep.number.flatMap(Int.init), episodeTitle: ep.title, file: file))
+            } else {
+                missing.append(ep.number ?? ep.label)
+            }
+        }
+        return (requests, missing)
+    }
+
+    static let defaultInspectTorrent: TorrentInspector = { url, onProgress in
+        #if NATIVE_TORRENT
+        let configuredWait = UserDefaults.standard.integer(forKey: TorrentPeerWait.key)
+        let peerWait = TorrentPeerWait.customRange.contains(configuredWait) ? configuredWait : TorrentPeerWait.defaultSeconds
+        let trace = PlaybackStartupTrace()
+        let loader = try await TorrentResourceLoader.open(url, session: NetworkManager.sourceSession, trace: trace)
+        defer { loader.close() }
+        let files = try await loader.files(peerWaitSeconds: peerWait) { status in
+            onProgress(status.connected, status.known)
+        }
+        return files.map(\.choice)
+        #else
+        throw MediaLocationError.torrentNeedsEngine
+        #endif
     }
 
     private func makeRequest(_ frozen: DetailVariant, resolved: DetailVariant, ep: Episode?) -> DownloadRequest {

@@ -112,6 +112,10 @@ struct DetailVariant: Hashable, Identifiable, Sendable {
         [group.label, voice, quality].compactMap { $0 }.joined(separator: " · ")
     }
 
+    static func isDownloadable(_ variant: Self, torrentSupported: Bool = TorrentRuntime.isSupported) -> Bool {
+        variant.isDirect || (variant.isTorrent && torrentSupported)
+    }
+
     /// Batch work must remain with the exact provider and rendition; it may
     /// not pick the first of two otherwise indistinguishable URLs.
     func exactDownloadMatch(in entries: [Self]) -> Self? {
@@ -581,6 +585,7 @@ struct DetailSourceSheet<Variant: StreamPickerVariant>: View {
 struct DetailTorrentSheet: View {
     let variants: [DetailVariant]
     let play: (DetailVariant) -> Void
+    var onDownload: ((DetailVariant) -> Void)? = nil
     private enum Sort: String, CaseIterable {
         case availability = "По доступности", seeds = "По сидам", quality = "По качеству"
     }
@@ -617,11 +622,26 @@ struct DetailTorrentSheet: View {
                     let subtitle = [variant.source.label, variant.voice, formatDetails(variant.link.title),
                                     observation(variant).map { $0.transferred ? "Данные получены ранее" : "Ранее не найдено" }]
                         .compactMap { $0 }.joined(separator: " · ")
-                    DetailSourceRow(title: variant.link.title, subtitle: subtitle, symbol: "arrow.down.to.line",
-                                    badge: variant.height.map { "\($0)p" }) { play(variant) }
-                    #if !NATIVE_TORRENT
-                        .disabled(true)
-                    #endif
+                    HStack(spacing: 4) {
+                        DetailSourceRow(title: variant.link.title, subtitle: subtitle, symbol: "play.fill",
+                                        badge: variant.height.map { "\($0)p" }) { play(variant) }
+                        #if !NATIVE_TORRENT
+                            .disabled(true)
+                        #endif
+                        if let onDownload {
+                            Button {
+                                onDownload(variant)
+                            } label: {
+                                Image(systemName: "arrow.down.to.line")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(UXColor.accent)
+                                    .frame(width: 44, height: 48)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Скачать: \(variant.link.title)")
+                        }
+                    }
                 }
             }
         } footer: { EmptyView() }

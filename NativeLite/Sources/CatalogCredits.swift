@@ -97,11 +97,8 @@ struct CatalogCredits {
         var parts = URLComponents(string: "https://api.themoviedb.org/3/\(title.kind.rawValue)/\(title.id)")!
         parts.queryItems = [.init(name: "language", value: "ru-RU"),
                             .init(name: "append_to_response", value: title.kind.creditsField)]
-        let bearer = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if bearer.isEmpty { parts.queryItems?.append(.init(name: "api_key", value: TMDBCatalog.defaultAPIKey)) }
-        var request = URLRequest(url: parts.url!, timeoutInterval: 10)
+        var request = TMDBCatalog.authorizedRequest(for: parts, token: token, timeoutInterval: 10)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if !bearer.isEmpty { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         return request
     }
 

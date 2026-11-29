@@ -964,7 +964,7 @@ private struct LibraryScreen: View {
                 UXRule()
                 Toggle("Blender Open Movies", isOn: $openCinemaEnabled).uxSettingInsets()
             }
-            credentialSettings("TMDB", label: "Read Access Token", saved: tmdbToken, input: $tmdbInput) {
+            credentialSettings("TMDB", label: "API Key или Read Access Token", saved: tmdbToken, input: $tmdbInput) {
                 guard storeCredential($0, account: "tmdb-read-v1") else { return false }
                 tmdbToken = $0
                 homeReload = UUID()

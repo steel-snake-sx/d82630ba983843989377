@@ -27,7 +27,13 @@ int32_t lite_torrent_known_peer_count(lite_torrent *torrent);
 int32_t lite_torrent_copy_metadata(lite_torrent *torrent, void *out, size_t capacity);
 // Returns 1 for an eligible A/V file, 0 for an unsupported file, or -1 on error.
 int32_t lite_torrent_file(lite_torrent *torrent, int32_t index, char *name, size_t capacity, int64_t *size);
+// Writes relative path inside the torrent (e.g. "Season 1/01.mkv"); returns 1, 0, or -1 like lite_torrent_file.
+int32_t lite_torrent_file_path(lite_torrent *torrent, int32_t index, char *path, size_t capacity);
 int32_t lite_torrent_select(lite_torrent *torrent, int32_t index);
+// Reports selected-file byte progress (piece-verified), payload download rate (bytes/s), and 1 when all pieces of the file are complete.
+int32_t lite_torrent_download_status(lite_torrent *torrent, int64_t *done_bytes, int64_t *total_bytes, int32_t *download_rate, int32_t *is_complete);
+// Writes relative path of the selected file inside `scratch` on success (0), or -1 on error.
+int32_t lite_torrent_selected_file_path(lite_torrent *torrent, char *path, size_t capacity);
 
 // Prefer the requested file-relative offsets in this order, with bounded
 // read-ahead for the first one. An empty list clears the urgency window.

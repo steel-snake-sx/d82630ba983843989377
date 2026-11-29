@@ -9,7 +9,21 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
     struct File: Identifiable, Sendable {
         let id: Int32
         let name: String
+        let path: String
         let bytes: Int64
+
+        var choice: TorrentFileChoice {
+            TorrentFileChoice(id: id, name: name, path: path, bytes: bytes)
+        }
+    }
+
+    struct DownloadProgress: Sendable {
+        let doneBytes: Int64
+        let totalBytes: Int64
+        let downloadRate: Int32
+        let connectedPeers: Int32
+        let knownPeers: Int32
+        let isComplete: Bool
     }
 
     struct StartupStatus: Equatable, Sendable {
@@ -50,6 +64,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
     }
 
     private let scratch: URL
+    private let ownedScratch: Bool
     private let metadataKey: String?
     let startupTrace: PlaybackStartupTrace
     private let queue = DispatchQueue(label: "com.steelsnake.ilampa.lite.torrent", qos: .userInitiated)
@@ -70,19 +85,21 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
     private var recordedTransfer = false
     private var sawPeer = false
 
-    private init(handle: OpaquePointer, scratch: URL, metadataKey: String?, trace: PlaybackStartupTrace) {
+    private init(handle: OpaquePointer, scratch: URL, ownedScratch: Bool, metadataKey: String?, trace: PlaybackStartupTrace) {
         self.handle = handle
         self.scratch = scratch
+        self.ownedScratch = ownedScratch
         self.metadataKey = metadataKey
         startupTrace = trace
     }
 
     deinit {
         if let handle { lite_torrent_close(handle) }
-        TorrentScratchSpace.shared.remove(scratch)
+        if ownedScratch { TorrentScratchSpace.shared.remove(scratch) }
     }
 
-    static func open(_ url: URL, session: URLSession, trace: PlaybackStartupTrace) async throws -> TorrentResourceLoader {
+    static func open(_ url: URL, session: URLSession, trace: PlaybackStartupTrace,
+                     scratchDirectory: URL? = nil) async throws -> TorrentResourceLoader {
         trace.mark(.routeStarted)
         let metadata: Data?
         let magnet: String?
@@ -106,9 +123,16 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
         }
         try Task.checkCancellation()
         let loader = try await background {
-            let root = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
-                                                    appropriateFor: nil, create: true)
-            let scratch = try TorrentScratchSpace.shared.make(in: root)
+            let ownedScratch = scratchDirectory == nil
+            let scratch: URL
+            if let scratchDirectory {
+                try FileManager.default.createDirectory(at: scratchDirectory, withIntermediateDirectories: true)
+                scratch = scratchDirectory
+            } else {
+                let root = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                                                       appropriateFor: nil, create: true)
+                scratch = try TorrentScratchSpace.shared.make(in: root)
+            }
             let handle = scratch.path.withCString { path -> OpaquePointer? in
                 if let metadata {
                     return metadata.withUnsafeBytes { data in
@@ -124,10 +148,11 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                 }
             }
             guard let handle else {
-                TorrentScratchSpace.shared.remove(scratch)
+                if ownedScratch { TorrentScratchSpace.shared.remove(scratch) }
                 throw Failure.invalid
             }
-            return TorrentResourceLoader(handle: handle, scratch: scratch, metadataKey: metadataKey, trace: trace)
+            return TorrentResourceLoader(handle: handle, scratch: scratch, ownedScratch: ownedScratch,
+                                         metadataKey: metadataKey, trace: trace)
         }
         if Task.isCancelled {
             loader.close()
@@ -158,7 +183,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             }
             if !waitingForMetadata, snapshot.connected > 0 {
                 waitingForMetadata = true
-                deadline = TorrentPeerWait(seconds: 25)
+                deadline = TorrentPeerWait(seconds: max(25, deadline.remaining()))
             }
             let status = StartupStatus(phase: waitingForMetadata ? .metadata : .discovery, seconds: deadline.remaining(),
                                        connected: snapshot.connected, known: snapshot.known)
@@ -196,7 +221,14 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                     }
                     guard result == 1 else { return nil }
                     let label = name.withUnsafeBufferPointer { String(validatingCString: $0.baseAddress!) } ?? "Видео"
-                    return File(id: index, name: label, bytes: size)
+                    var pathBuf = [CChar](repeating: 0, count: 2048)
+                    let pathResult = pathBuf.withUnsafeMutableBufferPointer {
+                        lite_torrent_file_path(handle, index, $0.baseAddress, $0.count)
+                    }
+                    let relPath = pathResult == 1
+                        ? (pathBuf.withUnsafeBufferPointer { String(validatingCString: $0.baseAddress!) } ?? label)
+                        : label
+                    return File(id: index, name: label, path: relPath, bytes: size)
                 }
                 if !files.isEmpty, let metadataKey = self.metadataKey {
                     let size = lite_torrent_copy_metadata(handle, nil, 0)
@@ -323,6 +355,106 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
                 continuation.resume(returning: StartupStatus(phase: .video, seconds: wait.remaining(),
                                                               connected: peers?.connected ?? 0, known: peers?.known ?? 0,
                                                               bytes: received))
+            }
+        }
+    }
+
+    /// Downloads the currently selected torrent file sequentially until all its
+    /// pieces pass verification, then closes the libtorrent session and moves the
+    /// verified file directly to `destinationURL`.
+    func downloadSelectedFile(peerWaitSeconds: Int = 90, to destinationURL: URL,
+                              onProgress: @MainActor (DownloadProgress) -> Void) async throws {
+        var lastBytes: Int64 = -1
+        var lastProgressAt = ContinuousClock.now
+        let stallBudget = max(45, peerWaitSeconds)
+        while true {
+            try Task.checkCancellation()
+            let (progress, relPath): (DownloadProgress, String?) = try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    guard let handle = self.activeHandle else {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    var done: Int64 = 0
+                    var total: Int64 = 0
+                    var rate: Int32 = 0
+                    var complete: Int32 = 0
+                    let rc = lite_torrent_download_status(handle, &done, &total, &rate, &complete)
+                    if rc == -3 {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    guard rc == 0 else {
+                        continuation.resume(throwing: Failure.invalid)
+                        return
+                    }
+                    let peers = self.peerCounts(handle)
+                    var pathValue: String?
+                    if complete == 1 {
+                        if let metadataKey = self.metadataKey {
+                            TorrentAvailability.record(metadataKey, transferred: true)
+                        }
+                        var pathBuf = [CChar](repeating: 0, count: 2048)
+                        let pathRC = pathBuf.withUnsafeMutableBufferPointer {
+                            lite_torrent_selected_file_path(handle, $0.baseAddress, $0.count)
+                        }
+                        if pathRC == 0 {
+                            pathValue = pathBuf.withUnsafeBufferPointer { String(validatingCString: $0.baseAddress!) }
+                        }
+                    }
+                    let status = DownloadProgress(
+                        doneBytes: done, totalBytes: total, downloadRate: rate,
+                        connectedPeers: peers.connected, knownPeers: peers.known, isComplete: complete == 1
+                    )
+                    continuation.resume(returning: (status, pathValue))
+                }
+            }
+            await onProgress(progress)
+            if progress.isComplete {
+                guard let relPath else { throw Failure.invalid }
+                let sourceURL = scratch.appendingPathComponent(relPath)
+                await closeAndFlush()
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: sourceURL.path) else { throw Failure.noData }
+                try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destinationURL.path) { try fm.removeItem(at: destinationURL) }
+                try fm.moveItem(at: sourceURL, to: destinationURL)
+                return
+            }
+            if progress.doneBytes != lastBytes {
+                lastBytes = progress.doneBytes
+                lastProgressAt = ContinuousClock.now
+            } else if ContinuousClock.now - lastProgressAt > .seconds(stallBudget) && progress.connectedPeers == 0 {
+                if let metadataKey { TorrentAvailability.record(metadataKey, transferred: false) }
+                throw Failure.noPeers
+            } else if ContinuousClock.now - lastProgressAt > .seconds(stallBudget * 2) {
+                if let metadataKey { TorrentAvailability.record(metadataKey, transferred: false) }
+                throw Failure.noData
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
+    private func closeAndFlush() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            closing = true
+            let h = handle
+            if let h { lite_torrent_cancel(h) }
+            lock.unlock()
+            queue.async {
+                for read in self.pending where !read.request.isFinished && !read.request.isCancelled {
+                    read.request.finishLoading(with: CancellationError())
+                }
+                self.pending.removeAll()
+                self.httpReads.removeAll()
+                self.buffer = Data()
+                self.lock.lock()
+                let closingHandle = self.handle
+                self.handle = nil
+                self.lock.unlock()
+                if let closingHandle { lite_torrent_close(closingHandle) }
+                continuation.resume()
             }
         }
     }
@@ -458,7 +590,7 @@ final class TorrentResourceLoader: NSObject, AVAssetResourceLoaderDelegate, Torr
             self.handle = nil
             self.lock.unlock()
             if let handle { lite_torrent_close(handle) }
-            TorrentScratchSpace.shared.remove(self.scratch)
+            if self.ownedScratch { TorrentScratchSpace.shared.remove(self.scratch) }
         }
     }
 

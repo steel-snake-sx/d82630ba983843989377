@@ -715,16 +715,40 @@ struct TMDBCatalog {
     }
 
     private func authorizedRequest(for components: URLComponents) -> URLRequest {
+        Self.authorizedRequest(for: components, token: token)
+    }
+
+    static func authorizedRequest(for components: URLComponents, token: String, timeoutInterval: TimeInterval = 15) -> URLRequest {
         var parts = components
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            var items = parts.queryItems ?? []
+        let raw = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = raw
+        var forceBearer = false
+        var forceQueryKey = false
+        if raw.lowercased().hasPrefix("bearer ") {
+            cleaned = String(raw.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            forceBearer = true
+        } else if raw.lowercased().hasPrefix("api_key=") {
+            cleaned = String(raw.dropFirst("api_key=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            forceQueryKey = true
+        }
+        let looksLikeV3Key = !cleaned.isEmpty && !forceBearer && (
+            forceQueryKey || (cleaned.count == 32 && cleaned.allSatisfy(\.isHexDigit))
+        )
+        var bearerToken: String?
+        if cleaned.isEmpty {
+            var items = (parts.queryItems ?? []).filter { $0.name != "api_key" }
             items.append(.init(name: "api_key", value: Self.defaultAPIKey))
             parts.queryItems = items
+        } else if looksLikeV3Key {
+            var items = (parts.queryItems ?? []).filter { $0.name != "api_key" }
+            items.append(.init(name: "api_key", value: cleaned))
+            parts.queryItems = items
+        } else {
+            bearerToken = cleaned
         }
-        var request = URLRequest(url: parts.url!, timeoutInterval: 15)
-        if !trimmed.isEmpty {
-            request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        var request = URLRequest(url: parts.url!, timeoutInterval: timeoutInterval)
+        if let bearerToken {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
         }
         return request
     }

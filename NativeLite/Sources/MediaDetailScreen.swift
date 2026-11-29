@@ -767,7 +767,7 @@ struct MediaDetailScreen: View {
         DetailSquareButton(title: "Скачать", symbol: "arrow.down.to.line") {
             prepareDownload(variant: actionableVariant)
         }
-        .disabled(!allVariants.contains(where: \.isDirect))
+        .disabled(!allVariants.contains { DetailVariant.isDownloadable($0) })
         .accessibilityIdentifier("ux-detail-download")
         ShareLink(item: shareText) {
             Image(systemName: "square.and.arrow.up")
@@ -987,8 +987,10 @@ struct MediaDetailScreen: View {
     }
 
     private func prepareDownload(variant: Variant?) {
-        let downloadables = allVariants.filter(\.isDirect)
-        let initial = variant.flatMap { $0.isDirect ? $0 : nil } ?? bestVariant(in: downloadables)
+        let downloadables = allVariants.filter { DetailVariant.isDownloadable($0) }
+        let initial = variant.flatMap { DetailVariant.isDownloadable($0) ? $0 : nil }
+            ?? bestVariant(in: downloadables.filter(\.isDirect))
+            ?? downloadables.first
         guard let initial else { return }
         let target = DownloadVariantSelection(initial: initial, currentEpisode: selectedEpisode,
                                               seasonEpisodes: selectedSeason?.episodes ?? [],
@@ -1053,9 +1055,15 @@ struct MediaDetailScreen: View {
     }
 
     private var torrentSheet: some View {
-        DetailTorrentSheet(variants: allVariants.filter(\.isTorrent)) { variant in
-            closeSheet { playSelected(variant, for: selectedEpisode, among: allVariants) }
-        }
+        DetailTorrentSheet(
+            variants: allVariants.filter(\.isTorrent),
+            play: { variant in
+                closeSheet { playSelected(variant, for: selectedEpisode, among: allVariants) }
+            },
+            onDownload: TorrentRuntime.isSupported ? { variant in
+                prepareDownload(variant: variant)
+            } : nil
+        )
     }
 
     nonisolated private static func catalogVariants(for item: LibraryItem) async -> [Variant] {
